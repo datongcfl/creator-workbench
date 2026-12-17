@@ -7,6 +7,7 @@ document:
   head: |
     <link rel="preconnect" href="https://fonts.loli.net" crossorigin />
     <link href="https://fonts.loli.net/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script src="/assets/zh-patch.js?v=2" defer></script>
 
 branding:
   app-name: "GitHub 工作台"
@@ -68,10 +69,6 @@ pages:
                     url: https://github.com/datongcfl/book-framework
                   - title: book-shelf · 专业书库
                     url: https://github.com/datongcfl/book-shelf
-
-          - type: calendar
-            title: 本月日历
-            first-day-of-week: monday
 
       - size: full
         widgets:
@@ -194,3 +191,7 @@ pages:
                 </li>
                 {{ end }}
               </ul>
+
+          - type: calendar
+            title: 本月日历
+            first-day-of-week: monday

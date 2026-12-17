@@ -5,4 +5,5 @@ Thumbs.db
 .env
 glance-github/bin/
 glance-github/upstream-src/
+verify-shots/
 

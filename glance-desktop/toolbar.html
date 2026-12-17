@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GitHub 工作台</title>
+  <style>
+    :root {
+      --bg-canvas: #151518;
+      --bg-bar: #19191d;
+      --bg-hover: rgba(255, 255, 255, 0.06);
+      --bg-pill: rgba(255, 255, 255, 0.04);
+      --border: rgba(255, 255, 255, 0.08);
+      --gold: #d8c28c;
+      --text-hi: #e8e8ec;
+      --text-mid: #b4b4be;
+      --text-dim: #8f8f99;
+      --font-sans: "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-hi);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      overflow: hidden;
+    }
+
+    .topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 38px;
+      background: var(--bg-bar);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      gap: 12px;
+      z-index: 20;
+    }
+
+    .loading-line {
+      position: absolute;
+      left: 0;
+      bottom: -1px;
+      height: 2px;
+      width: 32%;
+      background: linear-gradient(90deg, transparent, var(--gold), transparent);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(-100%);
+    }
+
+    .topbar.is-loading .loading-line {
+      opacity: 1;
+      animation: loading-slide 1.15s ease-in-out infinite;
+    }
+
+    @keyframes loading-slide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(420%); }
+    }
+
+    .left-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--gold);
+      font-weight: 700;
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-right: 6px;
+      cursor: pointer;
+    }
+
+    .brand-mark:hover {
+      background: var(--bg-hover);
+    }
+
+    .mode-tabs {
+      display: flex;
+      align-items: center;
+      height: 38px;
+      gap: 2px;
+    }
+
+    .tab-btn {
+      position: relative;
+      height: 38px;
+      padding: 0 10px;
+      border: 0;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      transition: color 0.15s ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--text-hi);
+    }
+
+    .tab-btn.is-active {
+      color: var(--text-hi);
+    }
+
+    .tab-btn.is-active::after {
+      content: "";
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      bottom: 0;
+      height: 2px;
+      background: var(--gold);
+      border-radius: 2px 2px 0 0;
+    }
+
+    .center-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 1;
+      max-width: 560px;
+      min-width: 0;
+    }
+
+    .icon-btn {
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-mid);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .icon-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      color: var(--text-hi);
+    }
+
+    .icon-btn:disabled {
+      opacity: 0.32;
+      cursor: default;
+    }
+
+    .path-pill {
+      flex: 1;
+      min-width: 0;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-pill);
+      color: var(--text-mid);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 24px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .right-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .action-btn {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-mid);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .action-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-hi);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+
+    .action-btn.primary {
+      color: var(--gold);
+      border-color: rgba(216, 194, 140, 0.28);
+    }
+
+    .action-btn.primary:hover {
+      background: rgba(216, 194, 140, 0.1);
+      border-color: rgba(216, 194, 140, 0.45);
+    }
+
+    .splitter {
+      position: fixed;
+      top: 38px;
+      bottom: 0;
+      width: 6px;
+      left: 440px;
+      cursor: col-resize;
+      background: var(--bg-canvas);
+      display: flex;
+      align-items: stretch;
+      justify-content: center;
+      z-index: 15;
+    }
+
+    .splitter.is-hidden {
+      display: none;
+    }
+
+    .splitter::before {
+      content: "";
+      width: 1px;
+      height: 100%;
+      background: var(--border);
+      transition: background 0.15s ease, width 0.15s ease;
+    }
+
+    .splitter:hover::before,
+    .splitter.is-dragging::before {
+      width: 2px;
+      background: var(--gold);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="left-group">
+      <button class="brand-mark" id="btn-home" title="回到我的 GitHub 主页 (datongcfl)">G</button>
+      <nav class="mode-tabs" aria-label="工作区视图模式">
+        <button class="tab-btn" data-mode="overview" title="仅看 Glance 总览 (Ctrl+1)">概览</button>
+        <button class="tab-btn is-active" data-mode="split" title="左总览 + 右官方 GitHub (Ctrl+2)">分屏</button>
+        <button class="tab-btn" data-mode="github" title="全屏操作官方 GitHub (Ctrl+3)">GitHub</button>
+      </nav>
+    </div>
+
+    <div class="center-group">
+      <button class="icon-btn" id="btn-back" title="后退 (Alt+←)" aria-label="后退">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 3.5L5.5 8L10 12.5" />
+        </svg>
+      </button>
+      <button class="icon-btn" id="btn-forward" title="前进 (Alt+→)" aria-label="前进">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 3.5L10.5 8L6 12.5" />
+        </svg>
+      </button>
+      <button class="icon-btn" id="btn-reload" title="刷新当前 GitHub 页面" aria-label="刷新">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13.2 7.5A5.2 5.2 0 1 1 11.7 4.2" />
+          <path d="M13.4 2.5V5.4H10.5" />
+        </svg>
+      </button>
+      <div class="path-pill" id="path-pill" title="https://github.com/datongcfl">github.com/datongcfl</div>
+    </div>
+
+    <div class="right-group">
+      <button class="action-btn primary" id="btn-new-repo" title="在右侧官方 GitHub 页面新建仓库">+ 新建仓库</button>
+      <button class="action-btn" id="btn-external" title="在系统默认浏览器中打开当前页面">↗ 浏览器</button>
+    </div>
+
+    <div class="loading-line"></div>
+  </header>
+
+  <div class="splitter" id="splitter" title="拖动调整分屏宽度"></div>
+
+  <script>
+    const topbar = document.getElementById('topbar');
+    const pathPill = document.getElementById('path-pill');
+    const btnBack = document.getElementById('btn-back');
+    const btnForward = document.getElementById('btn-forward');
+    const btnReload = document.getElementById('btn-reload');
+    const btnHome = document.getElementById('btn-home');
+    const btnNewRepo = document.getElementById('btn-new-repo');
+    const btnExternal = document.getElementById('btn-external');
+    const splitter = document.getElementById('splitter');
+    const modeButtons = Array.from(document.querySelectorAll('.tab-btn'));
+
+    function formatCompactUrl(rawUrl) {
+      if (!rawUrl) return 'github.com/datongcfl';
+      try {
+        const u = new URL(rawUrl);
+        const path = u.pathname === '/' ? '' : u.pathname;
+        return `${u.hostname}${path}${u.search}`;
+      } catch {
+        return rawUrl;
+      }
+    }
+
+    modeButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        window.workbenchAPI.setMode(btn.dataset.mode);
+      });
+    });
+
+    btnBack.addEventListener('click', () => window.workbenchAPI.navBack());
+    btnForward.addEventListener('click', () => window.workbenchAPI.navForward());
+    btnReload.addEventListener('click', () => window.workbenchAPI.navReload());
+    btnHome.addEventListener('click', () => window.workbenchAPI.openGitHubUrl('https://github.com/datongcfl'));
+    btnNewRepo.addEventListener('click', () => window.workbenchAPI.openGitHubUrl('https://github.com/new'));
+    btnExternal.addEventListener('click', () => window.workbenchAPI.openExternal());
+
+    let isDragging = false;
+
+    splitter.addEventListener('pointerdown', (e) => {
+      isDragging = true;
+      splitter.classList.add('is-dragging');
+      splitter.setPointerCapture(e.pointerId);
+    });
+
+    splitter.addEventListener('pointermove', (e) => {
+      if (!isDragging) return;
+      window.workbenchAPI.setSplitWidth(Math.round(e.clientX));
+    });
+
+    function stopDrag(e) {
+      if (!isDragging) return;
+      isDragging = false;
+      splitter.classList.remove('is-dragging');
+      if (e && splitter.hasPointerCapture(e.pointerId)) {
+        splitter.releasePointerCapture(e.pointerId);
+      }
+    }
+
+    splitter.addEventListener('pointerup', stopDrag);
+    splitter.addEventListener('pointercancel', stopDrag);
+
+    window.workbenchAPI.onState((state) => {
+      modeButtons.forEach((btn) => {
+        btn.classList.toggle('is-active', btn.dataset.mode === state.mode);
+      });
+
+      splitter.classList.toggle('is-hidden', state.mode !== 'split');
+      if (typeof state.splitWidth === 'number') {
+        splitter.style.left = `${state.splitWidth}px`;
+      }
+
+      btnBack.disabled = !state.canGoBack;
+      btnForward.disabled = !state.canGoForward;
+      topbar.classList.toggle('is-loading', Boolean(state.loading));
+
+      if (state.url) {
+        pathPill.textContent = formatCompactUrl(state.url);
+        pathPill.title = state.url;
+      }
+    });
+
+    window.workbenchAPI.requestState();
+  </script>
+</body>
+</html>

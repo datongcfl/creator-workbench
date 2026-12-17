@@ -13,8 +13,8 @@
 @import '@astryxdesign/theme-matcha/theme.css';
 
 :root {
-  --wb-font-sans: "Figtree", "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  --wb-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --wb-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Helvetica, Arial, sans-serif;
+  --wb-font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 }
 
 html,
@@ -45,21 +45,28 @@ body,
   --wb-size-meta: 13px;
   --wb-gap: 8px;
   --wb-sidebar-pad: 12px;
+  --font-family-body: var(--wb-font-active);
+  --font-family-heading: var(--wb-font-active);
+  --font-family-code: var(--wb-font-mono);
+  --font-size-xs: 12.5px;
+  --font-size-sm: 13.5px;
+  --font-size-base: 15px;
+  --font-size-lg: 17px;
+  --text-supporting-size: 13.5px;
+  --text-body-size: 15px;
   font-family: var(--wb-font-active);
   font-size: var(--wb-size-control);
 }
 
-/* Per-theme native Latin font pairing when sans preset is active */
-.wb-shell[data-theme-slug="chocolate"][data-font-preset="sans"] {
-  --wb-font-active: "Albert Sans", "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
-}
-
-.wb-shell[data-theme-slug="gothic"][data-font-preset="sans"] {
-  --wb-font-active: "Fustat", "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
-}
-
-.wb-shell[data-theme-slug="matcha"][data-font-preset="sans"] {
-  --wb-font-active: "DM Sans", "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+/* Crisp GitHub-parity ink & surface contrast in Light Neutral */
+.wb-shell[data-color-mode="light"][data-theme-slug="neutral"] {
+  --color-text-primary: #1f2328;
+  --color-text-secondary: #59636e;
+  --color-background-body: #f6f8fa;
+  --color-background-card: #ffffff;
+  --color-background-surface: #eff2f5;
+  --color-border: #d0d7de;
+  --color-border-emphasized: #8c959f;
 }
 
 /* 4 Typography Presets */
@@ -83,6 +90,12 @@ body,
   --wb-size-desc: 14px;
   --wb-size-control: 13px;
   --wb-size-meta: 12px;
+  --font-size-xs: 12px;
+  --font-size-sm: 12.5px;
+  --font-size-base: 14px;
+  --font-size-lg: 16px;
+  --text-supporting-size: 12.5px;
+  --text-body-size: 14px;
 }
 
 .wb-shell[data-font-scale="md"] {
@@ -92,6 +105,12 @@ body,
   --wb-size-desc: 15px;
   --wb-size-control: 14px;
   --wb-size-meta: 13px;
+  --font-size-xs: 12.5px;
+  --font-size-sm: 13.5px;
+  --font-size-base: 15px;
+  --font-size-lg: 17px;
+  --text-supporting-size: 13.5px;
+  --text-body-size: 15px;
 }
 
 .wb-shell[data-font-scale="lg"] {
@@ -101,6 +120,12 @@ body,
   --wb-size-desc: 16px;
   --wb-size-control: 15px;
   --wb-size-meta: 14px;
+  --font-size-xs: 13.5px;
+  --font-size-sm: 14.5px;
+  --font-size-base: 16px;
+  --font-size-lg: 18px;
+  --text-supporting-size: 14.5px;
+  --text-body-size: 16px;
 }
 
 /* 3 Layout Densities */
@@ -982,6 +1007,21 @@ body,
   gap: 12px;
   overflow-y: auto;
   padding-right: 4px;
+}
+
+.wb-gate-overview-right.is-split-canvas {
+  border-left: 1px solid var(--color-border);
+  padding-left: 18px;
+}
+
+.wb-gate-right-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
 }
 
 .wb-gate-controls {

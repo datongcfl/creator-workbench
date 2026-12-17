@@ -73,6 +73,7 @@ let prefs = {
 
 let isSmokeMode = false;
 let githubLoading = false;
+let rightHost = 'github';
 const rendererConsoleErrors = [];
 
 function getPrefsPath() {
@@ -250,8 +251,11 @@ function layoutViews() {
   if (prefs.mode === 'overview') {
     githubView.setVisible(false);
   } else if (prefs.mode === 'github') {
+    rightHost = 'github';
     githubView.setVisible(true);
     githubView.setBounds({ x: 0, y: TOP_BAR_HEIGHT, width: w, height: bodyH });
+  } else if (rightHost === 'panel') {
+    githubView.setVisible(false);
   } else {
     const sw = clampSplitWidth(prefs.splitWidth, w);
     prefs.splitWidth = sw;
@@ -284,6 +288,7 @@ function pushState() {
     overviewCols: prefs.overviewCols,
     owner: currentOwner,
     githubHome,
+    rightHost,
     url: wc ? wc.getURL() || githubHome : githubHome,
     title: wc ? wc.getTitle() : '',
     canGoBack: navHist ? navHist.canGoBack() : false,
@@ -294,11 +299,12 @@ function pushState() {
 
 function openInGitHub(url) {
   if (!githubView || githubView.webContents.isDestroyed()) return;
+  rightHost = 'github';
   if (prefs.mode === 'overview') {
     prefs.mode = 'split';
     savePrefs();
-    layoutViews();
   }
+  layoutViews();
   githubView.webContents.loadURL(url);
   pushState();
 }
@@ -450,7 +456,16 @@ function registerIpc() {
   ipcMain.on('workbench:set-mode', (_ev, mode) => {
     if (!['overview', 'split', 'github'].includes(mode)) return;
     prefs.mode = mode;
+    if (mode === 'github') rightHost = 'github';
     savePrefs();
+    layoutViews();
+    pushState();
+  });
+
+  ipcMain.on('workbench:set-right-host', (_ev, host) => {
+    if (!['github', 'panel'].includes(host)) return;
+    if (rightHost === host) return;
+    rightHost = host;
     layoutViews();
     pushState();
   });
@@ -952,7 +967,7 @@ async function runSmokeTest(shotDirArg) {
   `);
   await sleep(900);
   const gatePaneRendered = await mainWindow.webContents.executeJavaScript(
-    `Boolean(document.querySelector('.wb-gate-pane'))`,
+    `Boolean(document.querySelector('.wb-gate-pane')) && Boolean(document.querySelector('.wb-gate-overview-grid'))`,
   );
   const navClippedTabs = await mainWindow.webContents.executeJavaScript(`
     Array.from(document.querySelectorAll('.wb-section-nav [role="radio"]'))

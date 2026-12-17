@@ -87,6 +87,7 @@ export interface WorkbenchState extends UiPrefs {
   splitWidth: number;
   owner: string;
   githubHome: string;
+  rightHost?: 'github' | 'panel';
   url: string;
   title: string;
   canGoBack: boolean;
@@ -385,6 +386,7 @@ export interface GatePrefillDraft {
 
 export interface WorkbenchAPI {
   setMode: (mode: ViewMode) => void;
+  setRightHost: (host: 'github' | 'panel') => void;
   setSplitWidth: (width: number) => void;
   openThemeMenu: () => void;
   setTheme: (slug: ThemeSlug) => void;

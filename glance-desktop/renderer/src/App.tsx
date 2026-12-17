@@ -59,6 +59,7 @@ export const App: React.FC = () => {
 
   const [leftSection, setLeftSection] = useState<LeftSection>('repos');
   const [gatePrefill, setGatePrefill] = useState<GatePrefillDraft | null>(null);
+  const [gateShowGitHub, setGateShowGitHub] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -217,11 +218,18 @@ export const App: React.FC = () => {
     }
   };
 
+  const useWideRightCanvas =
+    wbState.mode === 'split' && leftSection === 'gate' && !gateShowGitHub && !appearanceOpen;
+
+  useEffect(() => {
+    window.workbenchAPI.setRightHost(useWideRightCanvas ? 'panel' : 'github');
+  }, [useWideRightCanvas]);
+
   const bodyStyle: React.CSSProperties =
-    wbState.mode === 'split'
-      ? { width: `${wbState.splitWidth}px` }
-      : wbState.mode === 'overview'
-        ? { right: 0 }
+    wbState.mode === 'overview' || useWideRightCanvas
+      ? { right: 0 }
+      : wbState.mode === 'split'
+        ? { width: `${wbState.splitWidth}px` }
         : {};
 
   const effectiveColorMode: ColorMode =
@@ -246,8 +254,8 @@ export const App: React.FC = () => {
     overviewCols: wbState.overviewCols,
   };
 
-  const renderSectionNav = (extraClass = '') => (
-    <div className={`wb-section-nav ${extraClass}`.trim()}>
+  const renderSectionNav = (extraClass = '', navStyle?: React.CSSProperties) => (
+    <div className={`wb-section-nav ${extraClass}`.trim()} style={navStyle}>
       <SegmentedControl
         value={leftSection}
         onChange={(v) => setLeftSection(v as LeftSection)}
@@ -289,12 +297,19 @@ export const App: React.FC = () => {
       return (
         <GatePane
           mode={wbState.mode}
+          useRightCanvas={useWideRightCanvas}
+          leftColumnWidth={wbState.splitWidth}
+          showGitHubRight={gateShowGitHub}
+          onToggleGitHubRight={() => setGateShowGitHub((v) => !v)}
           repos={repos}
           repoMeta={repoMeta}
           modelConfig={modelConfig}
           prefillDraft={gatePrefill}
           onClearPrefill={() => setGatePrefill(null)}
-          onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onOpenUrl={(url) => {
+            setGateShowGitHub(true);
+            window.workbenchAPI.openGitHubUrl(url);
+          }}
           onSaveMeta={handleSaveMeta}
           onGoToModels={() => setLeftSection('models')}
           onNotify={showToast}
@@ -367,6 +382,7 @@ export const App: React.FC = () => {
       <div
         className="wb-shell"
         data-theme-slug={wbState.themeSlug}
+        data-color-mode={effectiveColorMode}
         data-font-preset={wbState.fontPreset}
         data-font-scale={wbState.fontScale}
         data-density={wbState.density}
@@ -417,7 +433,10 @@ export const App: React.FC = () => {
             </div>
           ) : (
             <div className="wb-section-shell">
-              {renderSectionNav()}
+              {renderSectionNav(
+                '',
+                useWideRightCanvas ? { width: `${wbState.splitWidth}px` } : undefined,
+              )}
               <div className="wb-section-body">{renderActiveSection()}</div>
             </div>
           )}
@@ -440,7 +459,7 @@ export const App: React.FC = () => {
 
         <div
           ref={splitterRef}
-          className={`wb-splitter${wbState.mode !== 'split' ? ' is-hidden' : ''}${isDragging ? ' is-dragging' : ''}`}
+          className={`wb-splitter${wbState.mode !== 'split' || useWideRightCanvas ? ' is-hidden' : ''}${isDragging ? ' is-dragging' : ''}`}
           style={{ left: `${wbState.splitWidth}px` }}
           title="拖动调整分屏宽度"
           onPointerDown={handleSplitterDown}

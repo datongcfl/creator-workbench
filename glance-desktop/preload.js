@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('workbenchAPI', {
   setMode: (mode) => ipcRenderer.send('workbench:set-mode', mode),
+  setRightHost: (host) => ipcRenderer.send('workbench:set-right-host', host),
   setSplitWidth: (width) => ipcRenderer.send('workbench:set-split-width', width),
   openThemeMenu: () => ipcRenderer.send('workbench:open-theme-menu'),
   setTheme: (slug) => ipcRenderer.send('workbench:set-theme', slug),

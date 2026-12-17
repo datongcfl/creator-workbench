@@ -35,6 +35,10 @@ import type {
 
 interface GatePaneProps {
   mode: ViewMode;
+  useRightCanvas?: boolean;
+  leftColumnWidth?: number;
+  showGitHubRight?: boolean;
+  onToggleGitHubRight?: () => void;
   repos: RepoItem[];
   repoMeta: RepoMetaMap;
   modelConfig: ModelConfigPublic | null;
@@ -66,6 +70,10 @@ const VERDICT_VARIANT: Record<GateRecord['verdict'], 'success' | 'warning' | 'er
 
 export const GatePane: React.FC<GatePaneProps> = ({
   mode,
+  useRightCanvas = false,
+  leftColumnWidth = 460,
+  showGitHubRight = false,
+  onToggleGitHubRight,
   repos,
   repoMeta,
   modelConfig,
@@ -996,9 +1004,13 @@ export const GatePane: React.FC<GatePaneProps> = ({
     );
   };
 
-  if (mode === 'overview') {
+  if (mode === 'overview' || useRightCanvas) {
+    const gridStyle: React.CSSProperties | undefined = useRightCanvas
+      ? { gridTemplateColumns: `${Math.max(380, Math.min(480, leftColumnWidth - 24))}px minmax(0, 1fr)` }
+      : undefined;
+
     return (
-      <div className="wb-pane wb-gate-pane wb-gate-overview-grid">
+      <div className="wb-pane wb-gate-pane wb-gate-overview-grid" style={gridStyle}>
         <div className="wb-gate-overview-left">
           <div className="wb-pane-head">
             <Heading level={3}>
@@ -1009,7 +1021,21 @@ export const GatePane: React.FC<GatePaneProps> = ({
           {renderControls()}
           {renderHistoryList()}
         </div>
-        <div className="wb-gate-overview-right">
+        <div className={`wb-gate-overview-right${useRightCanvas ? ' is-split-canvas' : ''}`}>
+          <div className="wb-gate-right-head">
+            <div className="wb-repo-badges">
+              <ShieldCheck size={16} />
+              <span className="wb-gate-label">把关结果与决议工作区</span>
+            </div>
+            {mode === 'split' && onToggleGitHubRight && (
+              <Button
+                label="对照 GitHub"
+                variant="secondary"
+                size="sm"
+                onClick={onToggleGitHubRight}
+              />
+            )}
+          </div>
           {renderProgressBox()}
           {renderRecordStream(activeRecord)}
         </div>
@@ -1023,7 +1049,16 @@ export const GatePane: React.FC<GatePaneProps> = ({
         <Heading level={3}>
           多 AI 双门把关
         </Heading>
-        <span className="wb-meta">1 主 Agent + 多 CLI 交叉制衡</span>
+        {showGitHubRight && onToggleGitHubRight ? (
+          <Button
+            label="宽屏展开结果"
+            variant="secondary"
+            size="sm"
+            onClick={onToggleGitHubRight}
+          />
+        ) : (
+          <span className="wb-meta">1 主 Agent + 多 CLI 交叉制衡</span>
+        )}
       </div>
       <div className="wb-scroll-list">
         {renderMissingProviderBanner()}

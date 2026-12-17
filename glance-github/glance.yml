@@ -1,0 +1,196 @@
+server:
+  host: 127.0.0.1
+  port: 8080
+  assets-path: ./assets
+
+document:
+  head: |
+    <link rel="preconnect" href="https://fonts.loli.net" crossorigin />
+    <link href="https://fonts.loli.net/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+branding:
+  app-name: "GitHub 工作台"
+  logo-text: "G"
+  hide-footer: true
+
+theme:
+  background-color: 240 8 9
+  primary-color: 43 50 70
+  positive-color: 148 48 52
+  negative-color: 0 70 70
+  custom-css-file: /assets/custom.css
+
+pages:
+  - name: GitHub 总览
+    columns:
+      - size: small
+        widgets:
+          - type: custom-api
+            title: 账号概览
+            cache: 2m
+            url: http://127.0.0.1:4782/api/summary
+            template: |
+              <div class="flex justify-between text-center">
+                <div>
+                  <div class="color-highlight size-h3">{{ .JSON.Int "totalRepos" }}</div>
+                  <div class="size-h6">全部仓库</div>
+                </div>
+                <div>
+                  <div class="color-positive size-h3">{{ .JSON.Int "publicCount" }}</div>
+                  <div class="size-h6">公开</div>
+                </div>
+                <div>
+                  <div class="color-primary size-h3">{{ .JSON.Int "privateCount" }}</div>
+                  <div class="size-h6">私有</div>
+                </div>
+                <div>
+                  <div class="color-highlight size-h3">{{ .JSON.Int "recentStarsCount" }}+</div>
+                  <div class="size-h6">近期星标</div>
+                </div>
+              </div>
+              <div class="margin-top-10 size-h6 text-truncate">
+                最近活跃：{{ .JSON.String "latestUpdate" }} · @{{ .JSON.String "owner" }}
+              </div>
+
+          - type: bookmarks
+            title: 快捷入口
+            groups:
+              - links:
+                  - title: 我的全部仓库
+                    url: https://github.com/datongcfl?tab=repositories
+                  - title: 我收藏的开源零件 (Stars)
+                    url: https://github.com/datongcfl?tab=stars
+                  - title: 新建 GitHub 仓库
+                    url: https://github.com/new
+                  - title: toolbox · 工具与定版库
+                    url: https://github.com/datongcfl/toolbox
+                  - title: book-framework · 写书框架
+                    url: https://github.com/datongcfl/book-framework
+                  - title: book-shelf · 专业书库
+                    url: https://github.com/datongcfl/book-shelf
+
+          - type: calendar
+            title: 本月日历
+            first-day-of-week: monday
+
+      - size: full
+        widgets:
+          - type: group
+            widgets:
+              - type: custom-api
+                title: 全部仓库
+                cache: 2m
+                url: http://127.0.0.1:4782/api/repos?scope=all
+                template: |
+                  <ul class="list list-gap-14 collapsible-container" data-collapse-after="8">
+                    {{ range .JSON.Array "items" }}
+                    <li>
+                      <div class="flex justify-between gap-10 items-center">
+                        <a class="size-h4 color-highlight text-truncate" href="{{ .String "url" }}" target="_blank" rel="noreferrer">{{ .String "name" }}</a>
+                        <span class="zh-badge shrink-0">{{ .String "visibilityLabel" }}</span>
+                      </div>
+                      <div class="color-paragraph size-h5 margin-top-3">{{ .String "description" }}</div>
+                      <ul class="list-horizontal-text size-h6 margin-top-3">
+                        <li>{{ .String "language" }}</li>
+                        <li>{{ .String "updatedText" }}更新</li>
+                        <li>{{ .String "updatedDate" }}</li>
+                      </ul>
+                    </li>
+                    {{ end }}
+                  </ul>
+
+              - type: custom-api
+                title: 公开仓库
+                cache: 2m
+                url: http://127.0.0.1:4782/api/repos?scope=public
+                template: |
+                  <ul class="list list-gap-14 collapsible-container" data-collapse-after="8">
+                    {{ range .JSON.Array "items" }}
+                    <li>
+                      <div class="flex justify-between gap-10 items-center">
+                        <a class="size-h4 color-highlight text-truncate" href="{{ .String "url" }}" target="_blank" rel="noreferrer">{{ .String "name" }}</a>
+                        <span class="zh-badge shrink-0">{{ .String "language" }}</span>
+                      </div>
+                      <div class="color-paragraph size-h5 margin-top-3">{{ .String "description" }}</div>
+                      <ul class="list-horizontal-text size-h6 margin-top-3">
+                        <li>{{ .String "updatedText" }}更新</li>
+                        <li>{{ .String "updatedDate" }}</li>
+                      </ul>
+                    </li>
+                    {{ end }}
+                  </ul>
+
+              - type: custom-api
+                title: 私有仓库
+                cache: 2m
+                url: http://127.0.0.1:4782/api/repos?scope=private
+                template: |
+                  <ul class="list list-gap-14 collapsible-container" data-collapse-after="8">
+                    {{ range .JSON.Array "items" }}
+                    <li>
+                      <div class="flex justify-between gap-10 items-center">
+                        <a class="size-h4 color-highlight text-truncate" href="{{ .String "url" }}" target="_blank" rel="noreferrer">{{ .String "name" }}</a>
+                        <span class="zh-badge shrink-0">{{ .String "language" }}</span>
+                      </div>
+                      <div class="color-paragraph size-h5 margin-top-3">{{ .String "description" }}</div>
+                      <ul class="list-horizontal-text size-h6 margin-top-3">
+                        <li>{{ .String "updatedText" }}更新</li>
+                        <li>{{ .String "updatedDate" }}</li>
+                      </ul>
+                    </li>
+                    {{ end }}
+                  </ul>
+
+          - type: custom-api
+            title: 收藏的开源零件 (Stars)
+            cache: 5m
+            url: http://127.0.0.1:4782/api/stars
+            template: |
+              <ul class="list list-gap-14 collapsible-container" data-collapse-after="6">
+                {{ range .JSON.Array "items" }}
+                <li>
+                  <div class="flex justify-between gap-10 items-center">
+                    <a class="size-h4 color-primary text-truncate" href="{{ .String "url" }}" target="_blank" rel="noreferrer">{{ .String "fullName" }}</a>
+                    <span class="size-h6 color-highlight shrink-0">★ {{ .String "starsText" }}</span>
+                  </div>
+                  <div class="color-paragraph size-h5 margin-top-3">{{ .String "description" }}</div>
+                  <ul class="list-horizontal-text size-h6 margin-top-3">
+                    <li>{{ .String "language" }}</li>
+                  </ul>
+                </li>
+                {{ end }}
+              </ul>
+
+      - size: small
+        widgets:
+          - type: custom-api
+            title: 核心仓库状态
+            cache: 2m
+            url: http://127.0.0.1:4782/api/activity
+            template: |
+              <ul class="list list-gap-12">
+                {{ range .JSON.Array "featured" }}
+                <li>
+                  <div class="flex justify-between gap-8 items-center">
+                    <a class="color-highlight text-truncate" href="{{ .String "url" }}" target="_blank" rel="noreferrer">{{ .String "name" }}</a>
+                    <span class="size-h6 shrink-0">{{ .String "updatedText" }}</span>
+                  </div>
+                  <div class="size-h6 text-truncate">{{ .String "language" }} · {{ .String "visibilityLabel" }}</div>
+                </li>
+                {{ end }}
+              </ul>
+
+          - type: custom-api
+            title: 最近 GitHub 动态
+            cache: 2m
+            url: http://127.0.0.1:4782/api/activity
+            template: |
+              <ul class="list list-gap-12 collapsible-container" data-collapse-after="6">
+                {{ range .JSON.Array "events" }}
+                <li>
+                  <a class="color-highlight" href="{{ .String "url" }}" target="_blank" rel="noreferrer">{{ .String "repo" }}</a>
+                  <span class="color-paragraph"> {{ .String "action" }}</span>
+                  <div class="size-h6">{{ .String "timeText" }}</div>
+                </li>
+                {{ end }}
+              </ul>

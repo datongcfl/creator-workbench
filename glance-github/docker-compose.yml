@@ -1,0 +1,19 @@
+services:
+  github-bridge:
+    image: node:24-alpine
+    working_dir: /app
+    volumes:
+      - ./github-bridge.mjs:/app/github-bridge.mjs:ro
+    command: ["node", "github-bridge.mjs"]
+    restart: unless-stopped
+
+  glance:
+    image: glanceapp/glance:v0.8.8
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./glance.yml:/app/config/glance.yml:ro
+      - ./assets:/app/assets:ro
+    depends_on:
+      - github-bridge
+    restart: unless-stopped

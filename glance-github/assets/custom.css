@@ -1,0 +1,18 @@
+/* 仅注入开源中文字体栈与极轻量标签样式，100% 保留 Glance 原版布局、字号与色彩体系 */
+:root {
+  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+.zh-badge {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  border: 1px solid var(--color-widget-content-border);
+  color: var(--color-text-subdue);
+}

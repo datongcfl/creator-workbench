@@ -3,3 +3,6 @@ node_modules/
 Thumbs.db
 *.log
 .env
+glance-github/bin/
+glance-github/upstream-src/
+

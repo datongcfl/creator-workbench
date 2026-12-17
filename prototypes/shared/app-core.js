@@ -7,6 +7,7 @@ import {
   INITIAL_INBOX,
   LONG_TEXT_SAMPLE,
 } from './data.js';
+import { mountArtCanvases, stopArtCanvases } from './art-canvases.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -24,13 +25,14 @@ export function initWorkbenchApp({ variant }) {
     variant, // 'a' | 'b'
     view: params.get('view') === 'workbench' ? 'workbench' : 'showcase',
     cat: params.get('cat') || 'all',
-    wbTab: params.get('tab') || 'focus', // 'focus' | 'reviews' | 'projects' | 'inbox'
+    wbTab: params.get('tab') || 'reviews', // 'reviews' | 'projects' | 'inbox'
     uiState: ['normal', 'loading', 'empty', 'error', 'long'].includes(params.get('state'))
       ? params.get('state')
       : 'normal',
     selectedWorkId: params.get('work') || null,
     handoffWorkId: null,
     showHiddenDirs: false,
+    qaOpen: false,
     projects: structuredClone(INITIAL_PROJECTS),
     reviews: structuredClone(INITIAL_REVIEWS),
     inbox: structuredClone(INITIAL_INBOX),
@@ -47,7 +49,7 @@ export function initWorkbenchApp({ variant }) {
     const next = new URLSearchParams();
     next.set('view', state.view);
     if (state.cat !== 'all') next.set('cat', state.cat);
-    if (state.view === 'workbench' && state.wbTab !== 'focus') next.set('tab', state.wbTab);
+    if (state.view === 'workbench' && state.wbTab !== 'reviews') next.set('tab', state.wbTab);
     if (state.selectedWorkId) next.set('work', state.selectedWorkId);
     if (state.uiState !== 'normal') next.set('state', state.uiState);
     const qs = next.toString();
@@ -83,37 +85,48 @@ export function initWorkbenchApp({ variant }) {
     };
   }
 
+  function renderArtMedia(p, extraClass = '') {
+    if (p.artType === 'image') {
+      return `
+        <div class="art-frame ${extraClass}">
+          <img src="${escapeHtml(p.imageSrc)}" alt="${escapeHtml(p.imageAlt || p.title)}" loading="lazy" />
+        </div>
+      `;
+    }
+    return `
+      <div class="art-frame ${extraClass}">
+        <canvas class="art-canvas" data-art="${escapeHtml(p.artKey)}" aria-label="${escapeHtml(p.title)} 交互画布"></canvas>
+      </div>
+    `;
+  }
+
   function renderHeader() {
-    const otherLink = state.variant === 'a'
-      ? '../b-atelier/'
-      : '../a-editorial/';
-    const otherLabel = state.variant === 'a'
-      ? '切到方案 B：墨夜实验室'
-      : '切到方案 A：温纸书房';
+    const otherLink = state.variant === 'a' ? '../b-atelier/' : '../a-editorial/';
+    const otherLabel = state.variant === 'a' ? '东京午夜 B' : '北欧银盐 A';
 
     return `
       <header class="site-header">
         <div class="container header-inner">
-          <div class="brand-block min-w-0">
-            <a class="brand-link" href="../index.html" title="返回双方案对比入口">
-              <span class="brand-mark" aria-hidden="true">${state.variant === 'a' ? '印' : '◈'}</span>
-              <span class="brand-name truncate">${escapeHtml(CREATOR_PROFILE.handle)}</span>
+          <div class="brand-group min-w-0">
+            <a class="brand-wordmark" href="../index.html" title="返回方案对比">
+              <span class="brand-dot" aria-hidden="true"></span>
+              <span>${escapeHtml(CREATOR_PROFILE.handle)}</span>
             </a>
-            <span class="brand-meta truncate">${state.variant === 'a' ? '方案 A · 温纸书房' : '方案 B · 墨夜实验室'}</span>
+            <span class="brand-edition">${state.variant === 'a' ? 'Nordic Gallery' : 'Tokyo Midnight'}</span>
           </div>
 
-          <nav class="mode-switch" aria-label="正反双面切换">
-            <button type="button" class="mode-btn ${state.view === 'showcase' ? 'is-active' : ''}" data-action="set-view" data-view="showcase">
-              正面 · 公开展厅
+          <nav class="nav-center" aria-label="双面视图切换">
+            <button type="button" class="nav-tab ${state.view === 'showcase' ? 'is-active' : ''}" data-action="set-view" data-view="showcase">
+              公开展厅
             </button>
-            <button type="button" class="mode-btn ${state.view === 'workbench' ? 'is-active' : ''}" data-action="set-view" data-view="workbench">
-              背面 · 私人 AI 工坊
+            <button type="button" class="nav-tab ${state.view === 'workbench' ? 'is-active' : ''}" data-action="set-view" data-view="workbench">
+              私人工坊
             </button>
           </nav>
 
-          <div class="header-utils">
-            <a class="ghost-link" href="${otherLink}">${otherLabel}</a>
-            <a class="ghost-link" href="../index.html">对比页</a>
+          <div class="nav-right">
+            <a class="subtle-link" href="${otherLink}">${otherLabel}</a>
+            <a class="subtle-link" href="../index.html">对比</a>
           </div>
         </div>
       </header>
@@ -123,35 +136,34 @@ export function initWorkbenchApp({ variant }) {
   function renderStatePlaceholder(scopeLabel) {
     if (state.uiState === 'loading') {
       return `
-        <section class="state-panel" aria-live="polite" aria-busy="true">
-          <div class="skeleton-line w-40"></div>
-          <div class="skeleton-grid">
-            <div class="skeleton-card"></div>
-            <div class="skeleton-card"></div>
-            <div class="skeleton-card"></div>
+        <section class="state-block" aria-live="polite" aria-busy="true">
+          <div class="skel-bar"></div>
+          <div class="skel-grid">
+            <div class="skel-box"></div>
+            <div class="skel-box"></div>
           </div>
-          <p class="muted-note">正在同步 ${escapeHtml(scopeLabel)} 数据…</p>
+          <p class="muted-line">正在同步 ${escapeHtml(scopeLabel)}…</p>
         </section>
       `;
     }
     if (state.uiState === 'empty') {
       return `
-        <section class="state-panel is-empty" aria-live="polite">
-          <h2 class="panel-title">当前筛选下还没有内容</h2>
-          <p class="body-copy">原因：该分类暂未上架公开作品，或所有条目已归档。你可以切换「全部作品」，或回到背面工坊将打磨完成的真身一键上架。</p>
-          <div class="action-row">
+        <section class="state-block" aria-live="polite">
+          <h2 class="state-title">当前分类还没有公开作品</h2>
+          <p class="body-text">该分类下的项目还在工坊打磨，或已暂时撤回。你可以查看全部作品，或去工坊把成熟项目上架。</p>
+          <div class="btn-row">
             <button type="button" class="btn-primary" data-action="reset-normal">恢复正常视图</button>
-            <button type="button" class="btn-secondary" data-action="set-view" data-view="workbench">去工坊上架作品</button>
+            <button type="button" class="btn-ghost" data-action="set-view" data-view="workbench">前往私人工坊</button>
           </div>
         </section>
       `;
     }
     if (state.uiState === 'error') {
       return `
-        <section class="state-panel is-error" role="alert">
-          <h2 class="panel-title">未能连接到 GitHub / 腾讯云同步接口</h2>
-          <p class="body-copy">可能原因：国内网络抖动或 GitHub API 速率限制。你的本地真身文件与已缓存索引未受影响，可稍后重试或切换仅本地模式。</p>
-          <div class="action-row">
+        <section class="state-block is-error" role="alert">
+          <h2 class="state-title">未能连接 GitHub 与腾讯云同步接口</h2>
+          <p class="body-text">本地真身目录与已缓存作品索引完好无损。你可以稍后重连，或继续在离线缓存下浏览。</p>
+          <div class="btn-row">
             <button type="button" class="btn-primary" data-action="reset-normal">重新连接</button>
           </div>
         </section>
@@ -163,50 +175,40 @@ export function initWorkbenchApp({ variant }) {
   function renderShowcaseView() {
     const published = getPublishedProjects();
     const filterBar = `
-      <div class="filter-bar" role="tablist" aria-label="作品分类筛选">
+      <div class="filter-strip" role="tablist" aria-label="作品分类筛选">
         ${CATEGORIES.map((c) => `
-          <button type="button" role="tab" aria-selected="${state.cat === c.id}" class="filter-pill ${state.cat === c.id ? 'is-active' : ''}" data-action="set-cat" data-cat="${c.id}">
+          <button type="button" role="tab" aria-selected="${state.cat === c.id}" class="filter-btn ${state.cat === c.id ? 'is-active' : ''}" data-action="set-cat" data-cat="${c.id}">
             ${escapeHtml(c.label)}
           </button>
         `).join('')}
+        <span class="filter-count num">${published.length} 件已上架</span>
       </div>
     `;
 
     const hero = `
-      <section class="hero-section">
-        <p class="eyebrow">PUBLIC SHOWCASE · ${escapeHtml(CREATOR_PROFILE.publishTarget)}</p>
-        <h1 class="hero-title">只把真正打磨过关的作品，端出来请程序员挑刺。</h1>
-        <p class="hero-lead">
-          这里不放半成品，只留经过实测、代码可跑的创作：三维诗词星系、零依赖商机剧场、纯 CPU 钢琴可视化、WebGL2 莲花与工具脚本。每个作品都附带动机、踩坑记录和 GitHub 源码。
+      <section class="showcase-hero">
+        <p class="kicker">${escapeHtml(CREATOR_PROFILE.publishTarget)} · ${escapeHtml(CREATOR_PROFILE.name)}</p>
+        <h1 class="display-title">只把打磨过关的作品端上台面，<br class="desktop-br" />请真程序员挑刺。</h1>
+        <p class="hero-sub">
+          不堆半成品。这里只留经过实测、代码可跑的创作——音乐可视化、三维诗词星系、零依赖证据树与工程脚本，附带踩坑笔记与 GitHub 直评。
         </p>
-        <div class="hero-meta-row">
-          <span class="meta-chip"><strong class="num">${published.length}</strong> 件已上架精品</span>
-          <span class="meta-chip">GitHub 直评 + 本地兜底留言</span>
-          <span class="meta-chip">由后台 AI 工坊一键发布</span>
-        </div>
       </section>
     `;
 
     if (state.uiState === 'loading' || state.uiState === 'empty' || state.uiState === 'error') {
-      return `
-        <main class="container page-main">
-          ${hero}
-          ${filterBar}
-          ${renderStatePlaceholder('公开展厅')}
-        </main>
-      `;
+      return `<main class="container main-wrap">${hero}${filterBar}${renderStatePlaceholder('公开展厅')}</main>`;
     }
 
     if (published.length === 0) {
       return `
-        <main class="container page-main">
+        <main class="container main-wrap">
           ${hero}
           ${filterBar}
-          <section class="state-panel is-empty">
-            <h2 class="panel-title">当前分类暂无上架作品</h2>
-            <p class="body-copy">原因：该分类下的项目还在工坊打磨中。你可以切回「全部作品」查看已发布的成果。</p>
-            <div class="action-row">
-              <button type="button" class="btn-primary" data-action="set-cat" data-cat="all">查看全部作品</button>
+          <section class="state-block">
+            <h2 class="state-title">当前分类暂无上架作品</h2>
+            <p class="body-text">该分类下的项目仍在工坊打磨中。</p>
+            <div class="btn-row">
+              <button type="button" class="btn-primary" data-action="set-cat" data-cat="all">查看全部</button>
             </div>
           </section>
         </main>
@@ -216,34 +218,33 @@ export function initWorkbenchApp({ variant }) {
     const displayItems = published.map(getProjectDisplay);
 
     if (state.variant === 'a') {
-      // 方案 A：编辑部发丝线列表 + 克制画廊网格
+      // 方案 A：北欧银盐画廊 — 纯净非对称编辑部编排（无盒套盒）
       return `
-        <main class="container page-main">
+        <main class="container main-wrap">
           ${hero}
           ${filterBar}
-          <section class="editorial-gallery" aria-label="公开作品列表">
+          <section class="gallery-stream" aria-label="公开作品目录">
             ${displayItems.map((p) => `
-              <article class="work-row">
-                <div class="work-row-main min-w-0">
-                  <div class="work-row-head">
-                    <span class="work-num num">${escapeHtml(p.indexLabel)}</span>
-                    <span class="work-cat">${escapeHtml(p.categoryLabel)}</span>
-                    <span class="work-stage">${escapeHtml(p.stageLabel)}</span>
+              <article class="gallery-entry">
+                <div class="entry-copy min-w-0">
+                  <div class="entry-meta">
+                    <span class="entry-index num">${escapeHtml(p.indexLabel)}</span>
+                    <span>${escapeHtml(p.categoryLabel)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>${escapeHtml(p.updatedAt)}</span>
                   </div>
-                  <h2 class="work-title">${escapeHtml(p.title)}</h2>
-                  <p class="work-desc">${escapeHtml(p.subtitle)}</p>
-                  <div class="tech-row">
-                    ${p.techStack.map((t) => `<span class="tech-tag">${escapeHtml(t)}</span>`).join('')}
-                  </div>
-                  <div class="work-actions">
+                  <h2 class="entry-title">${escapeHtml(p.title)}</h2>
+                  <p class="entry-desc">${escapeHtml(p.subtitle)}</p>
+                  <p class="entry-stack">${p.techStack.map(escapeHtml).join(' · ')}</p>
+                  <div class="btn-row">
                     <button type="button" class="btn-primary" data-action="open-work" data-id="${p.id}">
-                      看创作思路与程序员点评（<span class="num">${p.comments.length}</span>）
+                      思路与点评（<span class="num">${p.comments.length}</span>）
                     </button>
-                    <a class="btn-secondary" href="${escapeHtml(p.repoUrl)}" target="_blank" rel="noreferrer">GitHub 源码</a>
+                    <a class="text-action" href="${escapeHtml(p.repoUrl)}" target="_blank" rel="noreferrer">GitHub 源码 ↗</a>
                   </div>
                 </div>
-                <div class="work-row-media">
-                  <div class="preview-frame">${p.previewSvg}</div>
+                <div class="entry-visual">
+                  ${renderArtMedia(p)}
                 </div>
               </article>
             `).join('')}
@@ -252,54 +253,53 @@ export function initWorkbenchApp({ variant }) {
       `;
     }
 
-    // 方案 B：暗夜实验室 — 第一件旗舰聚焦 + 下方非对称双列展板
+    // 方案 B：东京午夜实验室 — 旗舰作品舞台聚焦 + 精密双列展板
     const [lead, ...rest] = displayItems;
     return `
-      <main class="container page-main">
+      <main class="container main-wrap">
         ${hero}
         ${filterBar}
-        <section class="atelier-showcase" aria-label="旗舰展品与作品展板">
-          <article class="lead-stage">
-            <div class="lead-media">
-              <div class="preview-frame">${lead.previewSvg}</div>
+        <section class="midnight-stage" aria-label="旗舰展品与作品展板">
+          <article class="lead-feature">
+            <div class="lead-visual">
+              ${renderArtMedia(lead)}
             </div>
-            <div class="lead-info min-w-0">
-              <div class="work-row-head">
-                <span class="work-num num">FEATURED · ${escapeHtml(lead.indexLabel)}</span>
-                <span class="work-cat">${escapeHtml(lead.categoryLabel)}</span>
+            <div class="lead-copy min-w-0">
+              <div class="entry-meta">
+                <span class="entry-index num">${escapeHtml(lead.indexLabel)}</span>
+                <span>${escapeHtml(lead.categoryLabel)}</span>
+                <span aria-hidden="true">·</span>
+                <span>${escapeHtml(lead.stageLabel)}</span>
               </div>
               <h2 class="lead-title">${escapeHtml(lead.title)}</h2>
-              <p class="work-desc">${escapeHtml(lead.subtitle)}</p>
-              <p class="lead-note">${escapeHtml(lead.motivation)}</p>
-              <div class="tech-row">
-                ${lead.techStack.map((t) => `<span class="tech-tag">${escapeHtml(t)}</span>`).join('')}
-              </div>
-              <div class="work-actions">
+              <p class="entry-desc">${escapeHtml(lead.subtitle)}</p>
+              <p class="entry-stack">${lead.techStack.map(escapeHtml).join(' · ')}</p>
+              <div class="btn-row">
                 <button type="button" class="btn-primary" data-action="open-work" data-id="${lead.id}">
-                  进入试玩笔记与点评（<span class="num">${lead.comments.length}</span>）
+                  试玩笔记与点评（<span class="num">${lead.comments.length}</span>）
                 </button>
-                <a class="btn-secondary" href="${escapeHtml(lead.repoUrl)}" target="_blank" rel="noreferrer">查看仓库</a>
+                <a class="text-action" href="${escapeHtml(lead.repoUrl)}" target="_blank" rel="noreferrer">查看源码 ↗</a>
               </div>
             </div>
           </article>
 
           ${rest.length > 0 ? `
-            <div class="atelier-grid">
+            <div class="exhibit-grid">
               ${rest.map((p) => `
-                <article class="atelier-card min-w-0">
-                  <div class="preview-frame">${p.previewSvg}</div>
-                  <div class="atelier-card-body min-w-0">
-                    <div class="work-row-head">
-                      <span class="work-num num">${escapeHtml(p.indexLabel)}</span>
-                      <span class="work-cat">${escapeHtml(p.categoryLabel)}</span>
+                <article class="exhibit-item min-w-0">
+                  ${renderArtMedia(p)}
+                  <div class="exhibit-body min-w-0">
+                    <div class="entry-meta">
+                      <span class="entry-index num">${escapeHtml(p.indexLabel)}</span>
+                      <span>${escapeHtml(p.categoryLabel)}</span>
                     </div>
-                    <h3 class="atelier-card-title">${escapeHtml(p.title)}</h3>
-                    <p class="work-desc clamp-2">${escapeHtml(p.subtitle)}</p>
-                    <div class="work-actions">
-                      <button type="button" class="btn-secondary" data-action="open-work" data-id="${p.id}">
-                        详情与点评（<span class="num">${p.comments.length}</span>）
+                    <h3 class="exhibit-title">${escapeHtml(p.title)}</h3>
+                    <p class="entry-desc clamp-2">${escapeHtml(p.subtitle)}</p>
+                    <div class="exhibit-foot">
+                      <button type="button" class="text-action-btn" data-action="open-work" data-id="${p.id}">
+                        笔记与点评（<span class="num">${p.comments.length}</span>）
                       </button>
-                      <a class="ghost-link" href="${escapeHtml(p.repoUrl)}" target="_blank" rel="noreferrer">源码 ↗</a>
+                      <a class="text-action" href="${escapeHtml(p.repoUrl)}" target="_blank" rel="noreferrer">源码 ↗</a>
                     </div>
                   </div>
                 </article>
@@ -314,54 +314,55 @@ export function initWorkbenchApp({ variant }) {
   function renderWorkbenchReviews() {
     const pendingCount = state.reviews.filter((r) => r.status === 'pending').length;
     return `
-      <section class="wb-section" aria-label="24小时云上 Agent 审片台">
-        <div class="section-head">
+      <section class="wb-pane" aria-label="24小时云上 Agent 审片台">
+        <div class="pane-head">
           <div>
-            <h2 class="section-title">24h 云上 Agent 审片台</h2>
-            <p class="section-sub">云端助理持续修缺陷、压体积、跑体检；你只管像总编一样点头合并或打回重改。</p>
+            <h2 class="pane-title">24h 云上 Agent 审片台</h2>
+            <p class="pane-sub">云端助理负责修缺陷、压体积与夜间巡检，你只管拍板或打回。</p>
           </div>
-          <span class="status-pill num">${pendingCount} 条待拍板</span>
+          <span class="pane-metric num">${pendingCount} 条待拍板</span>
         </div>
 
-        <div class="review-list">
+        <div class="ledger-list">
           ${state.reviews.map((r) => {
             const isRejecting = state.rejectingId === r.id;
-            const statusText = r.status === 'approved' ? '已批准合并' : r.status === 'rejected' ? '已退回重改' : '待审片';
-            const statusCls = r.status === 'approved' ? 'is-ok' : r.status === 'rejected' ? 'is-warn' : '';
+            const statusText = r.status === 'approved' ? '已合并' : r.status === 'rejected' ? '已退回' : '待审';
+            const statusCls = r.status === 'approved' ? 'is-ok' : r.status === 'rejected' ? 'is-warn' : 'is-pending';
             return `
-              <article class="wb-item min-w-0">
-                <div class="wb-item-top">
-                  <div class="wb-item-tags">
-                    <span class="mono-badge">${escapeHtml(r.repo)}</span>
-                    <span class="mono-badge">${escapeHtml(r.prNumber)}</span>
-                    <span class="muted-text">${escapeHtml(r.agentName)} · ${escapeHtml(r.time)}</span>
+              <article class="ledger-row min-w-0">
+                <div class="ledger-top">
+                  <div class="ledger-meta">
+                    <span class="mono-id">${escapeHtml(r.repo)} · ${escapeHtml(r.prNumber)}</span>
+                    <span>${escapeHtml(r.agentName)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>${escapeHtml(r.time)}</span>
                   </div>
-                  <span class="status-pill ${statusCls}">${statusText}</span>
+                  <span class="state-dot ${statusCls}">${statusText}</span>
                 </div>
-                <h3 class="wb-item-title">${escapeHtml(r.title)}</h3>
-                <p class="body-copy">${escapeHtml(r.summary)}</p>
-                <p class="mono-meta">${escapeHtml(r.diffStats)}</p>
+                <h3 class="ledger-title">${escapeHtml(r.title)}</h3>
+                <p class="body-text">${escapeHtml(r.summary)}</p>
+                <p class="mono-path">${escapeHtml(r.diffStats)}</p>
 
                 ${r.status === 'rejected' && r.feedback ? `
-                  <p class="feedback-note">退回意见：${escapeHtml(r.feedback)}</p>
+                  <p class="reject-echo">退回意见：${escapeHtml(r.feedback)}</p>
                 ` : ''}
 
                 ${r.status === 'pending' ? `
-                  <div class="work-actions">
-                    <button type="button" class="btn-primary" ${state.busyKey === `approve-${r.id}` ? 'disabled' : ''} data-action="approve-review" data-id="${r.id}">
-                      ${state.busyKey === `approve-${r.id}` ? '合并中…' : '批准合并'}
+                  <div class="btn-row">
+                    <button type="button" class="btn-row-approve" ${state.busyKey === `approve-${r.id}` ? 'disabled' : ''} data-action="approve-review" data-id="${r.id}">
+                      ${state.busyKey === `approve-${r.id}` ? '处理中…' : '批准合并'}
                     </button>
-                    <button type="button" class="btn-secondary" data-action="toggle-reject" data-id="${r.id}">
-                      ${isRejecting ? '取消退回' : '退回重改'}
+                    <button type="button" class="text-action-btn" data-action="toggle-reject" data-id="${r.id}">
+                      ${isRejecting ? '取消' : '退回重改'}
                     </button>
                   </div>
                 ` : ''}
 
                 ${isRejecting ? `
                   <form class="inline-form" data-form="reject-review" data-id="${r.id}" novalidate>
-                    <label class="field-label" for="reject-input-${r.id}">告诉云端 Agent 哪里不满意</label>
-                    <div class="inline-input-row">
-                      <input id="reject-input-${r.id}" name="feedback" type="text" class="text-input" placeholder="例如：把手机端间距再收紧一点，不要改原有配色" />
+                    <label class="field-label" for="reject-input-${r.id}">给云端 Agent 的修改意见</label>
+                    <div class="inline-row">
+                      <input id="reject-input-${r.id}" name="feedback" type="text" class="text-input" placeholder="例如：把手机端间距再收紧一点，不要改现有配色" />
                       <button type="submit" class="btn-primary">发回重改</button>
                     </div>
                     <p class="field-error" id="reject-err-${r.id}" hidden></p>
@@ -378,49 +379,48 @@ export function initWorkbenchApp({ variant }) {
   function renderWorkbenchProjects() {
     const items = state.projects.map(getProjectDisplay);
     return `
-      <section class="wb-section" aria-label="唯一真身项目目录">
-        <div class="section-head">
+      <section class="wb-pane" aria-label="唯一真身项目">
+        <div class="pane-head">
           <div>
-            <h2 class="section-title">唯一“真身”项目（防狗熊掰棒子）</h2>
-            <p class="section-sub">每个想法只认一个主仓库与一个本地真身目录；隔几个月回来升级，永远对着真身接着长。</p>
+            <h2 class="pane-title">唯一“真身”项目</h2>
+            <p class="pane-sub">每个想法只认一个主仓库与一个本地目录；隔几个月回来升级，永远对着真身接着长。</p>
           </div>
-          <button type="button" class="ghost-btn" data-action="toggle-hidden-dirs">
-            ${state.showHiddenDirs ? '收起历史残留' : `已自动隐藏 ${HIDDEN_RESIDUE_DIRS.length} 个测试残留`}
+          <button type="button" class="text-action-btn" data-action="toggle-hidden-dirs">
+            ${state.showHiddenDirs ? '收起历史残留' : `隐藏了 ${HIDDEN_RESIDUE_DIRS.length} 个测试残留`}
           </button>
         </div>
 
         ${state.showHiddenDirs ? `
-          <div class="residue-box">
-            <p class="residue-title">以下历史试验目录已自动折叠出主视线（未删除硬盘文件）：</p>
-            <ul class="residue-list">
+          <div class="residue-drawer">
+            <p class="residue-caption">以下历史试验目录已折叠出主视线（未删除硬盘文件）：</p>
+            <ul class="residue-ul">
               ${HIDDEN_RESIDUE_DIRS.map((d) => `<li><code>${escapeHtml(d.name)}</code><span>${escapeHtml(d.reason)}</span></li>`).join('')}
             </ul>
           </div>
         ` : ''}
 
-        <div class="project-list">
+        <div class="ledger-list">
           ${items.map((p) => `
-            <article class="wb-item min-w-0">
-              <div class="wb-item-top">
-                <div class="wb-item-tags">
-                  <span class="mono-badge">${escapeHtml(p.stageLabel)}</span>
-                  <span class="muted-text">最近更新 ${escapeHtml(p.updatedAt)}</span>
+            <article class="ledger-row min-w-0">
+              <div class="ledger-top">
+                <div class="ledger-meta">
+                  <span class="mono-id">${escapeHtml(p.indexLabel)} · ${escapeHtml(p.stageLabel)}</span>
+                  <span>${escapeHtml(p.updatedAt)}</span>
                 </div>
-                <span class="status-pill ${p.published ? 'is-ok' : ''}">${p.published ? '已上架公开展厅' : '仅在工坊打磨'}</span>
+                <div class="switch-wrap">
+                  <span class="switch-label">${p.published ? '已上架展厅' : '仅在工坊'}</span>
+                  <button type="button" role="switch" aria-checked="${p.published}" aria-label="切换${escapeHtml(p.title)}上架状态" class="switch-btn ${p.published ? 'is-on' : ''}" data-action="toggle-publish" data-id="${p.id}">
+                    <span class="switch-thumb"></span>
+                  </button>
+                </div>
               </div>
-              <h3 class="wb-item-title">${escapeHtml(p.title)}</h3>
-              <p class="body-copy">${escapeHtml(p.handoffSummary)}</p>
-              <p class="mono-meta">真身路径：${escapeHtml(p.localPath)}</p>
-              <div class="work-actions">
-                <button type="button" class="btn-primary" data-action="open-handoff" data-id="${p.id}">
-                  复制跨 AI 接力棒
-                </button>
-                <button type="button" class="btn-secondary" data-action="simulate-launch" data-id="${p.id}">
-                  本机一键开工
-                </button>
-                <button type="button" class="ghost-btn" data-action="toggle-publish" data-id="${p.id}">
-                  ${p.published ? '从展厅撤回' : '上架到公开展厅'}
-                </button>
+              <h3 class="ledger-title">${escapeHtml(p.title)}</h3>
+              <p class="body-text">${escapeHtml(p.handoffSummary)}</p>
+              <p class="mono-path">${escapeHtml(p.localPath)}</p>
+              <div class="btn-row">
+                <button type="button" class="btn-ghost" data-action="open-handoff" data-id="${p.id}">复制跨 AI 接力棒</button>
+                <button type="button" class="text-action-btn" data-action="simulate-launch" data-id="${p.id}">本机一键开工</button>
+                <button type="button" class="text-action-btn" data-action="open-work" data-id="${p.id}">预览详情</button>
               </div>
             </article>
           `).join('')}
@@ -431,61 +431,62 @@ export function initWorkbenchApp({ variant }) {
 
   function renderWorkbenchInbox() {
     return `
-      <section class="wb-section" aria-label="多 AI 统一收件台">
-        <div class="section-head">
+      <section class="wb-pane" aria-label="多 AI 统一收件台">
+        <div class="pane-head">
           <div>
-            <h2 class="section-title">多 AI 统一收件台</h2>
-            <p class="section-sub">在 Google AI、ChatGPT、Muse、豆包或 GitHub 看到的零散灵感与零件，统一先丢进这里。</p>
+            <h2 class="pane-title">多 AI 统一收件台</h2>
+            <p class="pane-sub">Google AI、ChatGPT、Muse、豆包或 GitHub 看到的碎片，统一先丢进来。<span class="nowrap-hint">（按 <kbd>/</kbd> 聚焦）</span></p>
           </div>
         </div>
 
         <form class="capture-form" data-form="add-inbox" novalidate>
-          <div class="capture-grid">
+          <div class="capture-fields">
             <div class="field-group">
-              <label class="field-label" for="inbox-source">来源平台</label>
+              <label class="field-label" for="inbox-source">来源</label>
               <select id="inbox-source" name="source" class="select-input">
                 <option value="Google AI">Google AI</option>
                 <option value="ChatGPT">ChatGPT</option>
                 <option value="Muse">Muse</option>
                 <option value="GitHub">GitHub</option>
-                <option value="豆包 / 国内 Agent">豆包 / 国内 Agent</option>
+                <option value="豆包">豆包</option>
               </select>
             </div>
-            <div class="field-group flex-grow">
-              <label class="field-label" for="inbox-title">零件链接 / 灵感标题</label>
-              <input id="inbox-title" name="title" type="text" class="text-input" placeholder="贴一条 GitHub 仓库链接，或记一句刚冒出来的想法" />
+            <div class="field-group flex-1">
+              <label class="field-label" for="inbox-title">链接或一句话灵感</label>
+              <input id="inbox-title" name="title" type="text" class="text-input" placeholder="贴 GitHub 仓库链接，或记一句新想法" />
               <p class="field-error" id="inbox-title-err" hidden></p>
             </div>
           </div>
           <div class="field-group">
-            <label class="field-label" for="inbox-note">一句话备注（可留空，后续由 AI 自动补全）</label>
-            <input id="inbox-note" name="note" type="text" class="text-input" placeholder="比如：适合拿来改造成桌面电子小玩意，或「AI陈」反吹牛选题" />
+            <label class="field-label" for="inbox-note">备注（可选）</label>
+            <input id="inbox-note" name="note" type="text" class="text-input" placeholder="打算拿来当什么零件，或标为「AI陈」选题" />
           </div>
-          <div class="action-row">
-            <button type="submit" class="btn-primary" ${state.busyKey === 'add-inbox' ? 'disabled' : ''}>
-              ${state.busyKey === 'add-inbox' ? '收入中…' : '收进统一台子'}
+          <div class="btn-row">
+            <button type="submit" class="btn-ghost" ${state.busyKey === 'add-inbox' ? 'disabled' : ''}>
+              ${state.busyKey === 'add-inbox' ? '处理中…' : '收进台子'}
             </button>
           </div>
         </form>
 
-        <div class="inbox-list">
+        <div class="ledger-list">
           ${state.inbox.map((item) => `
-            <article class="wb-item min-w-0">
-              <div class="wb-item-top">
-                <div class="wb-item-tags">
-                  <span class="mono-badge">${escapeHtml(item.source)}</span>
-                  ${item.isVideoTopic ? '<span class="status-pill is-warn">AI陈选题</span>' : ''}
-                  <span class="muted-text">${escapeHtml(item.time)}</span>
+            <article class="ledger-row min-w-0">
+              <div class="ledger-top">
+                <div class="ledger-meta">
+                  <span class="mono-id">${escapeHtml(item.source)}</span>
+                  <span>${escapeHtml(item.time)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>归属 ${escapeHtml(item.targetProject)}</span>
                 </div>
-                <span class="muted-text">归属：${escapeHtml(item.targetProject)}</span>
+                ${item.isVideoTopic ? '<span class="state-dot is-warn">AI陈选题</span>' : ''}
               </div>
-              <h3 class="wb-item-title">${escapeHtml(item.title)}</h3>
-              ${item.note ? `<p class="body-copy">${escapeHtml(item.note)}</p>` : ''}
-              <div class="work-actions">
-                <button type="button" class="ghost-btn" data-action="toggle-topic" data-id="${item.id}">
+              <h3 class="ledger-title">${escapeHtml(item.title)}</h3>
+              ${item.note ? `<p class="body-text">${escapeHtml(item.note)}</p>` : ''}
+              <div class="btn-row">
+                <button type="button" class="text-action-btn" data-action="toggle-topic" data-id="${item.id}">
                   ${item.isVideoTopic ? '取消选题标记' : '标为「AI陈」选题'}
                 </button>
-                <button type="button" class="ghost-btn" data-action="delete-inbox" data-id="${item.id}">移出收件台</button>
+                <button type="button" class="text-action-btn" data-action="delete-inbox" data-id="${item.id}">移出</button>
               </div>
             </article>
           `).join('')}
@@ -495,40 +496,41 @@ export function initWorkbenchApp({ variant }) {
   }
 
   function renderWorkbenchView() {
-    const summaryBar = `
-      <section class="wb-banner">
-        <div class="min-w-0">
-          <p class="eyebrow">PRIVATE AI WORKBENCH · ${escapeHtml(CREATOR_PROFILE.vpsSpec)}</p>
-          <h1 class="hero-title">总编控制台：少开新坑，让 24 小时 AI 把 0.3 磨成 1.0。</h1>
+    const pendingReviews = state.reviews.filter((r) => r.status === 'pending').length;
+    const publishedCount = state.projects.filter((p) => p.published).length;
+
+    // 紧贴 gemini-frontend-design：后台工坊直入内容，禁止大横幅，改为紧凑一行状态条
+    const statusStrip = `
+      <div class="wb-strip">
+        <div class="wb-strip-left min-w-0">
+          <h1 class="wb-title">私人工坊</h1>
+          <span class="wb-env">${escapeHtml(CREATOR_PROFILE.vpsSpec)}</span>
         </div>
-        <div class="wb-kpis">
-          <div class="kpi-cell"><span class="kpi-num num">${state.projects.filter((p) => p.published).length}</span><span class="kpi-label">已上架展厅</span></div>
-          <div class="kpi-cell"><span class="kpi-num num">${state.reviews.filter((r) => r.status === 'pending').length}</span><span class="kpi-label">待审 Agent PR</span></div>
-          <div class="kpi-cell"><span class="kpi-num num">${state.inbox.length}</span><span class="kpi-label">收件台碎片</span></div>
+        <div class="wb-telemetry num">
+          <span>待审 <strong>${pendingReviews}</strong></span>
+          <span aria-hidden="true">·</span>
+          <span>已上架 <strong>${publishedCount}</strong></span>
+          <span aria-hidden="true">·</span>
+          <span>收件台 <strong>${state.inbox.length}</strong></span>
         </div>
-      </section>
+      </div>
     `;
 
     if (state.uiState === 'loading' || state.uiState === 'empty' || state.uiState === 'error') {
-      return `
-        <main class="container page-main">
-          ${summaryBar}
-          ${renderStatePlaceholder('后台工坊')}
-        </main>
-      `;
+      return `<main class="container main-wrap wb-wrap">${statusStrip}${renderStatePlaceholder('私人工坊')}</main>`;
     }
 
     if (state.variant === 'a') {
-      // 方案 A：桌面 8/4 双栏编辑部工坊
+      // 方案 A：北欧编辑部工坊 — 左右非对称 7:5 账本布局，用发丝线与留白分隔
       return `
-        <main class="container page-main">
-          ${summaryBar}
-          <div class="editorial-wb-grid">
-            <div class="wb-main-col min-w-0">
+        <main class="container main-wrap wb-wrap">
+          ${statusStrip}
+          <div class="nordic-wb-grid">
+            <div class="wb-col-main min-w-0">
               ${renderWorkbenchReviews()}
               ${renderWorkbenchProjects()}
             </div>
-            <aside class="wb-side-col min-w-0">
+            <aside class="wb-col-side min-w-0">
               ${renderWorkbenchInbox()}
             </aside>
           </div>
@@ -536,41 +538,39 @@ export function initWorkbenchApp({ variant }) {
       `;
     }
 
-    // 方案 B：暗夜实验室 — 左侧极简聚焦导航 + 右侧单焦点主舞台
+    // 方案 B：东京午夜实验室 — 左侧极简聚焦导轨 + 右侧单焦点舞台
     const tabs = [
-      { id: 'focus', label: '今日总览', count: '' },
-      { id: 'reviews', label: '24h 审片台', count: state.reviews.filter((r) => r.status === 'pending').length },
+      { id: 'reviews', label: '24h 审片台', count: pendingReviews },
       { id: 'projects', label: '真身项目', count: state.projects.length },
       { id: 'inbox', label: '多 AI 收件台', count: state.inbox.length },
     ];
 
-    let stageHtml = '';
-    if (state.wbTab === 'reviews') stageHtml = renderWorkbenchReviews();
-    else if (state.wbTab === 'projects') stageHtml = renderWorkbenchProjects();
-    else if (state.wbTab === 'inbox') stageHtml = renderWorkbenchInbox();
-    else {
-      stageHtml = `
-        <div class="focus-stack">
-          ${renderWorkbenchReviews()}
-          ${renderWorkbenchProjects()}
-        </div>
-      `;
-    }
+    let stage = '';
+    if (state.wbTab === 'projects') stage = renderWorkbenchProjects();
+    else if (state.wbTab === 'inbox') stage = renderWorkbenchInbox();
+    else stage = renderWorkbenchReviews();
 
     return `
-      <main class="container page-main">
-        ${summaryBar}
-        <div class="atelier-wb-shell">
-          <aside class="atelier-rail" aria-label="工坊工作区导航">
-            ${tabs.map((t) => `
-              <button type="button" class="rail-btn ${state.wbTab === t.id ? 'is-active' : ''}" data-action="set-tab" data-tab="${t.id}">
-                <span>${t.label}</span>
-                ${t.count !== '' ? `<span class="rail-count num">${t.count}</span>` : ''}
-              </button>
-            `).join('')}
+      <main class="container main-wrap wb-wrap">
+        ${statusStrip}
+        <div class="midnight-wb-shell">
+          <aside class="midnight-rail" aria-label="工坊板块切换">
+            <div class="rail-nav">
+              ${tabs.map((t) => `
+                <button type="button" class="rail-item ${state.wbTab === t.id ? 'is-active' : ''}" data-action="set-tab" data-tab="${t.id}">
+                  <span>${t.label}</span>
+                  <span class="rail-num num">${t.count}</span>
+                </button>
+              `).join('')}
+            </div>
+            <div class="rail-meta">
+              <p class="rail-meta-line"><span>24h Agent</span><span>在线监听</span></p>
+              <p class="rail-meta-line"><span>已隐藏残留</span><span class="num">${HIDDEN_RESIDUE_DIRS.length} 个</span></p>
+              <p class="rail-meta-line"><span>快捷键</span><span><kbd>/</kbd> 收件 · <kbd>Esc</kbd> 返回</span></p>
+            </div>
           </aside>
-          <div class="atelier-stage min-w-0">
-            ${stageHtml}
+          <div class="midnight-wb-stage min-w-0">
+            ${stage}
           </div>
         </div>
       </main>
@@ -587,67 +587,64 @@ export function initWorkbenchApp({ variant }) {
       <div class="overlay-backdrop" data-action="close-overlays">
         <aside class="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" onclick="event.stopPropagation()">
           <div class="drawer-head">
-            <span class="mono-badge">${escapeHtml(p.stageLabel)} · ${escapeHtml(p.categoryLabel)}</span>
-            <button type="button" class="ghost-btn" data-action="close-overlays" aria-label="关闭作品详情">关闭 (Esc)</button>
+            <span class="mono-id">${escapeHtml(p.indexLabel)} · ${escapeHtml(p.categoryLabel)} · ${escapeHtml(p.stageLabel)}</span>
+            <button type="button" class="btn-ghost" data-action="close-overlays">关闭 (Esc)</button>
           </div>
 
           <div class="drawer-scroll">
             <h2 id="drawer-title" class="drawer-title">${escapeHtml(p.title)}</h2>
-            <p class="body-copy">${escapeHtml(p.subtitle)}</p>
+            <p class="body-text">${escapeHtml(p.subtitle)}</p>
 
-            <div class="preview-frame drawer-preview">${p.previewSvg}</div>
+            ${renderArtMedia(p, 'drawer-media')}
 
-            <div class="drawer-block">
+            <div class="drawer-section">
               <h3>为什么做这个</h3>
-              <p class="body-copy">${escapeHtml(p.motivation)}</p>
+              <p class="body-text">${escapeHtml(p.motivation)}</p>
             </div>
 
-            <div class="drawer-block">
+            <div class="drawer-section">
               <h3>真实踩坑与取舍</h3>
-              <p class="body-copy">${escapeHtml(p.pitfall)}</p>
+              <p class="body-text">${escapeHtml(p.pitfall)}</p>
             </div>
 
-            <div class="drawer-block">
-              <h3>真身仓库与技术栈</h3>
-              <div class="tech-row">
-                ${p.techStack.map((t) => `<span class="tech-tag">${escapeHtml(t)}</span>`).join('')}
-              </div>
-              <div class="work-actions">
-                <a class="btn-primary" href="${escapeHtml(p.repoUrl)}" target="_blank" rel="noreferrer">打开 GitHub 源码 ↗</a>
-                <button type="button" class="btn-secondary" data-action="open-handoff" data-id="${p.id}">复制跨 AI 接力棒</button>
+            <div class="drawer-section">
+              <h3>源码与接力</h3>
+              <p class="entry-stack">${p.techStack.map(escapeHtml).join(' · ')}</p>
+              <div class="btn-row">
+                <a class="btn-primary" href="${escapeHtml(p.repoUrl)}" target="_blank" rel="noreferrer">打开 GitHub 仓库 ↗</a>
+                <button type="button" class="btn-ghost" data-action="open-handoff" data-id="${p.id}">复制跨 AI 接力棒</button>
               </div>
             </div>
 
-            <div class="drawer-block">
-              <h3>程序员双模直评区（GitHub 登录 + 免代理兜底）</h3>
-              <p class="muted-note">海外访问直接关联 GitHub Discussions；国内无代理开发者可直接填写 GitHub 账号拍砖留言。</p>
-
+            <div class="drawer-section">
+              <h3>程序员双模直评（GitHub / 免代理兜底）</h3>
               <div class="comment-list">
-                ${p.comments.length === 0 ? '<p class="muted-note">还没有人评价过这个作品，欢迎留下第一条技术建议。</p>' : p.comments.map((c) => `
-                  <div class="comment-item">
-                    <div class="comment-head">
+                ${p.comments.length === 0 ? '<p class="muted-line">暂无评价，欢迎留下第一条技术挑刺。</p>' : p.comments.map((c) => `
+                  <div class="comment-row">
+                    <div class="comment-meta">
                       <strong>@${escapeHtml(c.author)}</strong>
-                      <span class="mono-badge">${escapeHtml(c.source)}</span>
-                      <span class="muted-text">${escapeHtml(c.time)}</span>
+                      <span>${escapeHtml(c.source)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>${escapeHtml(c.time)}</span>
                     </div>
-                    <p class="body-copy">${escapeHtml(c.body)}</p>
+                    <p class="body-text">${escapeHtml(c.body)}</p>
                   </div>
                 `).join('')}
               </div>
 
               <form class="comment-form" data-form="add-comment" data-id="${p.id}" novalidate>
                 <div class="field-group">
-                  <label class="field-label" for="comment-author">你的 GitHub 用户名或称呼</label>
+                  <label class="field-label" for="comment-author">GitHub 用户名或称呼</label>
                   <input id="comment-author" name="author" type="text" class="text-input" spellcheck="false" autocomplete="username" placeholder="例如：octocat" />
                   <p class="field-error" id="comment-author-err" hidden></p>
                 </div>
                 <div class="field-group">
-                  <label class="field-label" for="comment-body">技术评价 / 挑刺建议</label>
-                  <textarea id="comment-body" name="body" rows="3" class="text-input" placeholder="代码哪里写得粗糙、架构怎么改更稳，直接说就行"></textarea>
+                  <label class="field-label" for="comment-body">技术建议 / 架构挑刺</label>
+                  <textarea id="comment-body" name="body" rows="3" class="text-input" placeholder="代码哪里写得粗糙、怎么改更稳，直接说"></textarea>
                   <p class="field-error" id="comment-body-err" hidden></p>
                 </div>
                 <button type="submit" class="btn-primary" ${state.busyKey === 'add-comment' ? 'disabled' : ''}>
-                  ${state.busyKey === 'add-comment' ? '提交中…' : '发布程序员点评'}
+                  ${state.busyKey === 'add-comment' ? '处理中…' : '发布点评'}
                 </button>
               </form>
             </div>
@@ -664,52 +661,57 @@ export function initWorkbenchApp({ variant }) {
 
     const packet = [
       `# 跨 AI 接力棒 · ${p.title}`,
-      `- 仓库地址：${p.repoUrl}`,
-      `- 本地真身目录：${p.localPath}`,
-      `- 当前阶段：${p.stageLabel}（${p.updatedAt}）`,
-      `- 上次做到哪：${p.handoffSummary}`,
-      `- 接下来只做这几步：\n${p.nextTodos.map((t, i) => `  ${i + 1}. ${t}`).join('\n')}`,
-      `- 纪律要求：严禁另起新文件夹或推翻现有框架，只基于上述真身目录增量迭代。`,
+      `- 仓库：${p.repoUrl}`,
+      `- 真身目录：${p.localPath}`,
+      `- 阶段：${p.stageLabel}（${p.updatedAt}）`,
+      `- 当前进度：${p.handoffSummary}`,
+      `- 下一步只做：\n${p.nextTodos.map((t, i) => `  ${i + 1}. ${t}`).join('\n')}`,
+      `- 纪律：禁止另起新文件夹，基于上述真身增量迭代。`,
     ].join('\n');
 
     return `
       <div class="overlay-backdrop" data-action="close-handoff">
         <div class="handoff-modal" role="dialog" aria-modal="true" aria-labelledby="handoff-title" onclick="event.stopPropagation()">
           <div class="drawer-head">
-            <span class="mono-badge">CROSS-AI HANDOFF PACKET</span>
-            <button type="button" class="ghost-btn" data-action="close-handoff">关闭 (Esc)</button>
+            <span class="mono-id">CROSS-AI HANDOFF</span>
+            <button type="button" class="btn-ghost" data-action="close-handoff">关闭 (Esc)</button>
           </div>
-          <h2 id="handoff-title" class="drawer-title">一键打包现场，换哪家 AI 都能直接续上</h2>
-          <p class="body-copy">直接复制下面这段上下文，贴进 Google AI、ChatGPT、Muse 或国内 Agent，省去每次从头解释。</p>
+          <h2 id="handoff-title" class="drawer-title">一键打包现场，换哪家 AI 都能接着干</h2>
           <pre class="handoff-pre" id="handoff-code">${escapeHtml(packet)}</pre>
-          <div class="work-actions">
-            <button type="button" class="btn-primary" data-action="copy-handoff">复制接力棒全文</button>
-            <button type="button" class="btn-secondary" data-action="close-handoff">完成</button>
+          <div class="btn-row">
+            <button type="button" class="btn-primary" data-action="copy-handoff">复制全文</button>
+            <button type="button" class="btn-ghost" data-action="close-handoff">完成</button>
           </div>
         </div>
       </div>
     `;
   }
 
-  function renderFooterDiagnostic() {
+  function renderFooter() {
     const states = [
-      { id: 'normal', label: '正常态' },
-      { id: 'loading', label: '加载态' },
+      { id: 'normal', label: '正常' },
+      { id: 'loading', label: '加载' },
       { id: 'empty', label: '空态' },
-      { id: 'error', label: '报错态' },
-      { id: 'long', label: '极端长文态' },
+      { id: 'error', label: '报错' },
+      { id: 'long', label: '长文' },
     ];
     return `
       <footer class="site-footer">
         <div class="container footer-inner">
-          <p class="footer-note">第 1 步视觉定版样页 · 双面架构演示（正面同步 datongcfl.github.io，背面部署腾讯云 4C8G40G）</p>
-          <div class="diag-bar" role="group" aria-label="界面五态自检切换">
-            <span class="diag-label">五态体检：</span>
-            ${states.map((s) => `
-              <button type="button" class="diag-btn ${state.uiState === s.id ? 'is-active' : ''}" data-action="set-state" data-state="${s.id}">
-                ${s.label}
-              </button>
-            `).join('')}
+          <span class="colophon">${escapeHtml(CREATOR_PROFILE.handle)} · ${escapeHtml(CREATOR_PROFILE.publishTarget)}</span>
+          <div class="qa-anchor">
+            ${state.qaOpen ? `
+              <div class="qa-popover" role="group" aria-label="五态切换">
+                ${states.map((s) => `
+                  <button type="button" class="qa-opt ${state.uiState === s.id ? 'is-active' : ''}" data-action="set-state" data-state="${s.id}">
+                    ${s.label}
+                  </button>
+                `).join('')}
+              </div>
+            ` : ''}
+            <button type="button" class="qa-trigger" aria-expanded="${state.qaOpen}" data-action="toggle-qa">
+              QA ${state.uiState !== 'normal' ? `(${states.find((x) => x.id === state.uiState)?.label})` : ''}
+            </button>
           </div>
         </div>
       </footer>
@@ -727,17 +729,22 @@ export function initWorkbenchApp({ variant }) {
   }
 
   function render() {
+    stopArtCanvases();
+    const hasOverlay = Boolean(state.selectedWorkId || state.handoffWorkId);
+    document.body.classList.toggle('is-modal-open', hasOverlay);
+
     root.innerHTML = `
       ${renderHeader()}
       ${state.view === 'showcase' ? renderShowcaseView() : renderWorkbenchView()}
-      ${renderFooterDiagnostic()}
+      ${renderFooter()}
       ${renderWorkDetailDrawer()}
       ${renderHandoffModal()}
       ${renderToast()}
     `;
+
+    mountArtCanvases();
   }
 
-  // Event delegation
   root.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
@@ -746,6 +753,7 @@ export function initWorkbenchApp({ variant }) {
     if (action === 'set-view') {
       state.view = btn.dataset.view;
       state.selectedWorkId = null;
+      state.qaOpen = false;
       syncUrl();
       render();
     } else if (action === 'set-cat') {
@@ -756,8 +764,12 @@ export function initWorkbenchApp({ variant }) {
       state.wbTab = btn.dataset.tab;
       syncUrl();
       render();
+    } else if (action === 'toggle-qa') {
+      state.qaOpen = !state.qaOpen;
+      render();
     } else if (action === 'set-state') {
       state.uiState = btn.dataset.state;
+      state.qaOpen = false;
       syncUrl();
       render();
     } else if (action === 'reset-normal') {
@@ -782,12 +794,11 @@ export function initWorkbenchApp({ variant }) {
     } else if (action === 'copy-handoff') {
       const code = document.getElementById('handoff-code')?.textContent || '';
       navigator.clipboard?.writeText(code).catch(() => {});
-      showToast('已复制跨 AI 接力棒，可直接贴给 Google AI / ChatGPT / Muse');
       state.handoffWorkId = null;
-      render();
+      showToast('已复制跨 AI 接力棒');
     } else if (action === 'simulate-launch') {
       const p = state.projects.find((item) => item.id === btn.dataset.id);
-      if (p) showToast(`已通过本机轻桥接打开：${p.localPath}`);
+      if (p) showToast(`已唤起本地真身：${p.localPath}`);
     } else if (action === 'toggle-hidden-dirs') {
       state.showHiddenDirs = !state.showHiddenDirs;
       render();
@@ -798,7 +809,7 @@ export function initWorkbenchApp({ variant }) {
       p.published = !prev;
       render();
       showToast(
-        p.published ? `「${p.title}」已同步上架公开展厅` : `「${p.title}」已从公开展厅撤回`,
+        p.published ? `「${p.title}」已上架展厅` : `「${p.title}」已撤回工坊`,
         () => {
           p.published = prev;
           state.toast = null;
@@ -820,7 +831,7 @@ export function initWorkbenchApp({ variant }) {
           state.toast = null;
           render();
         });
-      }, 320);
+      }, 280);
     } else if (action === 'toggle-reject') {
       state.rejectingId = state.rejectingId === btn.dataset.id ? null : btn.dataset.id;
       render();
@@ -835,7 +846,7 @@ export function initWorkbenchApp({ variant }) {
       if (idx === -1) return;
       const [removed] = state.inbox.splice(idx, 1);
       render();
-      showToast(`已移出收件台：${removed.title}`, () => {
+      showToast(`已移出：${removed.title}`, () => {
         state.inbox.splice(idx, 0, removed);
         state.toast = null;
         render();
@@ -869,7 +880,7 @@ export function initWorkbenchApp({ variant }) {
         return;
       }
       if (!body) {
-        bodyErr.textContent = '请写下至少一句真实建议或挑刺内容';
+        bodyErr.textContent = '请写下至少一句建议或挑刺';
         bodyErr.hidden = false;
         bodyEl.focus();
         return;
@@ -890,15 +901,15 @@ export function initWorkbenchApp({ variant }) {
           });
         }
         render();
-        showToast('点评已发布到作品页');
-      }, 280);
+        showToast('点评已发布');
+      }, 260);
     } else if (formType === 'reject-review') {
       const id = form.dataset.id;
       const input = form.querySelector('input[name="feedback"]');
       const err = form.querySelector(`#reject-err-${id}`);
       const val = input.value.trim();
       if (!val) {
-        err.textContent = '请写一句修改方向，方便云端 Agent 直接返工';
+        err.textContent = '请写一句修改方向';
         err.hidden = false;
         input.focus();
         return;
@@ -909,7 +920,7 @@ export function initWorkbenchApp({ variant }) {
         r.feedback = val;
         state.rejectingId = null;
         render();
-        showToast(`已退回 ${r.prNumber} 给云端 Agent 重改`);
+        showToast(`已退回 ${r.prNumber}`);
       }
     } else if (formType === 'add-inbox') {
       const source = form.querySelector('#inbox-source').value;
@@ -920,7 +931,7 @@ export function initWorkbenchApp({ variant }) {
       const note = noteEl.value.trim();
 
       if (!title) {
-        titleErr.textContent = '请先粘贴链接或输入一句话灵感';
+        titleErr.textContent = '请先粘贴链接或输入灵感';
         titleErr.hidden = false;
         titleEl.focus();
         return;
@@ -935,13 +946,13 @@ export function initWorkbenchApp({ variant }) {
           source,
           title,
           note,
-          targetProject: '待 AI 归类',
+          targetProject: '待归类',
           isVideoTopic: false,
           time: '刚刚',
         });
         render();
         showToast('已收入统一台子');
-      }, 240);
+      }, 220);
     }
   });
 
@@ -954,6 +965,15 @@ export function initWorkbenchApp({ variant }) {
         state.selectedWorkId = null;
         syncUrl();
         render();
+      } else if (state.qaOpen) {
+        state.qaOpen = false;
+        render();
+      }
+    } else if (e.key === '/' && !e.target.matches('input, textarea, select')) {
+      const inboxInput = document.getElementById('inbox-title');
+      if (inboxInput) {
+        e.preventDefault();
+        inboxInput.focus();
       }
     }
   });

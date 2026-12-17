@@ -1,48 +1,49 @@
 :root {
   color-scheme: light;
 
-  /* 中性灰阶 */
-  --bg: #f7f5f0;
+  /* toolbox 实测色卡：Silver Gelatin + Nordic Winter */
+  --bg: #f4f3ee;
   --surface: #ffffff;
-  --surface-2: #efece5;
-  --ink: #1a1917;
-  --muted: #5a564e;
-  --line: #dfdad0;
-  --line-strong: #b8b1a3;
+  --surface-2: #eff4f6;
+  --ink: #0d171c;
+  --muted: #47555c;
+  --line: rgba(13, 23, 28, 0.10);
+  --line-strong: rgba(13, 23, 28, 0.22);
 
-  /* 单一主品牌色：朱砂印章红 */
-  --accent: #9e3b2b;
-  --accent-hover: #7f2d20;
+  /* 单一主品牌色：北欧松石青 */
+  --accent: #335b5e;
+  --accent-hover: #26474a;
   --accent-ink: #ffffff;
-  --accent-tint: #f4e6e3;
+  --accent-soft: #9cb8c6;
 
   /* 语义状态色 */
-  --ok: #1f6b43;
-  --ok-bg: #e7f3ec;
-  --warn: #8a5312;
-  --warn-bg: #f8efe2;
-  --danger: #a62626;
-  --danger-bg: #f9e8e8;
+  --ok: #1d6448;
+  --ok-bg: #e6f2ec;
+  --warn: #8c5214;
+  --warn-bg: #f6ede0;
+  --danger: #9e2a2b;
+  --danger-bg: #f8e8e8;
 
-  /* 预览图适配变量 */
-  --preview-bg: #f2efe9;
-  --preview-line: #cfc8bc;
-  --preview-ink: #1a1917;
-  --preview-muted: #5a564e;
-  --preview-accent: #9e3b2b;
+  /* 艺术画布适配变量 */
+  --art-bg: #eff4f6;
+  --art-ink: #0d171c;
+  --art-muted: #47555c;
+  --art-line: rgba(13, 23, 28, 0.16);
+  --art-secondary: #335b5e;
 
-  /* 字体（全站最多 2 套） */
-  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  /* 字体 */
+  --font-display: "Noto Serif SC", "Songti SC", Georgia, serif;
+  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 
-  /* 5 档字号阶梯 */
+  /* 字号阶梯 */
   --text-sm: 14px;
   --text-base: 16px;
   --text-lg: 20px;
   --text-xl: 28px;
-  --text-2xl: 40px;
+  --text-2xl: 44px;
 
-  /* 4px 基准间距阶梯 */
+  /* 4px 间距阶梯 */
   --s-1: 4px;
   --s-2: 8px;
   --s-3: 12px;
@@ -51,9 +52,7 @@
   --s-8: 32px;
   --s-12: 48px;
 
-  /* 圆角体系 */
   --r-sm: 6px;
   --r-md: 10px;
-  --r-lg: 14px;
   --r-pill: 999px;
 }

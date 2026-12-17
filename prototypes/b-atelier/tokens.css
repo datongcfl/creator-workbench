@@ -1,48 +1,49 @@
 :root {
   color-scheme: dark;
 
-  /* 深石墨中性灰阶 */
-  --bg: #0e1012;
-  --surface: #16191d;
-  --surface-2: #1e2228;
-  --ink: #edebe6;
-  --muted: #a19d94;
-  --line: #2a2e35;
-  --line-strong: #3e444f;
+  /* toolbox 实测色卡：Tokyo Midnight（东京午夜） */
+  --bg: #0a1114;
+  --surface: #101b20;
+  --surface-2: #16242b;
+  --ink: #f4e6d2;
+  --muted: #9bb0b8;
+  --line: rgba(244, 230, 210, 0.10);
+  --line-strong: rgba(244, 230, 210, 0.22);
 
-  /* 单一主品牌色：暖琥珀金 */
-  --accent: #d6a354;
-  --accent-hover: #e3b368;
-  --accent-ink: #0e1012;
-  --accent-tint: #2a2318;
+  /* 主色：钠灯琥珀；副色：雨夜墨绿 */
+  --accent: #e59654;
+  --accent-hover: #eeaa6f;
+  --accent-ink: #0a1114;
+  --secondary: #1f6e6a;
 
   /* 语义状态色 */
-  --ok: #5ec28a;
-  --ok-bg: #16291f;
-  --warn: #e2a94f;
-  --warn-bg: #2b2214;
-  --danger: #eb7373;
-  --danger-bg: #2e1818;
+  --ok: #5bc293;
+  --ok-bg: #112922;
+  --warn: #e59654;
+  --warn-bg: #291e14;
+  --danger: #e47878;
+  --danger-bg: #2b1518;
 
-  /* 预览图适配变量 */
-  --preview-bg: #121518;
-  --preview-line: #2d323a;
-  --preview-ink: #edebe6;
-  --preview-muted: #a19d94;
-  --preview-accent: #d6a354;
+  /* 艺术画布适配变量 */
+  --art-bg: #0d161a;
+  --art-ink: #f4e6d2;
+  --art-muted: #9bb0b8;
+  --art-line: rgba(244, 230, 210, 0.14);
+  --art-secondary: #1f6e6a;
 
-  /* 字体（全站最多 2 套） */
-  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  /* 字体 */
+  --font-display: "Space Grotesk", "Noto Sans SC", system-ui, sans-serif;
+  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 
-  /* 5 档字号阶梯 */
+  /* 字号阶梯 */
   --text-sm: 14px;
   --text-base: 16px;
   --text-lg: 20px;
   --text-xl: 28px;
-  --text-2xl: 40px;
+  --text-2xl: 44px;
 
-  /* 4px 基准间距阶梯 */
+  /* 4px 间距阶梯 */
   --s-1: 4px;
   --s-2: 8px;
   --s-3: 12px;
@@ -51,9 +52,7 @@
   --s-8: 32px;
   --s-12: 48px;
 
-  /* 圆角体系 */
   --r-sm: 6px;
   --r-md: 10px;
-  --r-lg: 14px;
   --r-pill: 999px;
 }

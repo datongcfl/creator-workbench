@@ -3,97 +3,108 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>第 1 步视觉定版 · 双方案对比 | datongcfl</title>
+  <title>视觉定版 · 双方案对比 | datongcfl</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@700&family=Space+Grotesk:wght@700&display=swap" rel="stylesheet" />
   <style>
-    :root {
-      --bg: #f4f2ed;
-      --surface: #ffffff;
-      --ink: #1a1917;
-      --muted: #5a564e;
-      --line: #ddd8ce;
-      --a-accent: #9e3b2b;
-      --b-bg: #111316;
-      --b-ink: #edebe6;
-      --b-muted: #a19d94;
-      --b-accent: #d6a354;
-      --font-sans: "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
-      --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
-    }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
-      background-color: var(--bg);
-      color: var(--ink);
-      font-family: var(--font-sans);
+      padding: 0;
+      background-color: #f4f3ee;
+      color: #0d171c;
+      font-family: "Noto Sans SC", system-ui, sans-serif;
       font-size: 16px;
-      line-height: 1.55;
+      line-height: 1.6;
     }
     .wrap {
       max-width: 1120px;
       margin: 0 auto;
-      padding: 48px 24px;
+      padding: 56px 24px;
     }
-    .eyebrow {
+    .kicker {
       margin: 0 0 12px 0;
-      font-family: var(--font-mono);
+      font-family: "JetBrains Mono", monospace;
       font-size: 14px;
-      color: var(--a-accent);
+      color: #335b5e;
     }
     h1 {
       margin: 0 0 16px 0;
-      font-size: 36px;
-      line-height: 1.25;
-      max-width: 24ch;
+      font-family: "Noto Serif SC", serif;
+      font-size: 38px;
+      line-height: 1.24;
+      max-width: 26ch;
+      text-wrap: balance;
     }
     .lead {
-      margin: 0 0 32px 0;
-      color: var(--muted);
-      max-width: 60ch;
+      margin: 0 0 40px 0;
+      color: #47555c;
+      max-width: 58ch;
     }
-    .grid {
+    .split {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 24px;
     }
-    .card {
-      border-radius: 14px;
-      padding: 28px;
+    .panel {
+      border-radius: 12px;
+      padding: 32px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 24px;
-      border: 1px solid var(--line);
+      gap: 28px;
     }
-    .card-a {
-      background-color: var(--surface);
-      color: var(--ink);
+    .panel-a {
+      background-color: #ffffff;
+      color: #0d171c;
+      outline: 1px solid rgba(13, 23, 28, 0.10);
+      outline-offset: -1px;
+      box-shadow: 0 12px 32px rgba(13, 23, 28, 0.06);
     }
-    .card-b {
-      background-color: var(--b-bg);
-      color: var(--b-ink);
-      border-color: #2a2e35;
+    .panel-b {
+      background-color: #0a1114;
+      color: #f4e6d2;
+      background-image:
+        radial-gradient(60% 50% at 10% 10%, rgba(229, 150, 84, 0.10), transparent 70%),
+        radial-gradient(60% 50% at 90% 90%, rgba(31, 110, 106, 0.16), transparent 72%);
+      box-shadow: inset 0 1px 0 rgba(244, 230, 210, 0.08);
     }
-    .tag {
-      display: inline-block;
-      font-family: var(--font-mono);
-      font-size: 14px;
-      margin-bottom: 8px;
+    .label {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 13px;
+      display: block;
+      margin-bottom: 10px;
     }
-    .card-a .tag { color: var(--a-accent); }
-    .card-b .tag { color: var(--b-accent); }
-    h2 {
+    .panel-a .label { color: #335b5e; }
+    .panel-b .label { color: #e59654; }
+    .panel-a h2 {
       margin: 0 0 12px 0;
-      font-size: 24px;
+      font-family: "Noto Serif SC", serif;
+      font-size: 28px;
     }
-    .card p {
-      margin: 0 0 16px 0;
-      font-size: 15px;
+    .panel-b h2 {
+      margin: 0 0 12px 0;
+      font-family: "Space Grotesk", "Noto Sans SC", sans-serif;
+      font-size: 28px;
     }
-    .card-a p { color: var(--muted); }
-    .card-b p { color: var(--b-muted); }
+    .panel-a p { margin: 0 0 20px 0; color: #47555c; font-size: 15px; }
+    .panel-b p { margin: 0 0 20px 0; color: #9bb0b8; font-size: 15px; }
+    .swatches {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .swatch {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      outline: 1px solid rgba(128, 128, 128, 0.25);
+      outline-offset: -1px;
+    }
     ul {
       margin: 0;
-      padding-left: 20px;
+      padding-left: 18px;
       font-size: 14px;
       display: flex;
       flex-direction: column;
@@ -104,66 +115,66 @@
       align-items: center;
       justify-content: center;
       min-height: 44px;
-      padding: 10px 20px;
+      padding: 10px 22px;
       border-radius: 8px;
       font-size: 14px;
       font-weight: 700;
       text-decoration: none;
       width: fit-content;
     }
-    .cta-a {
-      background-color: var(--a-accent);
-      color: #ffffff;
-    }
-    .cta-b {
-      background-color: var(--b-accent);
-      color: #0e1012;
-    }
-    .cta:focus-visible {
-      outline: 2px solid currentColor;
-      outline-offset: 3px;
-    }
-    @media (max-width: 760px) {
+    .cta-a { background-color: #335b5e; color: #ffffff; }
+    .cta-b { background-color: #e59654; color: #0a1114; }
+    @media (max-width: 780px) {
       .wrap { padding: 32px 16px; }
       h1 { font-size: 28px; }
-      .grid { grid-template-columns: minmax(0, 1fr); }
+      .split { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
 <body>
   <main class="wrap">
-    <p class="eyebrow">STEP 1 · VISUAL PROTOTYPE COMPARISON</p>
-    <h1>挑一套你第一眼看着舒服、愿意天天打开的调子</h1>
+    <p class="kicker">TOOLBOX PALETTE EDITION · NORDIC &amp; TOKYO MIDNIGHT</p>
+    <h1>用你工具库里的电影胶片色卡，定版两套真正耐看的界面</h1>
     <p class="lead">
-      两套样板都内置了你 GitHub 的真实代表作，且都能直接点开体验「正面公开展厅 ↔ 背面私人 AI 工坊」、双模程序员评论区、24h Agent 审片与跨 AI 接力棒。
+      两套方案均已去掉廉价框线和占位 SVG，接入「绢本钢琴星尘」真实渲染预览与 5 组高 DPI 实时互动艺术画布。
     </p>
-    <div class="grid">
-      <section class="card card-a">
+    <div class="split">
+      <section class="panel panel-a">
         <div>
-          <span class="tag">OPTION A · EDITORIAL STUDIO</span>
-          <h2>温纸书房</h2>
-          <p>暖白宣纸底 + 炭黑墨字 + 朱砂印章红。发丝线编排画廊，像一本可以持续写下去的个人作品集与编辑部桌面。</p>
+          <span class="label">OPTION A · SILVER GELATIN + NORDIC WINTER</span>
+          <h2>北欧银盐画廊</h2>
+          <div class="swatches" aria-label="配色色卡">
+            <span class="swatch" style="background:#F4F3EE"></span>
+            <span class="swatch" style="background:#EFF4F6"></span>
+            <span class="swatch" style="background:#335B5E"></span>
+            <span class="swatch" style="background:#0D171C"></span>
+          </div>
+          <p>银盐微灰白底 + 冷雾蓝 + 松石青。用衬线体标题与发丝线撑起画廊级留白，彻底去掉盒套盒。</p>
           <ul>
-            <li>正面展厅：单栏序号列表，留白充足，适合讲思路与踩坑</li>
-            <li>背面工坊：左 8 右 4 双栏总控，审片与收件台同屏对照</li>
-            <li>适合：长时间阅读、写技术笔记、温润耐看的纸感体验</li>
+            <li>正面展厅：5:7 不对称画廊流，配实拍作品图与动态画布</li>
+            <li>背面工坊：7:5 账本布局，直入 24h 审片、真身与收件台</li>
           </ul>
         </div>
-        <a class="cta cta-a" href="./a-editorial/">进入方案 A（温纸书房） →</a>
+        <a class="cta cta-a" href="./a-editorial/">打开方案 A（北欧银盐画廊） →</a>
       </section>
 
-      <section class="card card-b">
+      <section class="panel panel-b">
         <div>
-          <span class="tag">OPTION B · OBSIDIAN ATELIER</span>
-          <h2>墨夜实验室</h2>
-          <p>深石墨底 + 月光象牙白 + 暖琥珀金。无紫蓝渐变与霓虹光斑，沉静克制，像进入自己的私人创作暗房。</p>
+          <span class="label">OPTION B · TOKYO MIDNIGHT</span>
+          <h2>东京午夜实验室</h2>
+          <div class="swatches" aria-label="配色色卡">
+            <span class="swatch" style="background:#0A1114"></span>
+            <span class="swatch" style="background:#16242B"></span>
+            <span class="swatch" style="background:#1F6E6A"></span>
+            <span class="swatch" style="background:#E59654"></span>
+          </div>
+          <p>雨夜墨黑 + 钠灯琥珀 + 墨绿。极微双胶片氛围光，用明度阶梯和精密顶边高光区隔层级。</p>
           <ul>
-            <li>正面展厅：旗舰作品大舞台聚焦 + 双列作品展板</li>
-            <li>背面工坊：左侧聚焦导航 + 单焦点主舞台，一次只盯一件事</li>
-            <li>适合：看可视化、钢琴视频、WebGL 作品与专注审片</li>
+            <li>正面展厅：旗舰大舞台聚焦 + 双列精密作品展板</li>
+            <li>背面工坊：左侧聚焦导轨 + 单焦点舞台，一次只盯一件事</li>
           </ul>
         </div>
-        <a class="cta cta-b" href="./b-atelier/">进入方案 B（墨夜实验室） →</a>
+        <a class="cta cta-b" href="./b-atelier/">打开方案 B（东京午夜实验室） →</a>
       </section>
     </div>
   </main>

@@ -37,13 +37,16 @@ body,
   color: var(--color-text-primary);
   overflow: hidden;
   --wb-font-active: var(--wb-font-sans);
-  --wb-size-kpi: 24px;
-  --wb-size-title: 16px;
-  --wb-size-desc: 14px;
-  --wb-size-meta: 12px;
+  --wb-size-kpi: 26px;
+  --wb-size-heading: 18px;
+  --wb-size-title: 17px;
+  --wb-size-desc: 15px;
+  --wb-size-control: 14px;
+  --wb-size-meta: 13px;
   --wb-gap: 8px;
   --wb-sidebar-pad: 12px;
   font-family: var(--wb-font-active);
+  font-size: var(--wb-size-control);
 }
 
 /* Per-theme native Latin font pairing when sans preset is active */
@@ -74,24 +77,30 @@ body,
 
 /* 3 Font Scales */
 .wb-shell[data-font-scale="sm"] {
-  --wb-size-kpi: 22px;
+  --wb-size-kpi: 23px;
+  --wb-size-heading: 16px;
   --wb-size-title: 15px;
-  --wb-size-desc: 13px;
+  --wb-size-desc: 14px;
+  --wb-size-control: 13px;
   --wb-size-meta: 12px;
 }
 
 .wb-shell[data-font-scale="md"] {
-  --wb-size-kpi: 24px;
-  --wb-size-title: 16px;
-  --wb-size-desc: 14px;
-  --wb-size-meta: 12px;
+  --wb-size-kpi: 26px;
+  --wb-size-heading: 18px;
+  --wb-size-title: 17px;
+  --wb-size-desc: 15px;
+  --wb-size-control: 14px;
+  --wb-size-meta: 13px;
 }
 
 .wb-shell[data-font-scale="lg"] {
-  --wb-size-kpi: 26px;
-  --wb-size-title: 17px;
-  --wb-size-desc: 15px;
-  --wb-size-meta: 13px;
+  --wb-size-kpi: 28px;
+  --wb-size-heading: 20px;
+  --wb-size-title: 18px;
+  --wb-size-desc: 16px;
+  --wb-size-control: 15px;
+  --wb-size-meta: 14px;
 }
 
 /* 3 Layout Densities */
@@ -174,7 +183,7 @@ body,
   background: var(--color-background-body);
   color: var(--color-text-secondary);
   font-family: var(--wb-font-mono);
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   line-height: 28px;
   white-space: nowrap;
   overflow: hidden;
@@ -327,14 +336,14 @@ body,
 }
 
 .wb-sort-chip {
-  height: 26px;
-  padding: 0 8px;
+  height: 28px;
+  padding: 0 9px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--color-text-secondary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   cursor: pointer;
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
@@ -379,7 +388,7 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   font-weight: 500;
   color: var(--color-text-secondary);
   padding: 2px 2px 4px;
@@ -396,6 +405,7 @@ body,
 .wb-repo-card.is-current,
 .wb-flat-item.is-current,
 .wb-compact-row.is-current {
+  box-shadow: inset 3px 0 0 var(--color-text-primary);
   outline: 1px solid var(--color-border-emphasized);
   border-radius: 8px;
 }
@@ -490,13 +500,27 @@ body,
 }
 
 .wb-repo-memo {
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: var(--wb-size-control);
+  line-height: 1.5;
   color: var(--color-text-primary);
   background: var(--color-background-surface);
   border-left: 2px solid var(--color-border-emphasized);
-  padding: 4px 8px;
+  padding: 5px 9px;
   border-radius: 0 4px 4px 0;
+}
+
+.wb-vis-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--wb-size-meta);
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .wb-repo-foot {
@@ -527,6 +551,19 @@ body,
   flex-shrink: 0;
 }
 
+.wb-hover-actions {
+  opacity: 0.28;
+  transition: opacity 0.15s ease;
+}
+
+.wb-repo-card:hover .wb-hover-actions,
+.wb-repo-card:focus-within .wb-hover-actions,
+.wb-flat-item:hover .wb-hover-actions,
+.wb-flat-item:focus-within .wb-hover-actions,
+.wb-hover-actions.is-visible {
+  opacity: 1;
+}
+
 .wb-inline-editor {
   margin-top: 8px;
   padding-top: 8px;
@@ -549,7 +586,7 @@ body,
   flex: 1;
   min-width: 0;
   font-family: var(--wb-font-mono);
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -565,7 +602,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
   padding: 2px 2px 4px;
   overflow: hidden;
@@ -623,8 +660,8 @@ body,
   background: transparent;
   color: var(--color-text-primary);
   font-family: inherit;
-  font-size: 14px;
-  line-height: 1.4;
+  font-size: var(--wb-size-control);
+  line-height: 1.45;
   text-align: left;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease;
@@ -688,13 +725,13 @@ body,
 }
 
 .wb-panel-label {
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   font-weight: 600;
   color: var(--color-text-primary);
 }
 
 .wb-panel-sublabel {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
 }
 
@@ -749,13 +786,13 @@ body,
 }
 
 .wb-swatch-name {
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   font-weight: 600;
   line-height: 1.3;
 }
 
 .wb-swatch-desc {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
   line-height: 1.3;
 }
@@ -793,8 +830,26 @@ body,
 }
 
 .wb-section-nav [role="radio"] {
+  font-size: var(--wb-size-control);
   padding-inline: 6px;
   white-space: nowrap;
+  gap: 4px;
+}
+
+.wb-section-nav [role="radio"][data-badge]::after {
+  content: attr(data-badge);
+  margin-left: 4px;
+  padding: 0 5px;
+  min-width: 17px;
+  height: 17px;
+  line-height: 17px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--color-background-card);
+  border: 1px solid var(--color-border-emphasized);
+  color: var(--color-text-primary);
 }
 
 .wb-section-body {
@@ -814,7 +869,7 @@ body,
 
 .wb-overview-nav {
   padding: 12px 16px 0;
-  max-width: 560px;
+  max-width: 640px;
 }
 
 .wb-pane {
@@ -852,22 +907,22 @@ body,
   padding-left: 16px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  font-size: 13px;
-  line-height: 1.45;
+  gap: 4px;
+  font-size: var(--wb-size-control);
+  line-height: 1.5;
   color: var(--color-text-secondary);
 }
 
 .wb-select {
   width: 100%;
-  height: 32px;
+  height: 34px;
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--color-border);
   background: var(--color-background-card);
   color: var(--color-text-primary);
   font-family: inherit;
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   outline: none;
 }
 
@@ -947,14 +1002,14 @@ body,
 }
 
 .wb-gate-label {
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   font-weight: 600;
   color: var(--color-text-primary);
   flex-shrink: 0;
 }
 
 .wb-gate-note {
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   line-height: 1.5;
   color: var(--color-text-secondary);
 }
@@ -973,8 +1028,8 @@ body,
   background: var(--color-background-body);
   color: var(--color-text-primary);
   font-family: inherit;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: var(--wb-size-desc);
+  line-height: 1.55;
   resize: vertical;
   outline: none;
   box-sizing: border-box;
@@ -1000,7 +1055,7 @@ body,
   background: var(--color-background-body);
   color: var(--color-text-secondary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
@@ -1018,7 +1073,7 @@ body,
 }
 
 .wb-gate-chip-tag {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
 }
 
@@ -1026,7 +1081,7 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   color: var(--color-text-secondary);
   cursor: pointer;
 }
@@ -1110,14 +1165,14 @@ body,
 }
 
 .wb-gate-role-name {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   font-weight: 600;
   color: var(--color-text-primary);
   white-space: nowrap;
 }
 
 .wb-gate-role-model {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1126,7 +1181,7 @@ body,
 }
 
 .wb-gate-role-cost {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   color: var(--color-text-secondary);
 }
 
@@ -1157,8 +1212,8 @@ body,
 }
 
 .wb-gate-rev-source {
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: var(--wb-size-meta);
+  line-height: 1.45;
   color: var(--color-text-secondary);
   white-space: normal;
   word-break: break-word;
@@ -1170,7 +1225,7 @@ body,
 }
 
 .wb-gate-concern {
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   line-height: 1.5;
   color: var(--color-text-secondary);
   white-space: normal;
@@ -1179,7 +1234,7 @@ body,
 }
 
 .wb-gate-dispute-title {
-  font-size: 15px;
+  font-size: calc(var(--wb-size-desc) + 1px);
   font-weight: 600;
   color: var(--color-text-primary);
   line-height: 1.45;
@@ -1206,13 +1261,13 @@ body,
 }
 
 .wb-gate-side-label {
-  font-size: 12px;
+  font-size: var(--wb-size-meta);
   font-weight: 600;
   color: var(--color-text-primary);
 }
 
 .wb-gate-side-body {
-  font-size: 13px;
+  font-size: var(--wb-size-control);
   line-height: 1.5;
   color: var(--color-text-secondary);
 }
@@ -1220,7 +1275,7 @@ body,
 .wb-gate-decision-card {
   padding: 14px;
   border-radius: 8px;
-  border: 2px solid var(--color-border-emphasized);
+  border: 1.5px solid var(--color-text-primary);
   background: var(--color-background-card);
   display: flex;
   flex-direction: column;
@@ -1228,13 +1283,13 @@ body,
 }
 
 .wb-gate-decision-title {
-  font-size: 16px;
+  font-size: var(--wb-size-title);
   font-weight: 600;
   color: var(--color-text-primary);
 }
 
 .wb-gate-body-text {
-  font-size: 14px;
+  font-size: var(--wb-size-desc);
   line-height: 1.55;
   color: var(--color-text-primary);
 }
@@ -1245,8 +1300,8 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: var(--wb-size-desc);
+  line-height: 1.55;
   color: var(--color-text-primary);
 }
 
@@ -1284,8 +1339,8 @@ body,
 }
 
 .wb-gate-history-topic {
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: var(--wb-size-control);
+  line-height: 1.45;
   color: var(--color-text-primary);
   display: -webkit-box;
   -webkit-line-clamp: 2;

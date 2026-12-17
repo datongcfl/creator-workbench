@@ -224,15 +224,12 @@ export const RepoCard: React.FC<RepoCardProps> = ({
           <div className="wb-compact-meta" onClick={(e) => e.stopPropagation()}>
             <span className="wb-meta">{item.language}</span>
             {item.visibilityLabel && (
-              <Badge
-                label={item.visibilityLabel}
-                variant={item.isPrivate ? 'neutral' : 'info'}
-              />
+              <span className="wb-vis-tag">{item.visibilityLabel}</span>
             )}
             <IconButton
               label={isPinned ? '取消置顶' : '置顶仓库'}
               tooltip={isPinned ? '取消置顶' : '置顶到最前'}
-              icon={<Pin size={12} />}
+              icon={<Pin size={14} />}
               variant={isPinned ? 'secondary' : 'ghost'}
               size="sm"
               onClick={handleTogglePin}
@@ -241,7 +238,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
               <IconButton
                 label="在 VS Code 中打开"
                 tooltip={`VS Code: ${meta.localPath}`}
-                icon={<Code2 size={13} />}
+                icon={<Code2 size={14} />}
                 variant="ghost"
                 size="sm"
                 onClick={() => handleOpenVSCode(meta.localPath!)}
@@ -250,7 +247,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             <IconButton
               label="备注与目录"
               tooltip="备注 / 状态 / 本地目录"
-              icon={<Pencil size={12} />}
+              icon={<Pencil size={14} />}
               variant={editing ? 'secondary' : 'ghost'}
               size="sm"
               onClick={openEditor}
@@ -282,15 +279,12 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             <Badge label={STATUS_LABEL[currentStatus]} variant="neutral" />
           )}
           {item.visibilityLabel && (
-            <Badge
-              label={item.visibilityLabel}
-              variant={item.isPrivate ? 'neutral' : 'info'}
-            />
+            <span className="wb-vis-tag">{item.visibilityLabel}</span>
           )}
           {item.showStarBadge && item.starsText && (
             <Badge
               label={item.starsText}
-              icon={<Star size={11} />}
+              icon={<Star size={12} />}
               variant="warning"
             />
           )}
@@ -310,41 +304,44 @@ export const RepoCard: React.FC<RepoCardProps> = ({
           <span>{item.metaText}</span>
         </div>
 
-        <div className="wb-card-actions" onClick={(e) => e.stopPropagation()}>
+        <div
+          className={`wb-card-actions wb-hover-actions${isPinned || editing || isActiveUrl || Boolean(meta?.localPath) ? ' is-visible' : ''}`}
+          onClick={(e) => e.stopPropagation()}
+        >
           <IconButton
             label={isPinned ? '取消置顶' : '置顶仓库'}
             tooltip={isPinned ? '取消置顶' : '置顶到最前'}
-            icon={<Pin size={12} />}
+            icon={<Pin size={14} />}
             variant={isPinned ? 'secondary' : 'ghost'}
             size="sm"
             onClick={handleTogglePin}
           />
           {meta?.localPath && (
             <>
-              <Button
-                label="目录"
+              <IconButton
+                label="打开本地目录"
+                tooltip={`打开本地目录：${meta.localPath}`}
+                icon={<FolderOpen size={14} />}
                 variant="ghost"
                 size="sm"
-                icon={<FolderOpen size={13} />}
-                tooltip={`打开本地目录：${meta.localPath}`}
                 onClick={() => handleOpenFolder(meta.localPath!)}
               />
-              <Button
-                label="VS Code"
+              <IconButton
+                label="在 VS Code 中打开"
+                tooltip={`在 VS Code 中打开：${meta.localPath}`}
+                icon={<Code2 size={14} />}
                 variant="ghost"
                 size="sm"
-                icon={<Code2 size={13} />}
-                tooltip={`在 VS Code 中打开：${meta.localPath}`}
                 onClick={() => handleOpenVSCode(meta.localPath!)}
               />
             </>
           )}
-          <Button
-            label="备注"
+          <IconButton
+            label="备注与目录"
+            tooltip="记录中文备注、状态或绑定本地目录"
+            icon={<Pencil size={14} />}
             variant={editing ? 'secondary' : 'ghost'}
             size="sm"
-            icon={<Pencil size={12} />}
-            tooltip="记录中文备注、状态或绑定本地目录"
             onClick={openEditor}
           />
         </div>

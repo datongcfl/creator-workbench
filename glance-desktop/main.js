@@ -857,6 +857,16 @@ async function runSmokeTest(shotDirArg) {
   await sleep(300);
 
   const bounds = mainWindow.getBounds();
+  prefs.colorMode = 'light';
+  applyColorMode();
+  pushState();
+  await sleep(600);
+  await captureDesktopRegion(bounds, path.join(shotDir, '00-repos-split-light.png'));
+  prefs.colorMode = 'dark';
+  applyColorMode();
+  pushState();
+  await sleep(300);
+
   const initialStats = await mainWindow.webContents.executeJavaScript(`
     (() => ({
       repoCount: document.querySelectorAll('.wb-repo-card, .wb-compact-row, .wb-flat-item').length,

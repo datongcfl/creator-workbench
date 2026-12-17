@@ -5,7 +5,6 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Kbd } from '@astryxdesign/core/Kbd';
-import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -282,33 +281,20 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
           size="sm"
         />
       </div>
-      <SegmentedControl
-        value={activeTab}
-        onChange={(v) => onTabChange(v as FilterTab)}
-        label="列表筛选"
-        size="sm"
-        layout="fill"
-      >
-        <SegmentedControlItem value="all" label="全部" />
-        <SegmentedControlItem value="public" label="公开" />
-        <SegmentedControlItem value="private" label="私有" />
-        <SegmentedControlItem value="stars" label="收藏" />
-        {includeActivityTab && <SegmentedControlItem value="activity" label="动态" />}
-      </SegmentedControl>
-      {(!includeActivityTab || activeTab !== 'activity') && (
-        <div className="wb-list-controls">
-          <div className="wb-list-controls-left">
-            <IconButton
-              label={listLayout === 'card' ? '切到紧凑清单' : '切到卡片视图'}
-              tooltip={listLayout === 'card' ? '切换为紧凑清单（一屏看更多）' : '切换为卡片视图'}
-              icon={listLayout === 'card' ? <List size={14} /> : <LayoutGrid size={14} />}
-              variant="secondary"
-              size="sm"
-              onClick={() =>
-                onUpdatePrefs({ listLayout: listLayout === 'card' ? 'compact' : 'card' })
-              }
-            />
-            {SORT_OPTIONS.map((opt) => (
+      <div className="wb-list-controls">
+        <div className="wb-list-controls-left">
+          <IconButton
+            label={listLayout === 'card' ? '切到紧凑清单' : '切到卡片视图'}
+            tooltip={listLayout === 'card' ? '切换为紧凑清单（一屏看更多）' : '切换为卡片视图'}
+            icon={listLayout === 'card' ? <List size={14} /> : <LayoutGrid size={14} />}
+            variant="secondary"
+            size="sm"
+            onClick={() =>
+              onUpdatePrefs({ listLayout: listLayout === 'card' ? 'compact' : 'card' })
+            }
+          />
+          {(!includeActivityTab || activeTab !== 'activity') &&
+            SORT_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
                 type="button"
@@ -318,10 +304,22 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
                 {opt.label}
               </button>
             ))}
-          </div>
-          <span className="wb-meta">{allSortedCards.length} 项</span>
+          {includeActivityTab && (
+            <button
+              type="button"
+              className={`wb-sort-chip${activeTab === 'activity' ? ' is-active' : ''}`}
+              onClick={() => onTabChange(activeTab === 'activity' ? 'all' : 'activity')}
+            >
+              动态
+            </button>
+          )}
         </div>
-      )}
+        <span className="wb-meta">
+          {includeActivityTab && activeTab === 'activity'
+            ? `${visibleEvents.length} 条动态`
+            : `${allSortedCards.length} 项`}
+        </span>
+      </div>
     </>
   );
 

@@ -23,7 +23,7 @@ const AI_TOOL_LINKS = [
   { name: 'ChatGPT 订阅', sub: '创意推演 · 代码审查', url: 'https://chatgpt.com/' },
   { name: 'Muse 媒体空间', sub: '试片 · 截图 · 角色素材暂存', url: '#muse' },
   { name: '国内 Agent / 大模型', sub: 'DeepSeek · 豆包 · 扣子', url: 'https://chat.deepseek.com/' },
-  { name: '本地创作软件', sub: 'Remotion my-video · 剪映 · 立创 EDA · Suno', url: '#local-tools' },
+  { name: '本地创作软件', sub: 'Remotion · 剪映 · 立创 EDA · Suno', url: '#local-tools' },
 ];
 
 const CHANNELS = [
@@ -172,7 +172,7 @@ export function initGlanceWorkbench() {
         <div class="g-card">
           <div class="cal-top">
             <span class="cal-month">十二月</span>
-            <span class="cal-meta">第 51 周 · 活跃 10 天</span>
+            <span class="cal-sub-zh num">第 51 周 · 活跃 10 天</span>
           </div>
           <div class="cal-grid">
             <span class="cal-wd">一</span><span class="cal-wd">二</span><span class="cal-wd">三</span>
@@ -205,14 +205,20 @@ export function initGlanceWorkbench() {
               if (isLocal) {
                 return `
                   <div class="tool-row">
-                    <button type="button" class="inline-act tool-name" data-action="launch-tool" data-name="${escapeHtml(t.name)}">${escapeHtml(t.name)}</button>
+                    <button type="button" class="tool-link" data-action="launch-tool" data-name="${escapeHtml(t.name)}">
+                      <span>${escapeHtml(t.name)}</span>
+                      <span class="tool-arrow" aria-hidden="true">›</span>
+                    </button>
                     <span class="tool-sub">${escapeHtml(t.sub)}</span>
                   </div>
                 `;
               }
               return `
                 <div class="tool-row">
-                  <a class="tool-name" href="${escapeHtml(t.url)}" target="_blank" rel="noreferrer">${escapeHtml(t.name)} ↗</a>
+                  <a class="tool-link" href="${escapeHtml(t.url)}" target="_blank" rel="noreferrer">
+                    <span>${escapeHtml(t.name)}</span>
+                    <span class="tool-arrow" aria-hidden="true">↗</span>
+                  </a>
                   <span class="tool-sub">${escapeHtml(t.sub)}</span>
                 </div>
               `;
@@ -235,10 +241,13 @@ export function initGlanceWorkbench() {
               <div class="channel-row">
                 <div class="channel-avatar">
                   <span>${escapeHtml(c.abbr)}</span>
-                  ${c.live ? '<span class="live-pill">LIVE</span>' : ''}
+                  ${c.live ? '<span class="online-dot" aria-hidden="true"></span>' : ''}
                 </div>
                 <div class="channel-info">
-                  <span class="channel-title truncate">${escapeHtml(c.name)}</span>
+                  <div class="channel-head-row">
+                    <span class="channel-title truncate">${escapeHtml(c.name)}</span>
+                    ${c.live ? '<span class="channel-live-tag">在线</span>' : ''}
+                  </div>
                   <span class="channel-sub truncate">${escapeHtml(c.sub)}</span>
                 </div>
               </div>
@@ -274,9 +283,12 @@ export function initGlanceWorkbench() {
                   <button type="button" class="proj-title-btn" data-action="open-work" data-id="${p.id}">
                     ${escapeHtml(p.title)}
                   </button>
-                  <button type="button" role="switch" aria-checked="${p.published}" aria-label="切换${escapeHtml(p.title)}上架展厅" class="switch-btn ${p.published ? 'is-on' : ''}" data-action="toggle-publish" data-id="${p.id}">
-                    <span class="switch-thumb"></span>
-                  </button>
+                  <div class="switch-wrap">
+                    <span class="switch-state-text">${p.published ? '已上架主页' : '仅工坊'}</span>
+                    <button type="button" role="switch" aria-checked="${p.published}" aria-label="切换${escapeHtml(p.title)}上架展厅" class="switch-btn ${p.published ? 'is-on' : ''}" data-action="toggle-publish" data-id="${p.id}">
+                      <span class="switch-thumb"></span>
+                    </button>
+                  </div>
                 </div>
                 <div class="proj-meta">
                   <span>${escapeHtml(p.categoryLabel)}</span>
@@ -320,14 +332,16 @@ export function initGlanceWorkbench() {
           <button type="button" class="g-tab-link" data-action="set-page" data-page="showcase">预览公开主页 →</button>
         </div>
         <div class="g-card">
-          <div class="videos-strip">
-            ${items.map((p) => `
-              <button type="button" class="video-tile" data-action="open-work" data-id="${p.id}">
-                ${renderArtMedia(p)}
-                <span class="video-title clamp-2">${escapeHtml(p.title)}</span>
-                <span class="video-meta num">${escapeHtml(p.categoryLabel)} · ${p.comments.length} 条点评</span>
-              </button>
-            `).join('')}
+          <div class="videos-strip-wrap">
+            <div class="videos-strip">
+              ${items.map((p) => `
+                <button type="button" class="video-tile" data-action="open-work" data-id="${p.id}">
+                  ${renderArtMedia(p)}
+                  <span class="video-title clamp-2">${escapeHtml(p.title)}</span>
+                  <span class="video-meta num">${escapeHtml(p.categoryLabel)} · ${p.comments.length} 条点评</span>
+                </button>
+              `).join('')}
+            </div>
           </div>
         </div>
       </section>
@@ -456,7 +470,7 @@ export function initGlanceWorkbench() {
                 <button type="button" class="pr-title-btn" data-action="open-review" data-id="${r.id}">${escapeHtml(r.title)}</button>
                 ${r.status === 'pending' ? `
                   <div class="pr-actions">
-                    <button type="button" class="inline-act" style="color:var(--ok)" ${state.busyKey === `approve-${r.id}` ? 'disabled' : ''} data-action="approve-review" data-id="${r.id}">
+                    <button type="button" class="pr-approve-btn" ${state.busyKey === `approve-${r.id}` ? 'disabled' : ''} data-action="approve-review" data-id="${r.id}">
                       ${state.busyKey === `approve-${r.id}` ? '合并中…' : '批准合并'}
                     </button>
                     <button type="button" class="inline-act" data-action="open-review" data-id="${r.id}">看 Diff / 退回</button>

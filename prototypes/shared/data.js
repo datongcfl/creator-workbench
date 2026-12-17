@@ -244,7 +244,7 @@ export const INITIAL_REVIEWS = [
     repo: 'poetry-cloud',
     prNumber: 'PR #8',
     agentName: 'datongcfl-agent',
-    title: '压缩诗词星云首屏资源体积（1.8MB → 620KB）',
+    title: '压缩诗词星云首屏体积（1.8MB → 620KB）',
     summary: '移除未引用的旧版字体子集，手机端首屏加载耗时缩短约 58%。',
     diffAdd: '+12',
     diffDel: '-194',

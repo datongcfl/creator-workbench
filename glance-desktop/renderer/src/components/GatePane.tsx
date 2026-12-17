@@ -88,7 +88,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
   const [domainPack, setDomainPack] = useState<'github' | 'video' | 'creative'>('github');
   const [gate, setGate] = useState<GateKind>('pre');
   const [engineMode, setEngineMode] = useState<'cross' | 'single'>('cross');
-  const [enableRound2, setEnableRound2] = useState(true);
+  const [enableRound2, setEnableRound2] = useState(false);
 
   const [targetRepo, setTargetRepo] = useState('');
   const [repoContext, setRepoContext] = useState<RepoContextData | null>(null);
@@ -268,6 +268,28 @@ export const GatePane: React.FC<GatePaneProps> = ({
     [domainPack, gateConfig],
   );
 
+  const distinctCrossProviders = useMemo(() => {
+    const lead = providers.find((p) => p.id === leadProviderId) || providers[0] || null;
+    if (!lead) return [];
+    const picked = reviewerIds
+      .map((id) => providers.find((p) => p.id === id))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const unique: typeof providers = [];
+    for (const p of picked.length > 0 ? picked : providers) {
+      if (!unique.some((x) => x.id === p.id)) unique.push(p);
+    }
+    return [
+      ...unique.filter((p) => p.id !== lead.id),
+      ...unique.filter((p) => p.id === lead.id),
+    ].slice(0, 3);
+  }, [leadProviderId, providers, reviewerIds]);
+
+  const effectiveSingleMode = useMemo(() => {
+    if (engineMode === 'single') return true;
+    if (providers.length <= 1) return true;
+    return distinctCrossProviders.length <= 1 && distinctCrossProviders[0]?.id === leadProviderId;
+  }, [distinctCrossProviders, engineMode, leadProviderId, providers.length]);
+
   const previewLineup = useMemo(() => {
     const roles = activePack?.roles || ['架构守门员', '红队挑刺官', '工程实用官'];
     const chairRole = activePack?.chairRole || '主 Agent 裁判';
@@ -279,12 +301,12 @@ export const GatePane: React.FC<GatePaneProps> = ({
       ];
     }
 
-    if (engineMode === 'single') {
+    if (effectiveSingleMode) {
       return [
         ...roles.map((role) => ({
           role,
           providerName: lead.name,
-          costLabel: '单引擎分饰角色',
+          costLabel: '单引擎 1 次合并',
         })),
         {
           role: chairRole,
@@ -294,41 +316,23 @@ export const GatePane: React.FC<GatePaneProps> = ({
       ];
     }
 
-    const picked = reviewerIds
-      .map((id) => providers.find((p) => p.id === id))
-      .filter((p): p is NonNullable<typeof p> => Boolean(p));
-    const pool = [...picked];
-    for (const p of providers) {
-      if (!pool.some((x) => x.id === p.id)) pool.push(p);
-    }
-    const diversePool = [
-      ...pool.filter((p) => p.id !== lead.id),
-      ...pool.filter((p) => p.id === lead.id),
-    ];
-
     return [
-      ...roles.map((role, idx) => {
-        const assigned = diversePool[idx % diversePool.length] || lead;
-        return {
-          role,
-          providerName: assigned.name,
-          costLabel:
-            diversePool.length === 1
-              ? '单引擎分饰角色'
-              : assigned.kind === 'cli'
-                ? '本机 CLI · 0 额外费'
-                : '云端 API',
-        };
-      }),
+      ...distinctCrossProviders.map((assigned, idx) => ({
+        role: roles[idx] || `评审席 ${idx + 1}`,
+        providerName: assigned.name,
+        costLabel: assigned.kind === 'cli' ? '本机 CLI · 0 额外费' : '云端 API',
+      })),
       {
         role: chairRole,
         providerName: lead.name,
         costLabel: lead.kind === 'cli' ? '本机 CLI · 0 额外费' : '云端 API',
       },
     ];
-  }, [activePack, engineMode, leadProviderId, providers, reviewerIds]);
+  }, [activePack, distinctCrossProviders, effectiveSingleMode, leadProviderId, providers]);
 
-  const estimatedCalls = enableRound2 ? 5 : 4;
+  const estimatedCalls = effectiveSingleMode
+    ? 1
+    : distinctCrossProviders.length + 1 + (enableRound2 ? 1 : 0);
 
   const handleRunGate = async () => {
     if (!topic.trim()) {
@@ -618,7 +622,10 @@ export const GatePane: React.FC<GatePaneProps> = ({
         <div className="wb-gate-ctx-box">
           <div className="wb-repo-head">
             <span className="wb-gate-label">1 主 Agent + 外协席位</span>
-            <Badge label={`预计调用 ${estimatedCalls} 次`} variant="neutral" />
+            <Badge
+              label={effectiveSingleMode ? '仅调用 1 次（省额合并）' : `预计调用 ${estimatedCalls} 次`}
+              variant="neutral"
+            />
           </div>
 
           <div className="wb-gate-row">
@@ -673,6 +680,12 @@ export const GatePane: React.FC<GatePaneProps> = ({
             </div>
           )}
 
+          {engineMode === 'cross' && providers.length <= 1 && (
+            <div className="wb-gate-note">
+              当前仅接入 1 个引擎，自动合并为 1 次省额调用（接入 2 家以上自动启用跨家制衡）。
+            </div>
+          )}
+
           {/* 2×2 角色席位矩阵 */}
           <div className="wb-gate-role-grid">
             {previewLineup.map((item) => (
@@ -686,14 +699,16 @@ export const GatePane: React.FC<GatePaneProps> = ({
             ))}
           </div>
 
-          <label className="wb-gate-toggle-row">
-            <input
-              type="checkbox"
-              checked={enableRound2}
-              onChange={(e) => setEnableRound2(e.target.checked)}
-            />
-            <span>开启第 2 轮交叉找分歧（对比不同模型盲区）</span>
-          </label>
+          {!effectiveSingleMode && (
+            <label className="wb-gate-toggle-row">
+              <input
+                type="checkbox"
+                checked={enableRound2}
+                onChange={(e) => setEnableRound2(e.target.checked)}
+              />
+              <span>开启第 2 轮交叉找分歧（+1 次调用，对比模型盲区）</span>
+            </label>
+          )}
         </div>
       </Card>
 
@@ -712,7 +727,11 @@ export const GatePane: React.FC<GatePaneProps> = ({
         />
         <div className="wb-gate-submit-row">
           <Button
-            label={running ? '正在交叉把关…' : gate === 'pre' ? '发起前门把关' : '发起后门复核'}
+            label={
+              running
+                ? '正在交叉把关…'
+                : `${gate === 'pre' ? '发起前门把关' : '发起后门复核'}（${estimatedCalls} 次调用）`
+            }
             variant="primary"
             size="sm"
             icon={<Play size={14} />}

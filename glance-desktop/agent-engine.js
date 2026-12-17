@@ -63,7 +63,7 @@ const KNOWN_CLI_TEMPLATES = [
     preset: 'gemini',
     name: 'Gemini CLI',
     command: 'gemini',
-    args: ['-p'],
+    args: [],
     model: 'gemini-cli',
     desc: '调用本机 Gemini CLI 执行分析',
   },
@@ -74,14 +74,6 @@ const KNOWN_CLI_TEMPLATES = [
     args: ['run', 'qwen2.5:7b'],
     model: 'qwen2.5:7b',
     desc: '完全离线运行本地开源模型',
-  },
-  {
-    preset: 'coze',
-    name: 'Coze CLI',
-    command: 'coze',
-    args: [],
-    model: 'coze-cli',
-    desc: '本机 Coze CLI 工具（可配置参数执行）',
   },
   {
     preset: 'aider',
@@ -95,6 +87,12 @@ const KNOWN_CLI_TEMPLATES = [
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
+}
+
+function ensureCliSandboxDir() {
+  const dir = path.join(os.tmpdir(), 'wb-cli-sandbox');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
 function killProcessTree(child) {
@@ -143,6 +141,7 @@ class AgentEngine {
     this.modelsPath = path.join(userDataDir, 'ai-models.json');
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
     this.mcpPath = path.join(userDataDir, 'mcp-servers.json');
+    this._usageCache = null;
   }
 
   readModelsConfig() {
@@ -189,8 +188,24 @@ class AgentEngine {
   }
 
   writeUsage(usage) {
+    this._usageCache = usage;
     fs.mkdirSync(this.userDataDir, { recursive: true });
     fs.writeFileSync(this.usagePath, JSON.stringify(usage, null, 2), 'utf8');
+  }
+
+  incrementUsage() {
+    const today = todayStr();
+    const base =
+      this._usageCache && this._usageCache.date === today
+        ? this._usageCache
+        : this.readUsage();
+    const next = {
+      date: today,
+      calls: (Number(base.calls) || 0) + 1,
+      lastPatrolAt: base.lastPatrolAt || null,
+    };
+    this.writeUsage(next);
+    return next;
   }
 
   recordPatrolTime() {
@@ -357,25 +372,68 @@ class AgentEngine {
       }
 
       const fullPrompt = `${systemPrompt}\n\n${userPrompt}`.trim();
+      const sandboxDir = ensureCliSandboxDir();
       const baseArgs = Array.isArray(provider.args) ? [...provider.args] : [];
       let tempOutFile = null;
+      let tempMsgFile = null;
       let spawnArgs = baseArgs;
 
       const isCodex = provider.preset === 'codex' || /\bcodex(\.ps1|\.cmd|\.exe)?$/i.test(provider.command);
+      const isClaude = provider.preset === 'claude' || /\bclaude(\.ps1|\.cmd|\.exe)?$/i.test(provider.command);
+      const isGemini = provider.preset === 'gemini' || /\bgemini(\.ps1|\.cmd|\.exe)?$/i.test(provider.command);
+      const isAider = provider.preset === 'aider' || /\baider(\.exe)?$/i.test(provider.command);
+
       if (isCodex) {
         tempOutFile = path.join(os.tmpdir(), `wb-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
         if (!spawnArgs.includes('exec')) spawnArgs.unshift('exec');
         if (!spawnArgs.includes('--skip-git-repo-check')) spawnArgs.push('--skip-git-repo-check');
         if (!spawnArgs.includes('--ephemeral')) spawnArgs.push('--ephemeral');
+        if (!spawnArgs.includes('-C') && !spawnArgs.includes('--cd')) {
+          spawnArgs.push('-C', sandboxDir);
+        }
         if (!spawnArgs.includes('-o') && !spawnArgs.includes('--output-last-message')) {
           spawnArgs.push('-o', tempOutFile);
         }
-        spawnArgs.push('-');
+        if (!spawnArgs.includes('-')) {
+          spawnArgs.push('-');
+        }
+      } else if (isClaude) {
+        if (!spawnArgs.includes('-p') && !spawnArgs.includes('--print')) {
+          spawnArgs.push('-p');
+        }
+        if (!spawnArgs.includes('--output-format')) {
+          spawnArgs.push('--output-format', 'text');
+        }
+      } else if (isGemini) {
+        if (spawnArgs.length > 0 && spawnArgs[spawnArgs.length - 1] === '-p') {
+          spawnArgs.pop();
+        }
+      } else if (isAider) {
+        tempMsgFile = path.join(os.tmpdir(), `wb-aider-msg-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+        fs.writeFileSync(tempMsgFile, fullPrompt, 'utf8');
+        if (!spawnArgs.includes('--message-file')) {
+          spawnArgs.push('--message-file', tempMsgFile);
+        } else {
+          const idx = spawnArgs.indexOf('--message-file');
+          if (idx === spawnArgs.length - 1) {
+            spawnArgs.push(tempMsgFile);
+          }
+        }
       }
 
-      const child = spawn(provider.command, spawnArgs, {
+      const useShell = process.platform === 'win32';
+      const spawnCmd =
+        useShell && /\s/.test(provider.command) && !provider.command.startsWith('"')
+          ? `"${provider.command}"`
+          : provider.command;
+      const finalArgs = useShell
+        ? spawnArgs.map((a) => (/\s/.test(a) && !a.startsWith('"') ? `"${a}"` : a))
+        : spawnArgs;
+
+      const child = spawn(spawnCmd, finalArgs, {
+        cwd: sandboxDir,
         windowsHide: true,
-        shell: process.platform === 'win32',
+        shell: useShell,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
@@ -403,6 +461,13 @@ class AgentEngine {
         if (tempOutFile) {
           try {
             fs.unlinkSync(tempOutFile);
+          } catch {
+            // Ignore temp cleanup error
+          }
+        }
+        if (tempMsgFile) {
+          try {
+            fs.unlinkSync(tempMsgFile);
           } catch {
             // Ignore temp cleanup error
           }
@@ -460,8 +525,7 @@ class AgentEngine {
           reject(new Error('本机 CLI 未返回有效输出'));
           return;
         }
-        usage.calls += 1;
-        this.writeUsage(usage);
+        this.incrementUsage();
         resolve(reply);
       });
 
@@ -470,7 +534,7 @@ class AgentEngine {
     });
   }
 
-  async callProvider(provider, systemPrompt, userPrompt, maxTokens = 900, signal = null) {
+  async callProvider(provider, systemPrompt, userPrompt, maxTokens = 1200, signal = null) {
     if (signal?.aborted) {
       throw new Error('已中止本轮调用');
     }
@@ -489,7 +553,7 @@ class AgentEngine {
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    const timer = setTimeout(() => controller.abort(), 25000);
+    const timer = setTimeout(() => controller.abort(), 60000);
     const endpoint = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
 
     try {
@@ -517,14 +581,17 @@ class AgentEngine {
       }
 
       const json = await res.json();
-      const content = json?.choices?.[0]?.message?.content;
-      if (!content) {
+      const msg = json?.choices?.[0]?.message;
+      const rawContent =
+        (msg?.content && String(msg.content).trim()) ||
+        (msg?.reasoning_content && String(msg.reasoning_content).trim()) ||
+        '';
+      if (!rawContent) {
         throw new Error('模型返回内容为空');
       }
 
-      usage.calls += 1;
-      this.writeUsage(usage);
-      return String(content).trim();
+      this.incrementUsage();
+      return rawContent;
     } catch (err) {
       if (signal?.aborted) {
         throw new Error('已中止本轮调用');

@@ -21,6 +21,8 @@ interface TopBarProps {
   themeSlug: ThemeSlug;
   colorMode: ColorMode;
   appearanceOpen: boolean;
+  owner: string;
+  githubHome: string;
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
@@ -38,8 +40,8 @@ interface TopBarProps {
   onRefreshData: () => void;
 }
 
-function formatCompactUrl(rawUrl: string): string {
-  if (!rawUrl) return 'github.com/datongcfl';
+function formatCompactUrl(rawUrl: string, fallback: string): string {
+  if (!rawUrl) return fallback;
   try {
     const parsed = new URL(rawUrl);
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
@@ -54,6 +56,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   themeSlug,
   colorMode,
   appearanceOpen,
+  owner,
+  githubHome,
   url,
   canGoBack,
   canGoForward,
@@ -79,6 +83,9 @@ export const TopBar: React.FC<TopBarProps> = ({
         ? '切换浅色模式'
         : '切换暗色模式';
 
+  const homeLabel = owner ? `回到我的 GitHub 主页 (@${owner})` : '回到我的 GitHub 主页';
+  const compactFallback = owner ? `github.com/${owner}` : 'github.com';
+
   return (
     <header className={`wb-topbar${loading ? ' is-loading' : ''}`}>
       <div className="wb-topbar-left">
@@ -86,7 +93,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           className="wb-brand-btn"
           onClick={onGoHome}
-          title="回到我的 GitHub 主页 (datongcfl)"
+          title={homeLabel}
           aria-label="回到我的 GitHub 主页"
         >
           G
@@ -134,8 +141,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onReload}
           />
         </span>
-        <div className="wb-path-pill" title={url || 'https://github.com/datongcfl'}>
-          {formatCompactUrl(url)}
+        <div className="wb-path-pill" title={url || githubHome || 'https://github.com'}>
+          {formatCompactUrl(url, compactFallback)}
         </div>
       </div>
 

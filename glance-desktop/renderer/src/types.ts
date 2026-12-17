@@ -85,6 +85,8 @@ export type RepoMetaMap = Record<string, RepoLocalMeta>;
 export interface WorkbenchState extends UiPrefs {
   mode: ViewMode;
   splitWidth: number;
+  owner: string;
+  githubHome: string;
   url: string;
   title: string;
   canGoBack: boolean;
@@ -193,12 +195,58 @@ export interface ProviderPreset {
 
 export interface ModelProviderPublic {
   id: string;
+  kind: 'api' | 'cli';
   name: string;
   preset: string;
   baseUrl: string;
   model: string;
+  command: string;
+  args: string[];
   hasKey: boolean;
   apiKeyMasked: string;
+}
+
+export interface LocalCliCandidate {
+  preset: string;
+  name: string;
+  command: string;
+  args: string[];
+  model: string;
+  desc: string;
+  resolvedPath: string;
+}
+
+export interface McpCandidate {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  desc: string;
+  resolvedPath: string;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  toolCount: number;
+  tools: Array<{ name: string; description: string }>;
+  error?: string;
+}
+
+export interface McpConfigPublic {
+  servers: McpServerConfig[];
+  detectedCandidates: McpCandidate[];
+  outbound: {
+    scriptPath: string;
+    configSnippet: string;
+  };
 }
 
 export interface ModelConfigPublic {
@@ -214,11 +262,15 @@ export interface ModelConfigPublic {
 
 export interface ModelProviderInput {
   id?: string;
+  kind?: 'api' | 'cli';
   name: string;
   preset: string;
-  baseUrl: string;
+  baseUrl?: string;
   model: string;
-  apiKey: string;
+  apiKey?: string;
+  command?: string;
+  args?: string[] | string;
+  setAsActive?: boolean;
 }
 
 export interface WorkbenchAPI {
@@ -258,6 +310,13 @@ export interface WorkbenchAPI {
   setActiveModel: (id: string) => Promise<ModelConfigPublic>;
   testModelProvider: (id: string) => Promise<{ ok: boolean; latencyMs?: number; reply?: string; error?: string }>;
   updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number }) => Promise<ModelConfigPublic>;
+  detectLocalClis: () => Promise<LocalCliCandidate[]>;
+  getMcpConfig: () => Promise<McpConfigPublic>;
+  saveMcpServer: (server: { id?: string; name: string; command: string; args: string[] | string }) => Promise<McpConfigPublic>;
+  deleteMcpServer: (id: string) => Promise<McpConfigPublic>;
+  probeMcpServer: (id: string) => Promise<McpProbeResult>;
+  callMcpTool: (id: string, toolName: string, args?: Record<string, unknown>) => Promise<unknown>;
+  probeWorkbenchMcp: () => Promise<McpProbeResult>;
 }
 
 declare global {

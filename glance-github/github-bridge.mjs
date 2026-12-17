@@ -6,15 +6,6 @@ const execFileAsync = promisify(execFile);
 const HOST = '127.0.0.1';
 const PORT = 4782;
 const CACHE_TTL_MS = 3 * 60 * 1000;
-const OWNER = 'datongcfl';
-
-const FEATURED_REPOS = [
-  'toolbox',
-  'radar',
-  'piano-silk-template',
-  'opportunity-garden',
-  'poetry-cloud',
-];
 
 const SAFE_LICENSES = new Set(['mit', 'apache-2.0', 'bsd-2-clause', 'bsd-3-clause', 'isc']);
 
@@ -38,6 +29,17 @@ const ZH_TECH_KEYWORDS = [
 
 const cache = new Map();
 const inflight = new Map();
+let cachedOwner = process.env.GITHUB_OWNER ? String(process.env.GITHUB_OWNER).trim() : '';
+
+async function resolveOwner() {
+  if (cachedOwner) return cachedOwner;
+  const login = (await runGhRaw(['api', 'user', '--jq', '.login'])).trim();
+  if (!login) {
+    throw new Error('未能识别当前 gh 登录账号，请先执行 gh auth login');
+  }
+  cachedOwner = login;
+  return cachedOwner;
+}
 
 function formatRelativeZh(iso) {
   if (!iso) return '未知';
@@ -131,11 +133,12 @@ async function getCached(key, loader) {
 }
 
 async function loadAllRepos() {
+  const owner = await resolveOwner();
   return getCached('repos', async () => {
     const raw = await runGhJson([
       'repo',
       'list',
-      OWNER,
+      owner,
       '--limit',
       '100',
       '--json',
@@ -160,8 +163,9 @@ async function loadAllRepos() {
 }
 
 async function loadStars() {
+  const owner = await resolveOwner();
   return getCached('stars', async () => {
-    const raw = await runGhJson(['api', `users/${OWNER}/starred?per_page=60`]);
+    const raw = await runGhJson(['api', `users/${owner}/starred?per_page=60`]);
     return raw.map((r) => ({
       fullName: r.full_name,
       description: r.description || '开源项目',
@@ -172,9 +176,9 @@ async function loadStars() {
   });
 }
 
-function mapEventZh(ev) {
-  const repo = ev.repo?.name?.replace(`${OWNER}/`, '') || '仓库';
-  const url = `https://github.com/${ev.repo?.name || OWNER}`;
+function mapEventZh(ev, owner) {
+  const repo = ev.repo?.name?.replace(`${owner}/`, '') || '仓库';
+  const url = `https://github.com/${ev.repo?.name || owner}`;
   const timeText = formatRelativeZh(ev.created_at);
   let action = '更新动态';
   if (ev.type === 'PushEvent') {
@@ -193,25 +197,24 @@ function mapEventZh(ev) {
 }
 
 async function loadActivity() {
+  const owner = await resolveOwner();
   return getCached('activity', async () => {
     const [repos, rawEvents] = await Promise.all([
       loadAllRepos(),
-      runGhJson(['api', `users/${OWNER}/events?per_page=15`]),
+      runGhJson(['api', `users/${owner}/events?per_page=15`]),
     ]);
-    const featured = FEATURED_REPOS
-      .map((name) => repos.find((r) => r.name === name))
-      .filter(Boolean);
-    const events = rawEvents.slice(0, 10).map(mapEventZh);
+    const featured = repos.slice(0, 5);
+    const events = rawEvents.slice(0, 10).map((ev) => mapEventZh(ev, owner));
     return { featured, events };
   });
 }
 
 async function loadSummary() {
-  const [repos, stars] = await Promise.all([loadAllRepos(), loadStars()]);
+  const [owner, repos, stars] = await Promise.all([resolveOwner(), loadAllRepos(), loadStars()]);
   const publicCount = repos.filter((r) => !r.isPrivate).length;
   const privateCount = repos.filter((r) => r.isPrivate).length;
   return {
-    owner: OWNER,
+    owner,
     totalRepos: repos.length,
     publicCount,
     privateCount,
@@ -221,13 +224,14 @@ async function loadSummary() {
 }
 
 async function loadInbox() {
+  const owner = await resolveOwner();
   return getCached('inbox', async () => {
     const [prs, issues] = await Promise.all([
       runGhJson([
         'search',
         'prs',
         '--owner',
-        OWNER,
+        owner,
         '--state',
         'open',
         '--limit',
@@ -239,7 +243,7 @@ async function loadInbox() {
         'search',
         'issues',
         '--owner',
-        OWNER,
+        owner,
         '--state',
         'open',
         '--limit',
@@ -250,7 +254,7 @@ async function loadInbox() {
     ]);
 
     const mapItem = (kind) => (item) => {
-      const repo = item.repository?.name || item.repository?.nameWithOwner?.replace(`${OWNER}/`, '') || 'unknown';
+      const repo = item.repository?.name || item.repository?.nameWithOwner?.replace(`${owner}/`, '') || 'unknown';
       return {
         id: `${kind}:${repo}#${item.number}`,
         kind,
@@ -258,7 +262,7 @@ async function loadInbox() {
         number: item.number,
         title: item.title,
         url: item.url,
-        author: item.author?.login || OWNER,
+        author: item.author?.login || owner,
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
         updatedText: formatRelativeZh(item.updatedAt),
@@ -281,10 +285,11 @@ async function loadInbox() {
 }
 
 async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
+  const owner = await resolveOwner();
   const repo = assertRepoName(repoRaw);
   const number = assertNumber(numRaw);
   const kind = kindRaw === 'issue' ? 'issue' : 'pr';
-  const slug = `${OWNER}/${repo}`;
+  const slug = `${owner}/${repo}`;
 
   const detailPromise =
     kind === 'pr'
@@ -316,6 +321,7 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
 
   const [detail, readmeSnippet] = await Promise.all([detailPromise, readmePromise]);
   return {
+    owner,
     kind,
     repo,
     number,
@@ -343,7 +349,7 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
     labels: Array.isArray(detail.labels) ? detail.labels.map((l) => l.name) : [],
     headRefName: detail.headRefName || '',
     baseRefName: detail.baseRefName || '',
-    author: detail.author?.login || OWNER,
+    author: detail.author?.login || owner,
     updatedAt: detail.updatedAt,
     url: detail.url,
     readmeSnippet,
@@ -351,9 +357,10 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
 }
 
 async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment }) {
+  const owner = await resolveOwner();
   const repo = assertRepoName(repoRaw);
   const number = assertNumber(numRaw);
-  const slug = `${OWNER}/${repo}`;
+  const slug = `${owner}/${repo}`;
 
   if (kind === 'pr') {
     if (comment && String(comment).trim()) {
@@ -376,9 +383,10 @@ async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment }
 }
 
 async function rejectInboxItem({ repo: repoRaw, number: numRaw, kind, reason, closeItem }) {
+  const owner = await resolveOwner();
   const repo = assertRepoName(repoRaw);
   const number = assertNumber(numRaw);
-  const slug = `${OWNER}/${repo}`;
+  const slug = `${owner}/${repo}`;
   const body = String(reason || '').trim() || '暂不合并，请按建议调整后重新提交。';
 
   if (kind === 'pr') {
@@ -397,7 +405,7 @@ async function rejectInboxItem({ repo: repoRaw, number: numRaw, kind, reason, cl
 }
 
 async function buildPatrolReport() {
-  const [repos, inbox] = await Promise.all([loadAllRepos(), loadInbox()]);
+  const [owner, repos, inbox] = await Promise.all([resolveOwner(), loadAllRepos(), loadInbox()]);
   const findings = [];
 
   for (const item of inbox.items) {
@@ -408,7 +416,7 @@ async function buildPatrolReport() {
         id: `p0-${item.id}`,
         priority: 'P0',
         repo: item.repo,
-        repoUrl: `https://github.com/${OWNER}/${item.repo}`,
+        repoUrl: `https://github.com/${owner}/${item.repo}`,
         targetUrl: item.url,
         title: `${item.kind === 'pr' ? '长期未合 PR' : '高优安全/审计'}：#${item.number} ${item.title}`,
         reason: isSecurity
@@ -421,7 +429,7 @@ async function buildPatrolReport() {
         id: `p1-${item.id}`,
         priority: 'P1',
         repo: item.repo,
-        repoUrl: `https://github.com/${OWNER}/${item.repo}`,
+        repoUrl: `https://github.com/${owner}/${item.repo}`,
         targetUrl: item.url,
         title: `待处理 ${item.kind === 'pr' ? 'PR' : 'Issue'}：#${item.number} ${item.title}`,
         reason: `${item.updatedText}更新 · 评论 ${item.commentsCount} 条。`,
@@ -550,7 +558,10 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     let payload = null;
 
-    if (reqUrl.pathname === '/api/summary') {
+    if (reqUrl.pathname === '/api/whoami') {
+      const owner = await resolveOwner();
+      payload = { owner, profileUrl: `https://github.com/${owner}` };
+    } else if (reqUrl.pathname === '/api/summary') {
       payload = await loadSummary();
     } else if (reqUrl.pathname === '/api/repos') {
       const scope = reqUrl.searchParams.get('scope') || 'all';
@@ -587,6 +598,7 @@ const server = http.createServer(async (req, res) => {
     } else if (reqUrl.pathname === '/api/patrol') {
       payload = await buildPatrolReport();
     } else if (reqUrl.pathname === '/api/issues/create' && req.method === 'POST') {
+      const owner = await resolveOwner();
       const body = await readJsonBody(req);
       const repo = assertRepoName(body.repo);
       const title = String(body.title || '').trim();
@@ -596,7 +608,7 @@ const server = http.createServer(async (req, res) => {
           'issue',
           'create',
           '--repo',
-          `${OWNER}/${repo}`,
+          `${owner}/${repo}`,
           '--title',
           title,
           '--body',
@@ -635,8 +647,9 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`GitHub Bridge listening at http://${HOST}:${PORT}`);
-  // 启动时立即后台预热，确保工作台请求毫秒级响应不超时
-  Promise.all([loadAllRepos(), loadStars(), loadActivity(), loadInbox()]).catch(() => {});
+  resolveOwner()
+    .then(() => Promise.all([loadAllRepos(), loadStars(), loadActivity(), loadInbox()]))
+    .catch(() => {});
   setInterval(() => {
     cache.clear();
     Promise.all([loadAllRepos(), loadStars(), loadActivity(), loadInbox()]).catch(() => {});

@@ -1,0 +1,228 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const BRIDGE_BASE = process.env.WORKBENCH_BRIDGE_URL || 'http://127.0.0.1:4782';
+
+function resolveUserDataDir() {
+  if (process.env.WORKBENCH_USER_DATA) {
+    return process.env.WORKBENCH_USER_DATA;
+  }
+  const appName = 'glance-github-workbench';
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), appName);
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', appName);
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), appName);
+}
+
+const USER_DATA_DIR = resolveUserDataDir();
+const REPO_META_PATH = path.join(USER_DATA_DIR, 'repo-meta.json');
+
+function readRepoMeta() {
+  try {
+    const raw = fs.readFileSync(REPO_META_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRepoMeta(map) {
+  fs.mkdirSync(USER_DATA_DIR, { recursive: true });
+  fs.writeFileSync(REPO_META_PATH, JSON.stringify(map, null, 2), 'utf8');
+}
+
+async function bridgeJson(pathname, method = 'GET', body = undefined) {
+  const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json();
+  if (!res.ok) {
+    throw new Error(json?.error || `Workbench bridge returned HTTP ${res.status}`);
+  }
+  return json;
+}
+
+const TOOLS = [
+  {
+    name: 'workbench_get_summary',
+    description: 'Get the authenticated GitHub user summary, repository counts, and star counts from Creator Workbench.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'workbench_list_repos',
+    description: 'List GitHub repositories merged with the user local notes, status, pinned flags, and bound local folder paths.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: ['all', 'public', 'private'], description: 'Filter repository visibility' },
+        query: { type: 'string', description: 'Optional keyword filter matching name, description, language, or note' },
+      },
+    },
+  },
+  {
+    name: 'workbench_get_inbox',
+    description: 'List all open Pull Requests and Issues awaiting review across the user GitHub repositories.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'workbench_get_patrol',
+    description: 'Run repository health patrol and return prioritized P0/P1/P2 findings across all repositories.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'workbench_search_parts',
+    description: 'Search GitHub for active, high-star open-source component/library candidates matching a requirement.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Requirement or keywords to search for on GitHub' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'workbench_save_repo_note',
+    description: 'Save a note, status, or local folder path for a repository in Creator Workbench.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'Repository name (without owner)' },
+        note: { type: 'string', description: 'Short note about purpose or current progress' },
+        status: { type: 'string', enum: ['active', 'maintaining', 'shipped', 'archived'] },
+        pinned: { type: 'boolean', description: 'Pin repository to the top of the workbench' },
+      },
+      required: ['repo'],
+    },
+  },
+];
+
+async function executeTool(name, args = {}) {
+  if (name === 'workbench_get_summary') {
+    const [summary, inbox] = await Promise.all([
+      bridgeJson('/api/summary'),
+      bridgeJson('/api/inbox'),
+    ]);
+    return { ...summary, openPrs: inbox.prCount, openIssues: inbox.issueCount };
+  }
+
+  if (name === 'workbench_list_repos') {
+    const scope = ['all', 'public', 'private'].includes(args.scope) ? args.scope : 'all';
+    const data = await bridgeJson(`/api/repos?scope=${scope}`);
+    const meta = readRepoMeta();
+    const q = String(args.query || '').trim().toLowerCase();
+    const merged = (data.items || [])
+      .map((r) => ({ ...r, localMeta: meta[`repo:${r.name}`] || null }))
+      .filter((r) => {
+        if (!q) return true;
+        const note = r.localMeta?.note || '';
+        return (
+          r.name.toLowerCase().includes(q) ||
+          r.description.toLowerCase().includes(q) ||
+          r.language.toLowerCase().includes(q) ||
+          note.toLowerCase().includes(q)
+        );
+      });
+    return { count: merged.length, items: merged };
+  }
+
+  if (name === 'workbench_get_inbox') {
+    return bridgeJson('/api/inbox');
+  }
+
+  if (name === 'workbench_get_patrol') {
+    return bridgeJson('/api/patrol');
+  }
+
+  if (name === 'workbench_search_parts') {
+    return bridgeJson('/api/parts/search', 'POST', { query: String(args.query || '') });
+  }
+
+  if (name === 'workbench_save_repo_note') {
+    const repo = String(args.repo || '').trim();
+    if (!repo) throw new Error('repo is required');
+    const key = `repo:${repo}`;
+    const map = readRepoMeta();
+    const prev = map[key] || {};
+    map[key] = {
+      ...prev,
+      ...(args.note !== undefined ? { note: String(args.note) } : {}),
+      ...(args.status !== undefined ? { status: args.status } : {}),
+      ...(args.pinned !== undefined ? { pinned: Boolean(args.pinned) } : {}),
+    };
+    writeRepoMeta(map);
+    return { ok: true, repo, localMeta: map[key] };
+  }
+
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+function send(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  if (msg.id === undefined) {
+    return;
+  }
+
+  try {
+    if (msg.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'creator-workbench-mcp', version: '1.1.0' },
+        },
+      });
+    } else if (msg.method === 'ping') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    } else if (msg.method === 'tools/list') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { tools: TOOLS } });
+    } else if (msg.method === 'tools/call') {
+      const toolName = msg.params?.name;
+      const toolArgs = msg.params?.arguments || {};
+      const data = await executeTool(toolName, toolArgs);
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+        },
+      });
+    } else {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32601, message: `Method not found: ${msg.method}` },
+      });
+    }
+  } catch (err) {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32000, message: err?.message || 'Internal error' },
+    });
+  }
+});

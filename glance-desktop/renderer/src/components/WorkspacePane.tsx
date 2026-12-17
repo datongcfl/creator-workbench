@@ -57,14 +57,16 @@ interface WorkspacePaneProps {
   onRetry: () => void;
 }
 
-const QUICK_LINKS = [
-  { title: '我的全部仓库', url: 'https://github.com/datongcfl?tab=repositories' },
-  { title: '我收藏的开源零件 (Stars)', url: 'https://github.com/datongcfl?tab=stars' },
-  { title: '新建 GitHub 仓库', url: 'https://github.com/new' },
-  { title: 'toolbox · 工具与定版库', url: 'https://github.com/datongcfl/toolbox' },
-  { title: 'book-framework · 写书框架', url: 'https://github.com/datongcfl/book-framework' },
-  { title: 'book-shelf · 专业书库', url: 'https://github.com/datongcfl/book-shelf' },
-];
+function buildQuickLinks(owner?: string) {
+  const base = owner ? `https://github.com/${owner}` : 'https://github.com';
+  return [
+    { title: '我的 GitHub 主页', url: base },
+    { title: '我的全部仓库', url: `${base}?tab=repositories` },
+    { title: '我收藏的开源零件 (Stars)', url: `${base}?tab=stars` },
+    { title: '我的 Pull Requests', url: 'https://github.com/pulls' },
+    { title: '新建 GitHub 仓库', url: 'https://github.com/new' },
+  ];
+}
 
 export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   mode,
@@ -456,6 +458,13 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   };
 
   if (mode === 'overview') {
+    const quickLinks = buildQuickLinks(summary?.owner);
+    const pinnedRepos = repos.filter((r) => repoMeta[`repo:${r.name}`]?.pinned);
+    const rightHighlightRepos = [
+      ...pinnedRepos,
+      ...featured.filter((f) => !pinnedRepos.some((p) => p.name === f.name)),
+    ].slice(0, 5);
+
     return (
       <div className={`wb-overview ${overviewCols === 2 ? 'cols-2' : 'cols-3'}`}>
         <div className="wb-col">
@@ -464,7 +473,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             <div style={{ marginTop: 10 }}>{renderKpiGrid()}</div>
             <div style={{ marginTop: 10 }}>
               <Text type="supporting" size="sm" color="secondary">
-                最近活跃：{summary?.latestUpdate ?? '—'} · @{summary?.owner ?? 'datongcfl'}
+                最近活跃：{summary?.latestUpdate ?? '—'} · @{summary?.owner ?? '—'}
               </Text>
             </div>
           </Card>
@@ -472,7 +481,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
           <Card padding={3} variant="default">
             <Heading level={5}>快捷入口</Heading>
             <div className="wb-quick-list" style={{ marginTop: 8 }}>
-              {QUICK_LINKS.map((link) => (
+              {quickLinks.map((link) => (
                 <button
                   key={link.url}
                   type="button"
@@ -495,9 +504,9 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         {overviewCols === 3 && (
           <div className="wb-col">
             <Card padding={3} variant="default">
-              <Heading level={5}>核心仓库状态</Heading>
+              <Heading level={5}>置顶与近期活跃</Heading>
               <div className="wb-quick-list" style={{ marginTop: 8 }}>
-                {featured.map((repo) => (
+                {rightHighlightRepos.map((repo) => (
                   <button
                     key={repo.name}
                     type="button"

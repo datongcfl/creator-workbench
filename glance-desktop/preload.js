@@ -51,4 +51,11 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   setActiveModel: (id) => ipcRenderer.invoke('workbench:set-active-model', id),
   testModelProvider: (id) => ipcRenderer.invoke('workbench:test-model-provider', id),
   updateAgentSettings: (patch) => ipcRenderer.invoke('workbench:update-agent-settings', patch),
+  detectLocalClis: () => ipcRenderer.invoke('workbench:detect-local-clis'),
+  getMcpConfig: () => ipcRenderer.invoke('workbench:get-mcp-config'),
+  saveMcpServer: (server) => ipcRenderer.invoke('workbench:save-mcp-server', server),
+  deleteMcpServer: (id) => ipcRenderer.invoke('workbench:delete-mcp-server', id),
+  probeMcpServer: (id) => ipcRenderer.invoke('workbench:probe-mcp-server', id),
+  callMcpTool: (id, toolName, args) => ipcRenderer.invoke('workbench:call-mcp-tool', { id, toolName, args }),
+  probeWorkbenchMcp: () => ipcRenderer.invoke('workbench:probe-workbench-mcp'),
 });

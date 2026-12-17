@@ -46,7 +46,9 @@ export const App: React.FC = () => {
     surfaceStyle: 'card',
     sortBy: 'updated',
     overviewCols: 3,
-    url: 'https://github.com/datongcfl',
+    owner: '',
+    githubHome: 'https://github.com',
+    url: 'https://github.com',
     title: '',
     canGoBack: false,
     canGoForward: false,
@@ -257,7 +259,7 @@ export const App: React.FC = () => {
         />
         <SegmentedControlItem value="patrol" label="巡检" />
         <SegmentedControlItem value="parts" label="找配件" />
-        <SegmentedControlItem value="models" label="模型" />
+        <SegmentedControlItem value="models" label="接入" />
       </SegmentedControl>
     </div>
   );
@@ -349,6 +351,8 @@ export const App: React.FC = () => {
           themeSlug={wbState.themeSlug}
           colorMode={wbState.colorMode}
           appearanceOpen={appearanceOpen}
+          owner={wbState.owner || summary?.owner || ''}
+          githubHome={wbState.githubHome || 'https://github.com'}
           url={wbState.url}
           canGoBack={wbState.canGoBack}
           canGoForward={wbState.canGoForward}
@@ -362,7 +366,7 @@ export const App: React.FC = () => {
           onBack={() => window.workbenchAPI.navBack()}
           onForward={() => window.workbenchAPI.navForward()}
           onReload={() => window.workbenchAPI.navReload()}
-          onGoHome={() => window.workbenchAPI.openGitHubUrl('https://github.com/datongcfl')}
+          onGoHome={() => window.workbenchAPI.openGitHubUrl(wbState.githubHome || 'https://github.com')}
           onNewRepo={() => window.workbenchAPI.openGitHubUrl('https://github.com/new')}
           onOpenExternal={() => window.workbenchAPI.openExternal()}
           onRefreshData={() => fetchBridgeData(true)}

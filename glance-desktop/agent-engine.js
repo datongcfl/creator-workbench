@@ -1,5 +1,8 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
+const mcpClient = require('./mcp-client');
 
 const PROVIDER_PRESETS = {
   deepseek: {
@@ -39,6 +42,57 @@ const PROVIDER_PRESETS = {
   },
 };
 
+const KNOWN_CLI_TEMPLATES = [
+  {
+    preset: 'codex',
+    name: 'OpenAI Codex CLI',
+    command: 'codex',
+    args: ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only'],
+    model: 'codex-cli',
+    desc: '直接复用本机已登录的 Codex CLI，免额外 API 费',
+  },
+  {
+    preset: 'claude',
+    name: 'Claude Code CLI',
+    command: 'claude',
+    args: ['-p', '--output-format', 'text'],
+    model: 'claude-cli',
+    desc: '调用本机 Claude Code 非交互模式执行分析',
+  },
+  {
+    preset: 'gemini',
+    name: 'Gemini CLI',
+    command: 'gemini',
+    args: ['-p'],
+    model: 'gemini-cli',
+    desc: '调用本机 Gemini CLI 执行分析',
+  },
+  {
+    preset: 'ollama',
+    name: 'Ollama 本地大模型',
+    command: 'ollama',
+    args: ['run', 'qwen2.5:7b'],
+    model: 'qwen2.5:7b',
+    desc: '完全离线运行本地开源模型',
+  },
+  {
+    preset: 'coze',
+    name: 'Coze CLI',
+    command: 'coze',
+    args: [],
+    model: 'coze-cli',
+    desc: '本机 Coze CLI 工具（可配置参数执行）',
+  },
+  {
+    preset: 'aider',
+    name: 'Aider CLI',
+    command: 'aider',
+    args: ['--yes', '--no-git', '--message-file'],
+    model: 'aider-cli',
+    desc: '开源代码 Agent CLI',
+  },
+];
+
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -68,6 +122,7 @@ class AgentEngine {
     this.bridgeBase = bridgeBase;
     this.modelsPath = path.join(userDataDir, 'ai-models.json');
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
+    this.mcpPath = path.join(userDataDir, 'mcp-servers.json');
   }
 
   readModelsConfig() {
@@ -125,6 +180,20 @@ class AgentEngine {
     return usage.lastPatrolAt;
   }
 
+  detectLocalClis() {
+    const found = [];
+    for (const item of KNOWN_CLI_TEMPLATES) {
+      const resolvedPath = mcpClient.findExecutable(item.command);
+      if (resolvedPath) {
+        found.push({
+          ...item,
+          resolvedPath,
+        });
+      }
+    }
+    return found;
+  }
+
   getPublicModelConfig() {
     const cfg = this.readModelsConfig();
     const usage = this.readUsage();
@@ -138,36 +207,64 @@ class AgentEngine {
       presets: PROVIDER_PRESETS,
       providers: cfg.providers.map((p) => ({
         id: p.id,
+        kind: p.kind === 'cli' ? 'cli' : 'api',
         name: p.name,
         preset: p.preset,
-        baseUrl: p.baseUrl,
-        model: p.model,
-        hasKey: Boolean(p.apiKey && String(p.apiKey).trim()),
-        apiKeyMasked: maskKey(p.apiKey),
+        baseUrl: p.baseUrl || '',
+        model: p.model || '',
+        command: p.command || '',
+        args: Array.isArray(p.args) ? p.args : [],
+        hasKey: p.kind === 'cli' ? Boolean(p.command) : Boolean(p.apiKey && String(p.apiKey).trim()),
+        apiKeyMasked: p.kind === 'cli' ? `CLI · ${p.command}` : maskKey(p.apiKey),
       })),
     };
   }
 
   saveModelProvider(input) {
     const cfg = this.readModelsConfig();
+    const kind = input.kind === 'cli' ? 'cli' : 'api';
     const id = input.id && String(input.id).trim() ? String(input.id).trim() : `p_${Date.now()}`;
     const existingIdx = cfg.providers.findIndex((p) => p.id === id);
-    const nextProvider = {
-      id,
-      name: String(input.name || '未命名模型').trim(),
-      preset: String(input.preset || 'custom'),
-      baseUrl: String(input.baseUrl || '').trim().replace(/\/+$/, ''),
-      model: String(input.model || '').trim(),
-      apiKey:
-        input.apiKey && String(input.apiKey).trim()
-          ? String(input.apiKey).trim()
-          : existingIdx >= 0
-            ? cfg.providers[existingIdx].apiKey
-            : '',
-    };
 
-    if (!nextProvider.baseUrl || !nextProvider.model || !nextProvider.apiKey) {
-      throw new Error('Base URL、模型名称和 API Key 均不能为空');
+    let nextProvider;
+    if (kind === 'cli') {
+      const command = String(input.command || '').trim();
+      const args = Array.isArray(input.args)
+        ? input.args.map((s) => String(s).trim()).filter(Boolean)
+        : String(input.args || '')
+            .split(/\s+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+      if (!command) {
+        throw new Error('本机 CLI 命令不能为空');
+      }
+      nextProvider = {
+        id,
+        kind: 'cli',
+        name: String(input.name || command).trim(),
+        preset: String(input.preset || 'custom'),
+        command,
+        args,
+        model: String(input.model || command).trim(),
+      };
+    } else {
+      nextProvider = {
+        id,
+        kind: 'api',
+        name: String(input.name || '未命名模型').trim(),
+        preset: String(input.preset || 'custom'),
+        baseUrl: String(input.baseUrl || '').trim().replace(/\/+$/, ''),
+        model: String(input.model || '').trim(),
+        apiKey:
+          input.apiKey && String(input.apiKey).trim()
+            ? String(input.apiKey).trim()
+            : existingIdx >= 0
+              ? cfg.providers[existingIdx].apiKey
+              : '',
+      };
+      if (!nextProvider.baseUrl || !nextProvider.model || !nextProvider.apiKey) {
+        throw new Error('Base URL、模型名称和 API Key 均不能为空');
+      }
     }
 
     if (existingIdx >= 0) {
@@ -175,7 +272,7 @@ class AgentEngine {
     } else {
       cfg.providers.push(nextProvider);
     }
-    if (!cfg.activeId) {
+    if (!cfg.activeId || input.setAsActive) {
       cfg.activeId = nextProvider.id;
     }
     this.writeModelsConfig(cfg);
@@ -219,11 +316,122 @@ class AgentEngine {
     return cfg.providers.find((p) => p.id === cfg.activeId) || cfg.providers[0] || null;
   }
 
+  callCliProvider(provider, systemPrompt, userPrompt) {
+    return new Promise((resolve, reject) => {
+      const cfg = this.readModelsConfig();
+      const usage = this.readUsage();
+      if (usage.calls >= cfg.dailyLimit) {
+        reject(new Error(`今日 AI 调用已达上限（${cfg.dailyLimit} 次），可在接入中心调高额度`));
+        return;
+      }
+
+      const fullPrompt = `${systemPrompt}\n\n${userPrompt}`.trim();
+      const baseArgs = Array.isArray(provider.args) ? [...provider.args] : [];
+      let tempOutFile = null;
+      let spawnArgs = baseArgs;
+
+      const isCodex = provider.preset === 'codex' || /\bcodex(\.ps1|\.cmd|\.exe)?$/i.test(provider.command);
+      if (isCodex) {
+        tempOutFile = path.join(os.tmpdir(), `wb-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+        if (!spawnArgs.includes('exec')) spawnArgs.unshift('exec');
+        if (!spawnArgs.includes('--skip-git-repo-check')) spawnArgs.push('--skip-git-repo-check');
+        if (!spawnArgs.includes('--ephemeral')) spawnArgs.push('--ephemeral');
+        if (!spawnArgs.includes('-o') && !spawnArgs.includes('--output-last-message')) {
+          spawnArgs.push('-o', tempOutFile);
+        }
+        spawnArgs.push('-');
+      }
+
+      const child = spawn(provider.command, spawnArgs, {
+        windowsHide: true,
+        shell: process.platform === 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const cleanup = () => {
+        if (tempOutFile) {
+          try {
+            fs.unlinkSync(tempOutFile);
+          } catch {
+            // Ignore temp cleanup error
+          }
+        }
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill();
+        } catch {
+          // Ignore
+        }
+        cleanup();
+        reject(new Error('本机 CLI 执行超时 (45s)'));
+      }, 45000);
+
+      child.stdout.on('data', (d) => {
+        stdout += d.toString('utf8');
+      });
+      child.stderr.on('data', (d) => {
+        stderr += d.toString('utf8');
+      });
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        reject(err);
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+
+        let reply = stdout.trim();
+        if (tempOutFile && fs.existsSync(tempOutFile)) {
+          try {
+            const fileText = fs.readFileSync(tempOutFile, 'utf8').trim();
+            if (fileText) reply = fileText;
+          } catch {
+            // Fallback to stdout
+          }
+        }
+        cleanup();
+
+        if (code !== 0 && !reply) {
+          reject(new Error(`CLI 退出码 ${code}: ${(stderr || '无输出').slice(0, 200)}`));
+          return;
+        }
+        if (!reply) {
+          reject(new Error('本机 CLI 未返回有效输出'));
+          return;
+        }
+        usage.calls += 1;
+        this.writeUsage(usage);
+        resolve(reply);
+      });
+
+      child.stdin.write(fullPrompt);
+      child.stdin.end();
+    });
+  }
+
   async callProvider(provider, systemPrompt, userPrompt, maxTokens = 900) {
+    if (provider.kind === 'cli') {
+      return this.callCliProvider(provider, systemPrompt, userPrompt);
+    }
+
     const cfg = this.readModelsConfig();
     const usage = this.readUsage();
     if (usage.calls >= cfg.dailyLimit) {
-      throw new Error(`今日 AI 调用已达上限（${cfg.dailyLimit} 次），可在模型中心调高额度或明日重置`);
+      throw new Error(`今日 AI 调用已达上限（${cfg.dailyLimit} 次），可在接入中心调高额度或明日重置`);
     }
 
     const controller = new AbortController();
@@ -272,7 +480,7 @@ class AgentEngine {
     const cfg = this.readModelsConfig();
     const provider = cfg.providers.find((p) => p.id === id);
     if (!provider) {
-      return { ok: false, error: '未找到该模型配置' };
+      return { ok: false, error: '未找到该模型/CLI 配置' };
     }
     const start = Date.now();
     try {
@@ -370,8 +578,9 @@ class AgentEngine {
       .map((f) => `- ${f.path} (+${f.additions}/-${f.deletions})`)
       .join('\n');
 
+    const repoLabel = detail.owner ? `${detail.owner}/${detail.repo}` : detail.repo;
     const userPrompt = [
-      `仓库：datongcfl/${detail.repo}`,
+      `仓库：${repoLabel}`,
       `类型：${detail.kind.toUpperCase()} #${detail.number}`,
       `标题：${detail.title}`,
       `作者：@${detail.author}`,
@@ -414,11 +623,11 @@ class AgentEngine {
     }
     const provider = this.getActiveProvider();
     if (!provider) {
-      return { ...patrolData, aiSummary: null, aiError: '未配置默认模型，已展示规则巡检结果' };
+      return { ...patrolData, aiSummary: null, aiError: '未配置默认模型或本机 CLI，已展示规则巡检结果' };
     }
 
     const systemPrompt = [
-      '你是用户的 GitHub 仓库管家，擅长用几句话帮非程序员老板抓住重点。',
+      '你是用户的 GitHub 仓库管家，擅长用几句话帮用户抓住重点。',
       '根据巡检数据输出 3~5 条可直接落地的中文重点建议，指出最值得先处理哪个仓库以及原因，不超过 260 字。',
     ].join('\n');
 
@@ -529,6 +738,106 @@ class AgentEngine {
       };
     }
   }
+
+  // MCP Server Vault & Two-Way Bridge
+  readMcpServers() {
+    try {
+      const raw = fs.readFileSync(this.mcpPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  writeMcpServers(list) {
+    fs.mkdirSync(this.userDataDir, { recursive: true });
+    fs.writeFileSync(this.mcpPath, JSON.stringify(list, null, 2), 'utf8');
+  }
+
+  getOutboundMcpSnippet() {
+    const scriptPath = path.join(__dirname, 'workbench-mcp.mjs');
+    return {
+      scriptPath,
+      configSnippet: JSON.stringify(
+        {
+          mcpServers: {
+            'creator-workbench': {
+              command: 'node',
+              args: [scriptPath],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    };
+  }
+
+  getMcpConfig() {
+    return {
+      servers: this.readMcpServers(),
+      detectedCandidates: mcpClient.detectLocalMcpCandidates(),
+      outbound: this.getOutboundMcpSnippet(),
+    };
+  }
+
+  saveMcpServer(input) {
+    const list = this.readMcpServers();
+    const id = input.id && String(input.id).trim() ? String(input.id).trim() : `mcp_${Date.now()}`;
+    const command = String(input.command || '').trim();
+    if (!command) throw new Error('MCP 启动命令不能为空');
+
+    const args = Array.isArray(input.args)
+      ? input.args.map((s) => String(s).trim()).filter(Boolean)
+      : String(input.args || '')
+          .split(/\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+    const next = {
+      id,
+      name: String(input.name || command).trim(),
+      command,
+      args,
+    };
+
+    const idx = list.findIndex((s) => s.id === id);
+    if (idx >= 0) list[idx] = next;
+    else list.push(next);
+
+    this.writeMcpServers(list);
+    return this.getMcpConfig();
+  }
+
+  deleteMcpServer(id) {
+    const list = this.readMcpServers().filter((s) => s.id !== id);
+    this.writeMcpServers(list);
+    return this.getMcpConfig();
+  }
+
+  async probeMcpServer(id) {
+    const server = this.readMcpServers().find((s) => s.id === id);
+    if (!server) {
+      return { ok: false, toolCount: 0, tools: [], error: '未找到该 MCP 服务' };
+    }
+    return mcpClient.probeMcpServer(server);
+  }
+
+  async callMcpTool(id, toolName, toolArgs) {
+    const server = this.readMcpServers().find((s) => s.id === id);
+    if (!server) throw new Error('未找到该 MCP 服务');
+    return mcpClient.callMcpTool(server, toolName, toolArgs);
+  }
+
+  async probeWorkbenchMcp() {
+    const scriptPath = path.join(__dirname, 'workbench-mcp.mjs');
+    return mcpClient.probeMcpServer({
+      command: 'node',
+      args: [scriptPath],
+      env: { WORKBENCH_USER_DATA: this.userDataDir, WORKBENCH_BRIDGE_URL: this.bridgeBase },
+    });
+  }
 }
 
-module.exports = { AgentEngine, PROVIDER_PRESETS };
+module.exports = { AgentEngine, PROVIDER_PRESETS, KNOWN_CLI_TEMPLATES };

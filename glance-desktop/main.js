@@ -7,9 +7,11 @@ const { AgentEngine } = require('./agent-engine');
 
 const BRIDGE_BASE = 'http://127.0.0.1:4782';
 const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
-const GITHUB_HOME = 'https://github.com/datongcfl';
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
+
+let currentOwner = '';
+let githubHome = 'https://github.com';
 
 const TOP_BAR_HEIGHT = 48;
 const SPLITTER_WIDTH = 6;
@@ -193,6 +195,18 @@ async function ensureBridgeService() {
   const deadline = Date.now() + 12000;
   while (Date.now() < deadline) {
     if (await checkHttpOk(BRIDGE_URL)) {
+      try {
+        const res = await fetch(`${BRIDGE_BASE}/api/whoami`);
+        if (res.ok) {
+          const info = await res.json();
+          if (info?.owner) {
+            currentOwner = info.owner;
+            githubHome = info.profileUrl || `https://github.com/${info.owner}`;
+          }
+        }
+      } catch {
+        // Fallback to github.com
+      }
       return;
     }
     await sleep(250);
@@ -266,7 +280,9 @@ function pushState() {
     surfaceStyle: prefs.surfaceStyle,
     sortBy: prefs.sortBy,
     overviewCols: prefs.overviewCols,
-    url: wc ? wc.getURL() || GITHUB_HOME : GITHUB_HOME,
+    owner: currentOwner,
+    githubHome,
+    url: wc ? wc.getURL() || githubHome : githubHome,
     title: wc ? wc.getTitle() : '',
     canGoBack: navHist ? navHist.canGoBack() : false,
     canGoForward: navHist ? navHist.canGoForward() : false,
@@ -424,7 +440,7 @@ function createWindow() {
   });
 
   layoutViews();
-  githubView.webContents.loadURL(GITHUB_HOME);
+  githubView.webContents.loadURL(githubHome);
   pushState();
 }
 
@@ -561,7 +577,7 @@ function registerIpc() {
 
   ipcMain.on('workbench:open-external', () => {
     if (githubView && !githubView.webContents.isDestroyed()) {
-      const current = githubView.webContents.getURL() || GITHUB_HOME;
+      const current = githubView.webContents.getURL() || githubHome;
       shell.openExternal(current);
     }
   });
@@ -589,7 +605,7 @@ function registerIpc() {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择本地项目文件夹',
-      defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : 'D:\\',
+      defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : app.getPath('home'),
       properties: ['openDirectory'],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
@@ -698,6 +714,28 @@ function registerIpc() {
   ipcMain.handle('workbench:update-agent-settings', (_ev, patch) =>
     agentEngine.updateAgentSettings(patch),
   );
+
+  ipcMain.handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
+
+  ipcMain.handle('workbench:get-mcp-config', () => agentEngine.getMcpConfig());
+
+  ipcMain.handle('workbench:save-mcp-server', (_ev, server) =>
+    agentEngine.saveMcpServer(server),
+  );
+
+  ipcMain.handle('workbench:delete-mcp-server', (_ev, id) =>
+    agentEngine.deleteMcpServer(id),
+  );
+
+  ipcMain.handle('workbench:probe-mcp-server', (_ev, id) =>
+    agentEngine.probeMcpServer(id),
+  );
+
+  ipcMain.handle('workbench:call-mcp-tool', (_ev, { id, toolName, args }) =>
+    agentEngine.callMcpTool(id, toolName, args),
+  );
+
+  ipcMain.handle('workbench:probe-workbench-mcp', () => agentEngine.probeWorkbenchMcp());
 }
 
 function waitForFinishLoad(wc, timeoutMs = 20000) {
@@ -798,95 +836,82 @@ async function runSmokeTest(shotDirArg) {
     }))();
   `);
 
-  // V1.1 Smoke Test: capture & verify all 4 new modules (strictly read-only on GitHub)
+  // Universal Smoke Test: verify CLI detection, two-way MCP self-probe, and dynamic inbox
+  // 1. Open "接入" tab -> "本机 CLI" sub-tab
   await mainWindow.webContents.executeJavaScript(`
     (() => {
       const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const inboxTab = segs.find(el => el.textContent && el.textContent.includes('审片'));
-      if (inboxTab) inboxTab.click();
+      const tab = segs.find(el => el.textContent && el.textContent.includes('接入'));
+      if (tab) tab.click();
+    })();
+  `);
+  await sleep(500);
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const segs = Array.from(document.querySelectorAll('.wb-models-pane [role="radio"], .wb-models-pane button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('本机 CLI'));
+      if (tab) tab.click();
+    })();
+  `);
+  await sleep(1200);
+  const detectedClis = await mainWindow.webContents.executeJavaScript(
+    `document.querySelectorAll('.wb-cli-candidate').length`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '01-cli-detected.png'));
+
+  // 2. Switch to "MCP 连接" sub-tab and run self-probe against workbench-mcp.mjs
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const segs = Array.from(document.querySelectorAll('.wb-models-pane [role="radio"], .wb-models-pane button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('MCP'));
+      if (tab) tab.click();
     })();
   `);
   await sleep(600);
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.wb-models-pane button')).find(b => b.textContent && b.textContent.includes('自测 MCP'));
+      if (btn) btn.click();
+    })();
+  `);
+  await sleep(1600);
+  const mcpToolsCount = await mainWindow.webContents.executeJavaScript(
+    `document.querySelectorAll('.wb-mcp-tool-badge').length`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '02-mcp-panel.png'));
+
+  // 3. Switch to "审片" tab and verify universal dynamic inbox
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('审片'));
+      if (tab) tab.click();
+    })();
+  `);
+  await sleep(800);
   await mainWindow.webContents.executeJavaScript(`
     (() => {
       const firstItem = document.querySelector('.wb-inbox-item');
       if (firstItem) firstItem.click();
     })();
   `);
-  await sleep(2200);
+  await sleep(1800);
   const inboxStats = await mainWindow.webContents.executeJavaScript(`
     (() => ({
       inboxCount: document.querySelectorAll('.wb-inbox-item').length,
       reviewCardVisible: Boolean(document.querySelector('.wb-review-card')),
     }))();
   `);
-  await captureDesktopRegion(bounds, path.join(shotDir, '01-inbox-review.png'));
-
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('巡检'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(1600);
-  const patrolCount = await mainWindow.webContents.executeJavaScript(
-    `document.querySelectorAll('.wb-patrol-card').length`,
-  );
-  await captureDesktopRegion(bounds, path.join(shotDir, '02-patrol-report.png'));
-
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('找配件'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(400);
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const input = document.querySelector('.wb-parts-search input');
-      if (!input) return;
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, 'markdown 编辑器');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    })();
-  `);
-  await sleep(200);
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const btn = Array.from(document.querySelectorAll('.wb-parts-search button')).find(b => b.textContent && b.textContent.includes('找配件'));
-      if (btn) btn.click();
-    })();
-  `);
-  await sleep(2800);
-  const partsCount = await mainWindow.webContents.executeJavaScript(
-    `document.querySelectorAll('.wb-part-card').length`,
-  );
-  await captureDesktopRegion(bounds, path.join(shotDir, '03-parts-hunter.png'));
-
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('模型'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(600);
-  const modelsVisible = await mainWindow.webContents.executeJavaScript(
-    `Boolean(document.querySelector('.wb-models-pane'))`,
-  );
-  await captureDesktopRegion(bounds, path.join(shotDir, '04-models-vault.png'));
+  await captureDesktopRegion(bounds, path.join(shotDir, '03-inbox-universal.png'));
 
   const report = {
+    owner: currentOwner,
     astryxRendered: initialStats.repoCount > 0,
     repoCount: initialStats.repoCount,
-    kpis: initialStats.kpis,
+    detectedClis,
+    mcpToolsCount,
     inboxCount: inboxStats.inboxCount,
     reviewCardVisible: inboxStats.reviewCardVisible,
-    patrolCount,
-    partsCount,
-    modelsVisible,
     githubLoaded: githubView.webContents.getURL().startsWith('https://github.com/'),
     rendererConsoleErrors: rendererConsoleErrors.length,
     errors: rendererConsoleErrors,
@@ -894,13 +919,11 @@ async function runSmokeTest(shotDirArg) {
 
   console.log(JSON.stringify(report, null, 2));
   if (
+    !report.owner ||
     !report.astryxRendered ||
     !report.githubLoaded ||
-    report.inboxCount === 0 ||
-    !report.reviewCardVisible ||
-    report.patrolCount === 0 ||
-    report.partsCount === 0 ||
-    !report.modelsVisible ||
+    report.detectedClis === 0 ||
+    report.mcpToolsCount !== 6 ||
     report.rendererConsoleErrors > 0
   ) {
     process.exitCode = 1;

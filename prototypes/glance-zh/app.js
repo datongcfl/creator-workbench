@@ -409,8 +409,11 @@ export function initGlanceWorkbench() {
         </div>
         <div class="g-card">
           <div class="pulse-head">
-            <span class="pulse-title">保持连续推进</span>
-            <span class="pulse-sub num">今日 4 项联动</span>
+            <div class="pulse-hero">
+              <span class="pulse-big-num num">10</span>
+              <span class="pulse-unit">天活跃</span>
+            </div>
+            <span class="pulse-sub num">本月连续推进 · 今日 4 项</span>
           </div>
           <div class="pulse-bars" aria-hidden="true">
             ${bars.map((b) => `

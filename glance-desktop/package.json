@@ -22,7 +22,11 @@
   },
   "dependencies": {
     "@astryxdesign/core": "^0.7.27",
+    "@astryxdesign/theme-chocolate": "^0.7.27",
+    "@astryxdesign/theme-gothic": "^0.7.27",
+    "@astryxdesign/theme-matcha": "^0.7.27",
     "@astryxdesign/theme-neutral": "^0.7.27",
+    "@astryxdesign/theme-stone": "^0.7.27",
     "@stylexjs/stylex": "^0.19.2",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",

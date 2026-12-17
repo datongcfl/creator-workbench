@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, shell } = require('electron');
+const { app, BrowserWindow, Menu, WebContentsView, dialog, ipcMain, nativeTheme, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -29,11 +29,23 @@ const spawnedChildren = [];
 let mainWindow = null;
 let githubView = null;
 
+const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
+const THEME_MENU_ITEMS = [
+  { slug: 'neutral', label: '极简灰 · Neutral' },
+  { slug: 'stone', label: '暖石板 · Stone' },
+  { slug: 'chocolate', label: '暖可可 · Chocolate' },
+  { slug: 'gothic', label: '深蓝灰 · Gothic（纯暗色）' },
+  { slug: 'matcha', label: '森系抹茶 · Matcha' },
+];
+
 let prefs = {
   mode: 'split',
   splitWidth: 460,
+  themeSlug: 'neutral',
+  colorMode: 'dark',
 };
 
+let isSmokeMode = false;
 let githubLoading = false;
 const rendererConsoleErrors = [];
 
@@ -55,16 +67,38 @@ function loadPrefs() {
     if (parsed && typeof parsed.splitWidth === 'number' && Number.isFinite(parsed.splitWidth)) {
       prefs.splitWidth = parsed.splitWidth;
     }
+    if (parsed && VALID_THEMES.includes(parsed.themeSlug)) {
+      prefs.themeSlug = parsed.themeSlug;
+    }
+    if (parsed && ['dark', 'light'].includes(parsed.colorMode)) {
+      prefs.colorMode = parsed.colorMode;
+    }
   } catch {
     // Use defaults
   }
 }
 
 function savePrefs() {
+  if (isSmokeMode) return;
   try {
     fs.writeFileSync(getPrefsPath(), JSON.stringify(prefs, null, 2), 'utf8');
   } catch {
     // Ignore disk write issues
+  }
+}
+
+function getEffectiveColorMode() {
+  return prefs.themeSlug === 'gothic' ? 'dark' : prefs.colorMode;
+}
+
+function applyColorMode() {
+  const effective = getEffectiveColorMode();
+  nativeTheme.themeSource = effective;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor(effective === 'dark' ? '#111113' : '#ffffff');
+  }
+  if (githubView && !githubView.webContents.isDestroyed()) {
+    githubView.setBackgroundColor(effective === 'dark' ? '#0d1117' : '#ffffff');
   }
 }
 
@@ -180,6 +214,8 @@ function pushState() {
   mainWindow.webContents.send('workbench:state', {
     mode: prefs.mode,
     splitWidth: prefs.splitWidth,
+    themeSlug: prefs.themeSlug,
+    colorMode: prefs.colorMode,
     url: wc ? wc.getURL() || GITHUB_HOME : GITHUB_HOME,
     title: wc ? wc.getTitle() : '',
     canGoBack: navHist ? navHist.canGoBack() : false,
@@ -346,6 +382,69 @@ function registerIpc() {
     savePrefs();
     layoutViews();
     pushState();
+  });
+
+  ipcMain.on('workbench:set-theme', (_ev, slug) => {
+    if (!VALID_THEMES.includes(slug)) return;
+    prefs.themeSlug = slug;
+    savePrefs();
+    applyColorMode();
+    pushState();
+  });
+
+  ipcMain.on('workbench:set-color-mode', (_ev, mode) => {
+    if (!['dark', 'light'].includes(mode)) return;
+    prefs.colorMode = mode;
+    if (mode === 'light' && prefs.themeSlug === 'gothic') {
+      prefs.themeSlug = 'neutral';
+    }
+    savePrefs();
+    applyColorMode();
+    pushState();
+  });
+
+  ipcMain.on('workbench:open-theme-menu', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const effective = getEffectiveColorMode();
+    const template = [
+      ...THEME_MENU_ITEMS.map((item) => ({
+        label: item.label,
+        type: 'radio',
+        checked: prefs.themeSlug === item.slug,
+        click: () => {
+          prefs.themeSlug = item.slug;
+          savePrefs();
+          applyColorMode();
+          pushState();
+        },
+      })),
+      { type: 'separator' },
+      {
+        label: '暗色模式',
+        type: 'radio',
+        checked: effective === 'dark',
+        click: () => {
+          prefs.colorMode = 'dark';
+          savePrefs();
+          applyColorMode();
+          pushState();
+        },
+      },
+      {
+        label: '浅色模式',
+        type: 'radio',
+        checked: effective === 'light',
+        click: () => {
+          prefs.colorMode = 'light';
+          if (prefs.themeSlug === 'gothic') prefs.themeSlug = 'neutral';
+          savePrefs();
+          applyColorMode();
+          pushState();
+        },
+      },
+    ];
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({ window: mainWindow });
   });
 
   ipcMain.on('workbench:nav-back', () => {
@@ -606,6 +705,31 @@ async function runSmokeTest(shotDirArg) {
   await sleep(600);
   await captureDesktopRegion(bounds, path.join(shotDir, '05-github-full.png'));
 
+  // Test official Meta Astryx theme switching + dark/light sync
+  prefs.mode = 'split';
+  prefs.splitWidth = 460;
+  prefs.themeSlug = 'chocolate';
+  prefs.colorMode = 'dark';
+  layoutViews();
+  applyColorMode();
+  pushState();
+  await sleep(450);
+  await captureDesktopRegion(bounds, path.join(shotDir, '06-theme-chocolate.png'));
+
+  prefs.themeSlug = 'gothic';
+  prefs.colorMode = 'dark';
+  applyColorMode();
+  pushState();
+  await sleep(450);
+  await captureDesktopRegion(bounds, path.join(shotDir, '07-theme-gothic.png'));
+
+  prefs.themeSlug = 'stone';
+  prefs.colorMode = 'light';
+  applyColorMode();
+  pushState();
+  await sleep(900);
+  await captureDesktopRegion(bounds, path.join(shotDir, '08-theme-stone-light.png'));
+
   const report = {
     astryxRendered: initialStats.repoCount > 0,
     repoCount: initialStats.repoCount,
@@ -624,14 +748,15 @@ async function runSmokeTest(shotDirArg) {
 }
 
 app.whenReady().then(async () => {
-  nativeTheme.themeSource = 'dark';
+  isSmokeMode = process.argv.includes('--smoke-test');
   loadPrefs();
+  nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
   await ensureBridgeService();
   createWindow();
+  applyColorMode();
 
-  const isSmoke = process.argv.includes('--smoke-test');
-  if (isSmoke) {
+  if (isSmokeMode) {
     const shotArg = process.argv.find((a) => a.startsWith('--shot-dir='));
     const shotDir = shotArg ? shotArg.slice('--shot-dir='.length) : undefined;
     try {

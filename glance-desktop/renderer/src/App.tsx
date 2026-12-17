@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Theme } from '@astryxdesign/core/theme';
-import { neutralTheme } from '@astryxdesign/theme-neutral/built';
+import { ASTRYX_THEMES } from './themes';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
   ActivityEvent,
+  ColorMode,
   FilterTab,
   RepoItem,
   RepoLocalMeta,
@@ -20,6 +21,8 @@ export const App: React.FC = () => {
   const [wbState, setWbState] = useState<WorkbenchState>({
     mode: 'split',
     splitWidth: 460,
+    themeSlug: 'neutral',
+    colorMode: 'dark',
     url: 'https://github.com/datongcfl',
     title: '',
     canGoBack: false,
@@ -136,17 +139,32 @@ export const App: React.FC = () => {
         ? { right: 0 }
         : {};
 
+  const effectiveColorMode: ColorMode =
+    wbState.themeSlug === 'gothic' ? 'dark' : wbState.colorMode;
+
+  useEffect(() => {
+    document.documentElement.style.colorScheme = effectiveColorMode;
+  }, [effectiveColorMode]);
+
+  const activeTheme = ASTRYX_THEMES[wbState.themeSlug]?.theme || ASTRYX_THEMES.neutral.theme;
+
   return (
-    <Theme theme={neutralTheme} mode="dark">
+    <Theme theme={activeTheme} mode={effectiveColorMode}>
       <div className="wb-shell">
         <TopBar
           mode={wbState.mode}
+          themeSlug={wbState.themeSlug}
+          colorMode={wbState.colorMode}
           url={wbState.url}
           canGoBack={wbState.canGoBack}
           canGoForward={wbState.canGoForward}
           loading={wbState.loading}
           refreshingData={refreshingData}
           onModeChange={(m) => window.workbenchAPI.setMode(m)}
+          onOpenThemeMenu={() => window.workbenchAPI.openThemeMenu()}
+          onToggleColorMode={() =>
+            window.workbenchAPI.setColorMode(effectiveColorMode === 'dark' ? 'light' : 'dark')
+          }
           onBack={() => window.workbenchAPI.navBack()}
           onForward={() => window.workbenchAPI.navForward()}
           onReload={() => window.workbenchAPI.navReload()}

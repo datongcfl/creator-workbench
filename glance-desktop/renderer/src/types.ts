@@ -1,5 +1,9 @@
 export type ViewMode = 'overview' | 'split' | 'github';
 
+export type ThemeSlug = 'neutral' | 'stone' | 'chocolate' | 'gothic' | 'matcha';
+
+export type ColorMode = 'dark' | 'light';
+
 export type FilterTab = 'all' | 'public' | 'private' | 'stars' | 'activity';
 
 export type RepoStatus = 'active' | 'maintaining' | 'shipped' | 'archived';
@@ -52,6 +56,8 @@ export type RepoMetaMap = Record<string, RepoLocalMeta>;
 export interface WorkbenchState {
   mode: ViewMode;
   splitWidth: number;
+  themeSlug: ThemeSlug;
+  colorMode: ColorMode;
   url: string;
   title: string;
   canGoBack: boolean;
@@ -62,6 +68,9 @@ export interface WorkbenchState {
 export interface WorkbenchAPI {
   setMode: (mode: ViewMode) => void;
   setSplitWidth: (width: number) => void;
+  openThemeMenu: () => void;
+  setTheme: (slug: ThemeSlug) => void;
+  setColorMode: (mode: ColorMode) => void;
   navBack: () => void;
   navForward: () => void;
   navReload: () => void;

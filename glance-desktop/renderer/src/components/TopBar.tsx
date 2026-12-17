@@ -6,20 +6,28 @@ import {
   ArrowLeft,
   ArrowRight,
   ExternalLink,
+  Moon,
+  Palette,
   Plus,
   RefreshCw,
   RotateCw,
+  Sun,
 } from 'lucide-react';
-import type { ViewMode } from '../types';
+import { ASTRYX_THEMES } from '../themes';
+import type { ColorMode, ThemeSlug, ViewMode } from '../types';
 
 interface TopBarProps {
   mode: ViewMode;
+  themeSlug: ThemeSlug;
+  colorMode: ColorMode;
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
   refreshingData: boolean;
   onModeChange: (mode: ViewMode) => void;
+  onOpenThemeMenu: () => void;
+  onToggleColorMode: () => void;
   onBack: () => void;
   onForward: () => void;
   onReload: () => void;
@@ -42,12 +50,16 @@ function formatCompactUrl(rawUrl: string): string {
 
 export const TopBar: React.FC<TopBarProps> = ({
   mode,
+  themeSlug,
+  colorMode,
   url,
   canGoBack,
   canGoForward,
   loading,
   refreshingData,
   onModeChange,
+  onOpenThemeMenu,
+  onToggleColorMode,
   onBack,
   onForward,
   onReload,
@@ -56,6 +68,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenExternal,
   onRefreshData,
 }) => {
+  const effectiveMode: ColorMode = themeSlug === 'gothic' ? 'dark' : colorMode;
+  const themeLabel = ASTRYX_THEMES[themeSlug]?.label || '极简灰';
   return (
     <header className={`wb-topbar${loading ? ' is-loading' : ''}`}>
       <div className="wb-topbar-left">
@@ -114,6 +128,29 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="wb-topbar-right">
+        <Button
+          label={themeLabel}
+          variant="ghost"
+          size="sm"
+          icon={<Palette size={14} />}
+          tooltip="切换 Meta Astryx 官方主题"
+          onClick={onOpenThemeMenu}
+        />
+        <IconButton
+          label="切换明暗模式"
+          tooltip={
+            themeSlug === 'gothic'
+              ? '当前深蓝灰主题仅支持暗色模式'
+              : effectiveMode === 'dark'
+                ? '切换浅色模式'
+                : '切换暗色模式'
+          }
+          icon={effectiveMode === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          variant="ghost"
+          size="sm"
+          isDisabled={themeSlug === 'gothic'}
+          onClick={onToggleColorMode}
+        />
         <IconButton
           label="同步 GitHub 数据"
           tooltip="立即刷新仓库、星标与动态缓存"

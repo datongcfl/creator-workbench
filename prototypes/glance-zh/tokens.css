@@ -1,0 +1,39 @@
+:root {
+  color-scheme: dark;
+
+  /* 严格还原 Glance (04-glance.png) 深灰仪表盘色卡 */
+  --bg: #121316;
+  --surface: #18191d;
+  --surface-2: #202228;
+  --line: #262830;
+  --line-hover: #363945;
+
+  --ink: #e5e6eb;
+  --muted: #8e93a2;
+  --dim: #6c707e;
+
+  /* Glance 标志性暖琥珀高光色 */
+  --amber: #e6b977;
+  --amber-hover: #f0c98d;
+  --amber-ink: #121316;
+
+  /* 语义状态色 */
+  --ok: #4cc38a;
+  --ok-bg: rgba(76, 195, 138, 0.14);
+  --danger: #e56b6f;
+  --danger-bg: rgba(229, 107, 111, 0.14);
+
+  /* 艺术画布适配 */
+  --accent: #e6b977;
+  --art-bg: #121316;
+  --art-ink: #e5e6eb;
+  --art-muted: #8e93a2;
+  --art-line: rgba(229, 230, 235, 0.12);
+  --art-secondary: #4cc38a;
+
+  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --r-sm: 4px;
+  --r-md: 8px;
+}

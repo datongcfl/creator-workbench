@@ -58,4 +58,18 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   probeMcpServer: (id) => ipcRenderer.invoke('workbench:probe-mcp-server', id),
   callMcpTool: (id, toolName, args) => ipcRenderer.invoke('workbench:call-mcp-tool', { id, toolName, args }),
   probeWorkbenchMcp: () => ipcRenderer.invoke('workbench:probe-workbench-mcp'),
+
+  // V1.2 Universal Dual-Gate Engine APIs
+  getRepoContext: (repo) => ipcRenderer.invoke('workbench:get-repo-context', repo),
+  getGateConfig: () => ipcRenderer.invoke('workbench:get-gate-config'),
+  runGate: (params) => ipcRenderer.invoke('workbench:run-gate', params),
+  abortGate: (runId) => ipcRenderer.invoke('workbench:abort-gate', runId),
+  saveGateDecision: (recordId, disputeChoice) =>
+    ipcRenderer.invoke('workbench:save-gate-decision', { recordId, disputeChoice }),
+  deleteGateHistory: (recordId) => ipcRenderer.invoke('workbench:delete-gate-history', recordId),
+  onGateProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('workbench:gate-progress', listener);
+    return () => ipcRenderer.removeListener('workbench:gate-progress', listener);
+  },
 });

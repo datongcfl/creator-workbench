@@ -9,12 +9,13 @@ import { IconButton } from '@astryxdesign/core/IconButton';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Check, RefreshCw, Sparkles, X } from 'lucide-react';
-import type { InboxDetail, InboxItem, ReviewCard } from '../types';
+import { Check, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
+import type { GatePrefillDraft, InboxDetail, InboxItem, ReviewCard } from '../types';
 
 interface InboxPaneProps {
   onOpenUrl: (url: string) => void;
   onCountChange: (count: number) => void;
+  onSendToGate?: (draft: GatePrefillDraft) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -33,6 +34,7 @@ const VERDICT_VARIANT: Record<ReviewCard['verdict'], 'success' | 'warning' | 'er
 export const InboxPane: React.FC<InboxPaneProps> = ({
   onOpenUrl,
   onCountChange,
+  onSendToGate,
   onNotify,
 }) => {
   const [items, setItems] = useState<InboxItem[]>([]);
@@ -361,21 +363,60 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 </div>
                               </div>
                             ) : (
-                              <div className="wb-editor-row">
-                                <Button
-                                  label={item.kind === 'pr' ? '同意合并' : '同意并关闭'}
-                                  variant="primary"
-                                  size="sm"
-                                  icon={<Check size={14} />}
-                                  onClick={() => setConfirmApprove(true)}
-                                />
-                                <Button
-                                  label="打回 / 留言"
-                                  variant="secondary"
-                                  size="sm"
-                                  icon={<X size={14} />}
-                                  onClick={() => setRejectOpen(true)}
-                                />
+                              <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
+                                <div className="wb-card-actions">
+                                  <Button
+                                    label={item.kind === 'pr' ? '同意合并' : '同意并关闭'}
+                                    variant="primary"
+                                    size="sm"
+                                    icon={<Check size={14} />}
+                                    onClick={() => setConfirmApprove(true)}
+                                  />
+                                  <Button
+                                    label="打回 / 留言"
+                                    variant="secondary"
+                                    size="sm"
+                                    icon={<X size={14} />}
+                                    onClick={() => setRejectOpen(true)}
+                                  />
+                                </div>
+                                {onSendToGate && (
+                                  <Button
+                                    label="送进后门交叉复核"
+                                    variant="ghost"
+                                    size="sm"
+                                    icon={<ShieldCheck size={13} />}
+                                    onClick={() => {
+                                      const filesText = detail.files
+                                        .slice(0, 12)
+                                        .map((f) => `- ${f.path} (+${f.additions}/-${f.deletions})`)
+                                        .join('\n');
+                                      onSendToGate({
+                                        domainPack: 'github',
+                                        gate: 'post',
+                                        targetRepo: item.repo,
+                                        targetInboxItem: {
+                                          repo: item.repo,
+                                          number: item.number,
+                                          kind: item.kind,
+                                          url: item.url,
+                                          title: item.title,
+                                        },
+                                        topic: `请交叉复核 ${item.repo} ${item.kind.toUpperCase()} #${item.number}「${item.title}」是否存在隐患或返工点`,
+                                        contextText: [
+                                          `仓库：${item.repo} · ${item.kind.toUpperCase()} #${item.number}`,
+                                          `标题：${detail.title}`,
+                                          `统计：改动 ${detail.changedFiles} 文件 (+${detail.additions}/-${detail.deletions})`,
+                                          detail.body ? `正文：\n${detail.body.slice(0, 1200)}` : '',
+                                          filesText ? `变更文件：\n${filesText}` : '',
+                                          detail.readmeSnippet ? `README：\n${detail.readmeSnippet.slice(0, 600)}` : '',
+                                        ]
+                                          .filter(Boolean)
+                                          .join('\n\n'),
+                                      });
+                                    }}
+                                  />
+                                )}
                               </div>
                             )}
                           </>

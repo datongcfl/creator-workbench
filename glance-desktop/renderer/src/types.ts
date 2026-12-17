@@ -1,6 +1,6 @@
 export type ViewMode = 'overview' | 'split' | 'github';
 
-export type LeftSection = 'repos' | 'inbox' | 'patrol' | 'parts' | 'models';
+export type LeftSection = 'repos' | 'inbox' | 'patrol' | 'gate' | 'parts' | 'models';
 
 export type ThemeSlug = 'neutral' | 'stone' | 'chocolate' | 'gothic' | 'matcha';
 
@@ -273,6 +273,116 @@ export interface ModelProviderInput {
   setAsActive?: boolean;
 }
 
+export type GateKind = 'pre' | 'post';
+
+export interface GateDomainPack {
+  id: 'github' | 'video' | 'creative';
+  name: string;
+  isDefault: boolean;
+  desc: string;
+  roles: string[];
+  chairRole: string;
+  preActions: string[];
+  postActions: string[];
+}
+
+export interface RepoContextData {
+  owner: string;
+  repo: string;
+  url: string;
+  description: string;
+  language: string;
+  isPrivate: boolean;
+  readmeSnippet: string;
+  rootFiles: Array<{ name: string; type: 'dir' | 'file' }>;
+  recentCommits: Array<{ sha: string; message: string; date: string }>;
+}
+
+export interface GateReviewerOutput {
+  role: string;
+  providerName: string;
+  providerKind: 'cli' | 'api';
+  costLabel: string;
+  stance: 'approve' | 'warn' | 'reject';
+  bullets: string[];
+  keyConcern: string;
+  rawText: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface GateDispute {
+  hasDispute: boolean;
+  title: string;
+  sideALabel: string;
+  sideA: string;
+  sideBLabel: string;
+  sideB: string;
+  reviewerName: string;
+}
+
+export interface GateRecord {
+  id: string;
+  createdAt: string;
+  domainPack: string;
+  domainName: string;
+  gate: GateKind;
+  gateLabel: string;
+  mode: 'cross' | 'single';
+  enableRound2: boolean;
+  targetRepo: string;
+  targetInboxItem?: { repo: string; number: number; kind: 'pr' | 'issue'; url: string; title: string } | null;
+  topic: string;
+  leadProviderName: string;
+  leadProviderKind: 'cli' | 'api';
+  reviewers: GateReviewerOutput[];
+  dispute: GateDispute | null;
+  disputeChoice: 'a' | 'b' | 'hold' | null;
+  verdict: 'pass' | 'conditional' | 'block';
+  verdictLabel: string;
+  consensus: string;
+  tradeoff: string;
+  steps: string[];
+  handoffPrompt: string;
+}
+
+export interface GateRunParams {
+  domainPack: 'github' | 'video' | 'creative';
+  gate: GateKind;
+  topic: string;
+  contextText: string;
+  targetRepo?: string;
+  targetInboxItem?: { repo: string; number: number; kind: 'pr' | 'issue'; url: string; title: string } | null;
+  leadProviderId?: string;
+  reviewerProviderIds?: string[];
+  enableRound2: boolean;
+  mode: 'cross' | 'single';
+}
+
+export interface GateProgressEvent {
+  runId: string;
+  stage: 'round1' | 'round2' | 'synthesize' | 'done';
+  statusText: string;
+  completedSteps: number;
+  totalSteps: number;
+  reviewerResults: GateReviewerOutput[];
+}
+
+export interface GateConfigPublic {
+  packs: GateDomainPack[];
+  history: GateRecord[];
+  activeRunId: string | null;
+}
+
+export interface GatePrefillDraft {
+  domainPack: 'github' | 'video' | 'creative';
+  gate: GateKind;
+  topic: string;
+  contextText: string;
+  targetRepo: string;
+  targetInboxItem?: { repo: string; number: number; kind: 'pr' | 'issue'; url: string; title: string } | null;
+}
+
 export interface WorkbenchAPI {
   setMode: (mode: ViewMode) => void;
   setSplitWidth: (width: number) => void;
@@ -317,6 +427,13 @@ export interface WorkbenchAPI {
   probeMcpServer: (id: string) => Promise<McpProbeResult>;
   callMcpTool: (id: string, toolName: string, args?: Record<string, unknown>) => Promise<unknown>;
   probeWorkbenchMcp: () => Promise<McpProbeResult>;
+  getRepoContext: (repo: string) => Promise<RepoContextData>;
+  getGateConfig: () => Promise<GateConfigPublic>;
+  runGate: (params: GateRunParams) => Promise<GateRecord>;
+  abortGate: (runId?: string) => Promise<{ ok: boolean; abortedRunId?: string }>;
+  saveGateDecision: (recordId: string, disputeChoice: 'a' | 'b' | 'hold' | null) => Promise<GateRecord[]>;
+  deleteGateHistory: (recordId: string) => Promise<GateRecord[]>;
+  onGateProgress: (callback: (progress: GateProgressEvent) => void) => () => void;
 }
 
 declare global {

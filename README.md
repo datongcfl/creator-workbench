@@ -13,8 +13,12 @@
   - **云端 API**：预置主流 OpenAI 兼容接口（DeepSeek / 智谱 / 通义 / Kimi / 豆包 / Gemini / 自定义）与每日调用熔断；
   - **本机 CLI**：自动探测本机 `PATH` 中已安装的 `codex / claude / gemini / ollama / coze / aider`，可一键设为默认免 API 费驱动审片与巡检；
   - **双向标准 MCP**：
-    - 对外提供 `glance-desktop/workbench-mcp.mjs`（`stdio` 标准协议，暴露 6 个工作台工具供外部 Agent 调用）；
+    - 对外提供 `glance-desktop/workbench-mcp.mjs`（`stdio` 标准协议，暴露 7 个工作台工具供外部 Agent 调用，含 `workbench_get_gate_history` 读取双门决议卡）；
     - 对内自动探测并可接入本机已安装的 `stdio` MCP Server（如 `mcp-server-github`、`playwright-mcp`、`chrome-devtools-mcp`、`firecrawl` 等）。
+- **V1.2 通用多 AI 双门把关底座（`1 主 Agent + 多 CLI/API 交叉制衡`）**：
+  - **前门 · 方案准入 / 后门 · 交付复核**：动手前自动打包仓库结构与最近提交交叉挑刺，交付前结合 PR Diff（支持从「审片」一键送入后门）交叉复核；
+  - **防偏袒与防失控**：工作台明面调度各家 CLI/API 并直出原始意见，支持第 2 轮分歧高亮人工拍板、`单引擎分饰多角`兜底与`随时中止`（强杀进程树）；
+  - **场景包插槽**：V1.2 落地 GitHub 开发样板间，并预留视频制作、文创与产品等通用插槽，决议卡支持转 GitHub Issue、写入仓库备忘与复制交接指令。
 - **Meta Astryx 主题与完整中文排印**：5 套官方主题、暗色/浅色与右侧 `github.com` 同步切换、4 套字体（现代黑体 / 霞鹜文楷 / 思源宋体 / 极客等宽）、卡片/紧凑清单/分隔线表面风格与 3 档密度。
 
 ## 快速开始（任何人拉下来都能直接跑）

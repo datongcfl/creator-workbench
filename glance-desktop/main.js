@@ -4,6 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const { spawn, execFile } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
+const { DualGateEngine } = require('./dual-gate-engine');
 
 const BRIDGE_BASE = 'http://127.0.0.1:4782';
 const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
@@ -33,6 +34,7 @@ const spawnedChildren = [];
 let mainWindow = null;
 let githubView = null;
 let agentEngine = null;
+let dualGateEngine = null;
 let patrolTimer = null;
 
 const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
@@ -736,6 +738,32 @@ function registerIpc() {
   );
 
   ipcMain.handle('workbench:probe-workbench-mcp', () => agentEngine.probeWorkbenchMcp());
+
+  // V1.2 Universal Dual-Gate Engine IPC Handlers
+  ipcMain.handle('workbench:get-repo-context', (_ev, repo) => {
+    const qs = new URLSearchParams({ repo: String(repo || '') });
+    return bridgeJson(`/api/repo/context?${qs.toString()}`);
+  });
+
+  ipcMain.handle('workbench:get-gate-config', () => dualGateEngine.getConfig());
+
+  ipcMain.handle('workbench:run-gate', (_ev, params) =>
+    dualGateEngine.runGate(params, (progress) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('workbench:gate-progress', progress);
+      }
+    }),
+  );
+
+  ipcMain.handle('workbench:abort-gate', (_ev, runId) => dualGateEngine.abortRun(runId));
+
+  ipcMain.handle('workbench:save-gate-decision', (_ev, { recordId, disputeChoice }) =>
+    dualGateEngine.saveDecision(recordId, disputeChoice),
+  );
+
+  ipcMain.handle('workbench:delete-gate-history', (_ev, recordId) =>
+    dualGateEngine.deleteHistory(recordId),
+  );
 }
 
 function waitForFinishLoad(wc, timeoutMs = 20000) {
@@ -904,6 +932,30 @@ async function runSmokeTest(shotDirArg) {
   `);
   await captureDesktopRegion(bounds, path.join(shotDir, '03-inbox-universal.png'));
 
+  // 4. Switch to "把关" tab in split mode -> toggle post-gate -> capture
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('把关'));
+      if (tab) tab.click();
+    })();
+  `);
+  await sleep(900);
+  const gatePaneRendered = await mainWindow.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.wb-gate-pane'))`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '04-gate-split.png'));
+
+  // 5. Switch to overview mode while on "把关" tab -> verify wide 2-column layout -> capture
+  prefs.mode = 'overview';
+  layoutViews();
+  pushState();
+  await sleep(700);
+  const gateOverviewRendered = await mainWindow.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.wb-gate-overview-grid'))`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '05-gate-overview.png'));
+
   const report = {
     owner: currentOwner,
     astryxRendered: initialStats.repoCount > 0,
@@ -912,6 +964,8 @@ async function runSmokeTest(shotDirArg) {
     mcpToolsCount,
     inboxCount: inboxStats.inboxCount,
     reviewCardVisible: inboxStats.reviewCardVisible,
+    gatePaneRendered,
+    gateOverviewRendered,
     githubLoaded: githubView.webContents.getURL().startsWith('https://github.com/'),
     rendererConsoleErrors: rendererConsoleErrors.length,
     errors: rendererConsoleErrors,
@@ -923,7 +977,9 @@ async function runSmokeTest(shotDirArg) {
     !report.astryxRendered ||
     !report.githubLoaded ||
     report.detectedClis === 0 ||
-    report.mcpToolsCount !== 6 ||
+    report.mcpToolsCount !== 7 ||
+    !report.gatePaneRendered ||
+    !report.gateOverviewRendered ||
     report.rendererConsoleErrors > 0
   ) {
     process.exitCode = 1;
@@ -952,6 +1008,7 @@ function startAutoPatrolScheduler() {
 app.whenReady().then(async () => {
   isSmokeMode = process.argv.includes('--smoke-test');
   agentEngine = new AgentEngine(app.getPath('userData'), BRIDGE_BASE);
+  dualGateEngine = new DualGateEngine(app.getPath('userData'), agentEngine, BRIDGE_BASE);
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
@@ -977,6 +1034,11 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  try {
+    dualGateEngine?.abortRun();
+  } catch {
+    // Ignore abort cleanup errors
+  }
   for (const child of spawnedChildren) {
     try {
       if (!child.killed) child.kill();

@@ -356,6 +356,66 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
   };
 }
 
+async function loadRepoContext(repoRaw) {
+  const owner = await resolveOwner();
+  const repo = assertRepoName(repoRaw);
+  const slug = `${owner}/${repo}`;
+
+  return getCached(`repo_ctx:${slug}`, async () => {
+    const readmePromise = runGhJson(['api', `repos/${slug}/readme`])
+      .then((res) => {
+        if (!res?.content) return '';
+        return Buffer.from(res.content, 'base64').toString('utf8').slice(0, 1600);
+      })
+      .catch(() => '');
+
+    const contentsPromise = runGhJson(['api', `repos/${slug}/contents`])
+      .then((items) =>
+        Array.isArray(items)
+          ? items.slice(0, 24).map((it) => ({
+              name: it.name,
+              type: it.type === 'dir' ? 'dir' : 'file',
+            }))
+          : [],
+      )
+      .catch(() => []);
+
+    const commitsPromise = runGhJson(['api', `repos/${slug}/commits?per_page=5`])
+      .then((items) =>
+        Array.isArray(items)
+          ? items.slice(0, 5).map((c) => ({
+              sha: String(c.sha || '').slice(0, 7),
+              message: String(c.commit?.message || '').split(/\r?\n/)[0].slice(0, 120),
+              date: c.commit?.author?.date || '',
+            }))
+          : [],
+      )
+      .catch(() => []);
+
+    const reposPromise = loadAllRepos().catch(() => []);
+
+    const [readmeSnippet, rootFiles, recentCommits, allRepos] = await Promise.all([
+      readmePromise,
+      contentsPromise,
+      commitsPromise,
+      reposPromise,
+    ]);
+
+    const matched = (allRepos || []).find((r) => r.name === repo);
+    return {
+      owner,
+      repo,
+      url: matched?.url || `https://github.com/${slug}`,
+      description: matched?.description || '',
+      language: matched?.language || '',
+      isPrivate: Boolean(matched?.isPrivate),
+      readmeSnippet,
+      rootFiles,
+      recentCommits,
+    };
+  });
+}
+
 async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment }) {
   const owner = await resolveOwner();
   const repo = assertRepoName(repoRaw);
@@ -620,6 +680,8 @@ const server = http.createServer(async (req, res) => {
     } else if (reqUrl.pathname === '/api/parts/search' && req.method === 'POST') {
       const body = await readJsonBody(req);
       payload = await searchParts(body);
+    } else if (reqUrl.pathname === '/api/repo/context') {
+      payload = await loadRepoContext(reqUrl.searchParams.get('repo') || '');
     } else if (reqUrl.pathname === '/api/parts/star' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const fullName = assertFullName(body.fullName);

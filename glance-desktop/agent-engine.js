@@ -97,6 +97,26 @@ function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function killProcessTree(child) {
+  if (!child) return;
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.unref();
+    }
+  } catch {
+    // Ignore taskkill error
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // Ignore kill error
+  }
+}
+
 function maskKey(key) {
   const s = String(key || '').trim();
   if (!s) return '';
@@ -316,8 +336,19 @@ class AgentEngine {
     return cfg.providers.find((p) => p.id === cfg.activeId) || cfg.providers[0] || null;
   }
 
-  callCliProvider(provider, systemPrompt, userPrompt) {
+  getProviderById(id) {
+    if (!id) return null;
+    const cfg = this.readModelsConfig();
+    return cfg.providers.find((p) => p.id === id) || null;
+  }
+
+  callCliProvider(provider, systemPrompt, userPrompt, signal = null) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('已中止本轮调用'));
+        return;
+      }
+
       const cfg = this.readModelsConfig();
       const usage = this.readUsage();
       if (usage.calls >= cfg.dailyLimit) {
@@ -352,7 +383,23 @@ class AgentEngine {
       let stderr = '';
       let settled = false;
 
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        killProcessTree(child);
+        cleanup();
+        reject(new Error('已中止本轮调用'));
+      };
+
       const cleanup = () => {
+        if (signal) {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {
+            // Ignore
+          }
+        }
         if (tempOutFile) {
           try {
             fs.unlinkSync(tempOutFile);
@@ -362,14 +409,14 @@ class AgentEngine {
         }
       };
 
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        try {
-          child.kill();
-        } catch {
-          // Ignore
-        }
+        killProcessTree(child);
         cleanup();
         reject(new Error('本机 CLI 执行超时 (45s)'));
       }, 45000);
@@ -423,9 +470,12 @@ class AgentEngine {
     });
   }
 
-  async callProvider(provider, systemPrompt, userPrompt, maxTokens = 900) {
+  async callProvider(provider, systemPrompt, userPrompt, maxTokens = 900, signal = null) {
+    if (signal?.aborted) {
+      throw new Error('已中止本轮调用');
+    }
     if (provider.kind === 'cli') {
-      return this.callCliProvider(provider, systemPrompt, userPrompt);
+      return this.callCliProvider(provider, systemPrompt, userPrompt, signal);
     }
 
     const cfg = this.readModelsConfig();
@@ -435,6 +485,10 @@ class AgentEngine {
     }
 
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), 25000);
     const endpoint = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
 
@@ -471,8 +525,20 @@ class AgentEngine {
       usage.calls += 1;
       this.writeUsage(usage);
       return String(content).trim();
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new Error('已中止本轮调用');
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // Ignore
+        }
+      }
     }
   }
 

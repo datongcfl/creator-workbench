@@ -21,6 +21,17 @@ function resolveUserDataDir() {
 
 const USER_DATA_DIR = resolveUserDataDir();
 const REPO_META_PATH = path.join(USER_DATA_DIR, 'repo-meta.json');
+const GATE_HISTORY_PATH = path.join(USER_DATA_DIR, 'gate-history.json');
+
+function readGateHistory() {
+  try {
+    const raw = fs.readFileSync(GATE_HISTORY_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 function readRepoMeta() {
   try {
@@ -102,6 +113,17 @@ const TOOLS = [
       required: ['repo'],
     },
   },
+  {
+    name: 'workbench_get_gate_history',
+    description: 'Read approved or recent Dual-Gate review decision cards (pre-gate plans and post-gate audits) from Creator Workbench.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum number of decision records to return (default 5)' },
+        repo: { type: 'string', description: 'Optional repository name filter' },
+      },
+    },
+  },
 ];
 
 async function executeTool(name, args = {}) {
@@ -161,6 +183,15 @@ async function executeTool(name, args = {}) {
     return { ok: true, repo, localMeta: map[key] };
   }
 
+  if (name === 'workbench_get_gate_history') {
+    const limit = Math.max(1, Math.min(20, Number(args.limit) || 5));
+    const repoFilter = String(args.repo || '').trim().toLowerCase();
+    const list = readGateHistory().filter((r) =>
+      repoFilter ? String(r.targetRepo || '').toLowerCase() === repoFilter : true,
+    );
+    return { count: list.length, items: list.slice(0, limit) };
+  }
+
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -193,7 +224,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'creator-workbench-mcp', version: '1.1.0' },
+          serverInfo: { name: 'creator-workbench-mcp', version: '1.2.0' },
         },
       });
     } else if (msg.method === 'ping') {

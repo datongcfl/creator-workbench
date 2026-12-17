@@ -4,6 +4,7 @@ import { Theme } from '@astryxdesign/core/theme';
 import { Toast } from '@astryxdesign/core/Toast';
 import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
+import { GatePane } from './components/GatePane';
 import { InboxPane } from './components/InboxPane';
 import { ModelsPane } from './components/ModelsPane';
 import { PartsHunterPane } from './components/PartsHunterPane';
@@ -14,6 +15,7 @@ import type {
   ActivityEvent,
   ColorMode,
   FilterTab,
+  GatePrefillDraft,
   LeftSection,
   ModelConfigPublic,
   RepoItem,
@@ -56,6 +58,7 @@ export const App: React.FC = () => {
   });
 
   const [leftSection, setLeftSection] = useState<LeftSection>('repos');
+  const [gatePrefill, setGatePrefill] = useState<GatePrefillDraft | null>(null);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -258,11 +261,17 @@ export const App: React.FC = () => {
           label={inboxCount > 0 ? `审片 (${inboxCount})` : '审片'}
         />
         <SegmentedControlItem value="patrol" label="巡检" />
-        <SegmentedControlItem value="parts" label="找配件" />
+        <SegmentedControlItem value="gate" label="把关" />
+        <SegmentedControlItem value="parts" label="配件" />
         <SegmentedControlItem value="models" label="接入" />
       </SegmentedControl>
     </div>
   );
+
+  const handleSendToGate = useCallback((draft: GatePrefillDraft) => {
+    setGatePrefill(draft);
+    setLeftSection('gate');
+  }, []);
 
   const renderActiveSection = () => {
     if (leftSection === 'inbox') {
@@ -270,6 +279,23 @@ export const App: React.FC = () => {
         <InboxPane
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onCountChange={setInboxCount}
+          onSendToGate={handleSendToGate}
+          onNotify={showToast}
+        />
+      );
+    }
+    if (leftSection === 'gate') {
+      return (
+        <GatePane
+          mode={wbState.mode}
+          repos={repos}
+          repoMeta={repoMeta}
+          modelConfig={modelConfig}
+          prefillDraft={gatePrefill}
+          onClearPrefill={() => setGatePrefill(null)}
+          onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onSaveMeta={handleSaveMeta}
+          onGoToModels={() => setLeftSection('models')}
           onNotify={showToast}
         />
       );

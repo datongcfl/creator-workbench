@@ -72,6 +72,12 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const effectiveMode: ColorMode = themeSlug === 'gothic' ? 'dark' : colorMode;
   const themeLabel = ASTRYX_THEMES[themeSlug]?.label || '极简灰';
+  const colorModeTip =
+    themeSlug === 'gothic'
+      ? '当前深蓝灰主题仅支持暗色模式'
+      : effectiveMode === 'dark'
+        ? '切换浅色模式'
+        : '切换暗色模式';
 
   return (
     <header className={`wb-topbar${loading ? ' is-loading' : ''}`}>
@@ -99,70 +105,70 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="wb-topbar-center">
-        <IconButton
-          label="后退"
-          tooltip="后退 (Alt+←)"
-          icon={<ArrowLeft size={15} />}
-          variant="ghost"
-          size="sm"
-          isDisabled={!canGoBack}
-          onClick={onBack}
-        />
-        <IconButton
-          label="前进"
-          tooltip="前进 (Alt+→)"
-          icon={<ArrowRight size={15} />}
-          variant="ghost"
-          size="sm"
-          isDisabled={!canGoForward}
-          onClick={onForward}
-        />
-        <IconButton
-          label="刷新页面"
-          tooltip="刷新当前 GitHub 页面"
-          icon={<RotateCw size={15} />}
-          variant="ghost"
-          size="sm"
-          onClick={onReload}
-        />
+        <span title="后退 (Alt+←)" style={{ display: 'inline-flex' }}>
+          <IconButton
+            label="后退"
+            icon={<ArrowLeft size={15} />}
+            variant="ghost"
+            size="sm"
+            isDisabled={!canGoBack}
+            onClick={onBack}
+          />
+        </span>
+        <span title="前进 (Alt+→)" style={{ display: 'inline-flex' }}>
+          <IconButton
+            label="前进"
+            icon={<ArrowRight size={15} />}
+            variant="ghost"
+            size="sm"
+            isDisabled={!canGoForward}
+            onClick={onForward}
+          />
+        </span>
+        <span title="刷新当前 GitHub 页面" style={{ display: 'inline-flex' }}>
+          <IconButton
+            label="刷新页面"
+            icon={<RotateCw size={15} />}
+            variant="ghost"
+            size="sm"
+            onClick={onReload}
+          />
+        </span>
         <div className="wb-path-pill" title={url || 'https://github.com/datongcfl'}>
           {formatCompactUrl(url)}
         </div>
       </div>
 
       <div className="wb-topbar-right">
-        <Button
-          label={`外观 · ${themeLabel}`}
-          variant={appearanceOpen ? 'secondary' : 'ghost'}
-          size="sm"
-          icon={<SlidersHorizontal size={14} />}
-          tooltip="外观、字体与布局设置 (Ctrl+,)"
-          onClick={onToggleAppearance}
-        />
-        <IconButton
-          label="切换明暗模式"
-          tooltip={
-            themeSlug === 'gothic'
-              ? '当前深蓝灰主题仅支持暗色模式'
-              : effectiveMode === 'dark'
-                ? '切换浅色模式'
-                : '切换暗色模式'
-          }
-          icon={effectiveMode === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
-          variant="ghost"
-          size="sm"
-          isDisabled={themeSlug === 'gothic'}
-          onClick={onToggleColorMode}
-        />
-        <IconButton
-          label="同步 GitHub 数据"
-          tooltip="立即刷新仓库、星标与动态缓存"
-          icon={<RefreshCw size={15} />}
-          variant="ghost"
-          size="sm"
-          isLoading={refreshingData}
-          onClick={onRefreshData}
-        />
+        <span title="外观、字体与布局设置 (Ctrl+,)" style={{ display: 'inline-flex' }}>
+          <Button
+            label={`外观 · ${themeLabel}`}
+            variant={appearanceOpen ? 'secondary' : 'ghost'}
+            size="sm"
+            icon={<SlidersHorizontal size={14} />}
+            onClick={onToggleAppearance}
+          />
+        </span>
+        <span title={colorModeTip} style={{ display: 'inline-flex' }}>
+          <IconButton
+            label="切换明暗模式"
+            icon={effectiveMode === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            variant="ghost"
+            size="sm"
+            isDisabled={themeSlug === 'gothic'}
+            onClick={onToggleColorMode}
+          />
+        </span>
+        <span title="立即刷新仓库、星标与动态缓存" style={{ display: 'inline-flex' }}>
+          <IconButton
+            label="同步 GitHub 数据"
+            icon={<RefreshCw size={15} />}
+            variant="ghost"
+            size="sm"
+            isLoading={refreshingData}
+            onClick={onRefreshData}
+          />
+        </span>
         <Button
           label="新建仓库"
           variant="primary"
@@ -170,14 +176,15 @@ export const TopBar: React.FC<TopBarProps> = ({
           icon={<Plus size={14} />}
           onClick={onNewRepo}
         />
-        <Button
-          label="浏览器"
-          variant="secondary"
-          size="sm"
-          icon={<ExternalLink size={14} />}
-          tooltip="在系统默认浏览器中打开当前页面"
-          onClick={onOpenExternal}
-        />
+        <span title="在系统默认浏览器中打开当前页面" style={{ display: 'inline-flex' }}>
+          <Button
+            label="浏览器"
+            variant="secondary"
+            size="sm"
+            icon={<ExternalLink size={14} />}
+            onClick={onOpenExternal}
+          />
+        </span>
       </div>
 
       <div className="wb-loading-line" />

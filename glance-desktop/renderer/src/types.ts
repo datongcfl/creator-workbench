@@ -157,6 +157,10 @@ export interface PatrolFinding {
 
 export interface PatrolReport {
   checkedAt: string;
+  stale?: boolean;
+  staleError?: string | null;
+  truncated?: boolean;
+  truncationWarning?: string | null;
   totalRepos: number;
   openPrs: number;
   openIssues: number;
@@ -467,7 +471,20 @@ export interface WorkbenchAPI {
   pickFolder: (defaultPath?: string) => Promise<string | null>;
   openFolder: (folderPath: string) => Promise<string>;
   openInVSCode: (folderPath: string) => Promise<boolean>;
-  getInbox: () => Promise<{ prCount: number; issueCount: number; totalCount: number; items: InboxItem[] }>;
+  getInbox: () => Promise<{
+    prCount: number;
+    issueCount: number;
+    prTotalCount?: number;
+    issueTotalCount?: number;
+    returnedCount?: number;
+    totalCount: number;
+    truncated?: boolean;
+    truncationWarning?: string | null;
+    fetchedAt?: string;
+    stale?: boolean;
+    staleError?: string | null;
+    items: InboxItem[];
+  }>;
   getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
   reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
   approveInboxItem: (params: {
@@ -477,12 +494,33 @@ export interface WorkbenchAPI {
     comment?: string;
     expectedHeadSha?: string;
     gateRecordId?: string;
-  }) => Promise<{ ok: boolean; headSha?: string; url?: string }>;
-  rejectInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; reason: string; closeItem?: boolean }) => Promise<{ ok: boolean }>;
+  }) => Promise<{
+    ok: boolean;
+    headSha?: string;
+    url?: string;
+    auditRecorded?: boolean;
+    auditWarning?: string;
+    commentWarning?: string;
+  }>;
+  rejectInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; reason: string; closeItem?: boolean }) => Promise<{
+    ok: boolean;
+    auditRecorded?: boolean;
+    auditWarning?: string;
+  }>;
   runPatrol: (deep?: boolean) => Promise<PatrolReport>;
-  createGitHubIssue: (params: { repo: string; title: string; body: string }) => Promise<{ ok: boolean; url: string }>;
+  createGitHubIssue: (params: { repo: string; title: string; body: string }) => Promise<{
+    ok: boolean;
+    url: string;
+    auditRecorded?: boolean;
+    auditWarning?: string;
+  }>;
   huntParts: (params: { query: string; repoContext?: { name: string; language: string; description: string } | null }) => Promise<PartsHuntResult>;
-  toggleStarPart: (fullName: string, star: boolean) => Promise<{ ok: boolean; starred: boolean }>;
+  toggleStarPart: (fullName: string, star: boolean) => Promise<{
+    ok: boolean;
+    starred: boolean;
+    auditRecorded?: boolean;
+    auditWarning?: string;
+  }>;
   getModelConfig: () => Promise<ModelConfigPublic>;
   saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
   deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;

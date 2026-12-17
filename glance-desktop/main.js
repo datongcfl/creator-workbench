@@ -6,6 +6,7 @@ const { spawn, execFile } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
 const { DualGateEngine } = require('./dual-gate-engine');
 const { AuditLog } = require('./audit-log');
+const { WriteGateway } = require('./write-guard');
 
 const BRIDGE_BASE = 'http://127.0.0.1:4782';
 const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
@@ -37,6 +38,7 @@ let githubView = null;
 let agentEngine = null;
 let dualGateEngine = null;
 let auditLog = null;
+let writeGateway = null;
 let patrolTimer = null;
 
 const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
@@ -687,94 +689,49 @@ function registerIpc() {
     return { detail, review };
   });
 
-  ipcMain.handle('workbench:approve-inbox-item', async (_ev, params) => {
+  const getWriteGateway = () => {
+    if (!writeGateway) {
+      writeGateway = new WriteGateway({
+        dualGateEngine,
+        auditLog,
+        getOwner: () => currentOwner,
+      });
+    }
+    return writeGateway;
+  };
+
+  ipcMain.handle('workbench:approve-inbox-item', (_ev, params) => {
     const isPr = params?.kind === 'pr';
-    let gateRecordId = params?.gateRecordId || '';
-
-    if (isPr) {
-      const auth = dualGateEngine.checkMergeAuthorization({
+    return getWriteGateway().executeWrite(
+      {
+        action: isPr ? 'pr_merge' : 'issue_close',
         repo: params?.repo,
         number: params?.number,
-        headSha: params?.expectedHeadSha,
+        kind: params?.kind || 'issue',
+        expectedHeadSha: params?.expectedHeadSha,
         gateRecordId: params?.gateRecordId,
-      });
-      if (!auth.allowed) {
-        auditLog.append({
-          action: 'pr_merge',
-          owner: currentOwner,
-          repo: params?.repo,
-          number: params?.number,
-          kind: 'pr',
-          headSha: params?.expectedHeadSha || '',
-          gateRecordId,
-          ok: false,
-          blocked: true,
-          error: auth.reason,
-          detail: '本地闸门拦截合并',
-        });
-        throw new Error(auth.reason);
-      }
-      gateRecordId = auth.gateRecordId;
-    }
-
-    try {
-      const res = await bridgeJson('/api/inbox/approve', 'POST', params);
-      auditLog.append({
-        action: isPr ? 'pr_merge' : 'issue_close',
-        owner: res.owner || currentOwner,
-        repo: params?.repo,
-        number: params?.number,
-        kind: params?.kind || 'issue',
-        headSha: res.headSha || params?.expectedHeadSha || '',
-        gateRecordId,
-        ok: true,
-        url: res.url || '',
         detail: params?.comment ? String(params.comment).slice(0, 160) : '',
-      });
-      return res;
-    } catch (err) {
-      auditLog.append({
-        action: isPr ? 'pr_merge' : 'issue_close',
-        owner: currentOwner,
-        repo: params?.repo,
-        number: params?.number,
-        kind: params?.kind || 'issue',
-        headSha: params?.expectedHeadSha || '',
-        gateRecordId,
-        ok: false,
-        error: err?.message || '操作失败',
-      });
-      throw err;
-    }
+      },
+      (auth) =>
+        bridgeJson('/api/inbox/approve', 'POST', {
+          ...params,
+          ...(isPr ? { expectedHeadSha: auth.headSha || params?.expectedHeadSha } : {}),
+        }),
+    );
   });
 
-  ipcMain.handle('workbench:reject-inbox-item', async (_ev, params) => {
-    const action = params?.kind === 'pr' ? 'pr_reject' : 'issue_reject';
-    try {
-      const res = await bridgeJson('/api/inbox/reject', 'POST', params);
-      auditLog.append({
-        action,
-        owner: res.owner || currentOwner,
+  ipcMain.handle('workbench:reject-inbox-item', (_ev, params) => {
+    const isPr = params?.kind === 'pr';
+    return getWriteGateway().executeWrite(
+      {
+        action: isPr ? 'pr_reject' : 'issue_reject',
         repo: params?.repo,
         number: params?.number,
         kind: params?.kind || 'pr',
-        ok: true,
-        url: res.url || '',
         detail: `${params?.closeItem ? '[已关闭] ' : ''}${String(params?.reason || '').slice(0, 160)}`,
-      });
-      return res;
-    } catch (err) {
-      auditLog.append({
-        action,
-        owner: currentOwner,
-        repo: params?.repo,
-        number: params?.number,
-        kind: params?.kind || 'pr',
-        ok: false,
-        error: err?.message || '打回失败',
-      });
-      throw err;
-    }
+      },
+      () => bridgeJson('/api/inbox/reject', 'POST', params),
+    );
   });
 
   ipcMain.handle('workbench:run-patrol', async (_ev, deep) => {
@@ -782,57 +739,34 @@ function registerIpc() {
     return agentEngine.runDeepPatrol(patrolData, Boolean(deep));
   });
 
-  ipcMain.handle('workbench:create-github-issue', async (_ev, params) => {
-    try {
-      const res = await bridgeJson('/api/issues/create', 'POST', params);
-      auditLog.append({
+  ipcMain.handle('workbench:create-github-issue', (_ev, params) =>
+    getWriteGateway().executeWrite(
+      {
         action: 'issue_create',
-        owner: currentOwner,
         repo: params?.repo,
         kind: 'issue',
-        ok: true,
-        url: res.url || '',
+        title: params?.title,
         detail: String(params?.title || '').slice(0, 160),
-      });
-      return res;
-    } catch (err) {
-      auditLog.append({
-        action: 'issue_create',
-        owner: currentOwner,
-        repo: params?.repo,
-        kind: 'issue',
-        ok: false,
-        error: err?.message || '创建 Issue 失败',
-        detail: String(params?.title || '').slice(0, 160),
-      });
-      throw err;
-    }
-  });
+      },
+      () => bridgeJson('/api/issues/create', 'POST', params),
+    ),
+  );
 
   ipcMain.handle('workbench:hunt-parts', (_ev, params) =>
     agentEngine.huntParts(params?.query || '', params?.repoContext || null),
   );
 
-  ipcMain.handle('workbench:toggle-star-part', async (_ev, params) => {
+  ipcMain.handle('workbench:toggle-star-part', (_ev, params) => {
     const action = params?.star ? 'repo_star' : 'repo_unstar';
-    try {
-      const res = await bridgeJson('/api/parts/star', 'POST', params);
-      auditLog.append({
+    return getWriteGateway().executeWrite(
+      {
         action,
+        fullName: params?.fullName,
         repo: String(params?.fullName || ''),
-        ok: true,
         detail: params?.star ? 'Star 收藏开源配件' : '取消 Star',
-      });
-      return res;
-    } catch (err) {
-      auditLog.append({
-        action,
-        repo: String(params?.fullName || ''),
-        ok: false,
-        error: err?.message || 'Star 操作失败',
-      });
-      throw err;
-    }
+      },
+      () => bridgeJson('/api/parts/star', 'POST', params),
+    );
   });
 
   ipcMain.handle('workbench:get-model-config', () => agentEngine.getPublicModelConfig());

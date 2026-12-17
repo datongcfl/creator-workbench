@@ -69,6 +69,35 @@ const VERDICT_VARIANT: Record<GateRecord['verdict'], 'success' | 'warning' | 'er
   incomplete: 'warning',
 };
 
+export function formatGateCompletionNotice(record: GateRecord): {
+  message: string;
+  type: 'info' | 'error';
+} {
+  if (record.status === 'incomplete' || record.verdict === 'incomplete') {
+    const reason = record.incompleteReasons?.[0] || record.verdictLabel || '部分视角或主裁判未完成';
+    return {
+      message: `把关未完成：${reason}（不会授权合并）`,
+      type: 'error',
+    };
+  }
+  if (record.status === 'blocked' || record.verdict === 'block') {
+    return {
+      message: `把关已阻断：${record.verdictLabel || '存在反对意见，禁止放行'}`,
+      type: 'error',
+    };
+  }
+  if (record.verdict === 'conditional') {
+    return {
+      message: '双门把关完成：有条件放行（请人工复核后执行）',
+      type: 'info',
+    };
+  }
+  return {
+    message: '双门把关完成，已生成可执行决议卡',
+    type: 'info',
+  };
+}
+
 export const GatePane: React.FC<GatePaneProps> = ({
   mode,
   useRightCanvas = false,
@@ -367,7 +396,8 @@ export const GatePane: React.FC<GatePaneProps> = ({
       setActiveRecord(record);
       const nextCfg = await window.workbenchAPI.getGateConfig();
       setGateConfig(nextCfg);
-      onNotify('双门把关完成，已生成可执行决议卡');
+      const notice = formatGateCompletionNotice(record);
+      onNotify(notice.message, notice.type);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '把关执行未完成', 'error');
     } finally {
@@ -412,7 +442,11 @@ export const GatePane: React.FC<GatePaneProps> = ({
         title: `[把关决议] ${record.topic.slice(0, 60)}`,
         body,
       });
-      onNotify(`已创建 GitHub Issue：${repo}`);
+      if (res?.auditWarning) {
+        onNotify(res.auditWarning, 'error');
+      } else {
+        onNotify(`已创建 GitHub Issue：${repo}`);
+      }
       if (res?.url) onOpenUrl(res.url);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '创建 Issue 失败', 'error');

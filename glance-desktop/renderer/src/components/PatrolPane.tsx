@@ -42,7 +42,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     try {
       const res = await window.workbenchAPI.runPatrol(deep);
       setReport(res);
-      if (deep && res.aiSummary) {
+      if (res.stale) {
+        onNotify('GitHub 回源失败，当前展示为历史缓存', 'error');
+      } else if (deep && res.aiSummary) {
         onNotify(`已完成 AI 深度巡检（${res.providerName || '默认模型'}）`);
       } else if (deep && res.aiError) {
         onNotify(res.aiError, 'error');
@@ -67,7 +69,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         title: `[巡检建议] ${finding.title}`,
         body: `**问题原因**：${finding.reason}\n\n**建议动作**：${finding.suggestion}\n\n*由工作台定期巡检自动生成*`,
       });
-      onNotify(`已在 ${finding.repo} 创建 Issue`);
+      if (res?.auditWarning) {
+        onNotify(res.auditWarning, 'error');
+      } else {
+        onNotify(`已在 ${finding.repo} 创建 Issue`);
+      }
       if (res.url) {
         onOpenUrl(res.url);
       }
@@ -85,7 +91,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           <Heading level={5}>仓库定期巡检</Heading>
           <span className="wb-meta">
             {report
-              ? `上次扫描：${new Date(report.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+              ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
               : '正在扫描全库...'}
           </span>
         </div>
@@ -141,6 +147,22 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             <span className="wb-kpi-label">P0 紧急</span>
           </div>
         </div>
+      )}
+
+      {report?.stale && (
+        <Banner
+          status="warning"
+          title="回源失败：以下为历史缓存，并非最新巡检"
+          description={report.staleError || '请检查网络或 gh 登录状态后重试'}
+        />
+      )}
+
+      {report?.truncated && report.truncationWarning && (
+        <Banner
+          status="warning"
+          title="仓库或收件箱已分页截断"
+          description={report.truncationWarning}
+        />
       )}
 
       {report?.aiSummary && (

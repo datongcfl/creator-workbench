@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -56,6 +57,15 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditItems, setAuditItems] = useState<AuditLogEntry[]>([]);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [inboxMeta, setInboxMeta] = useState<{
+    stale?: boolean;
+    staleError?: string | null;
+    fetchedAt?: string;
+    truncated?: boolean;
+    truncationWarning?: string | null;
+    returnedCount?: number;
+    totalCount?: number;
+  }>({});
 
   const loadAuditLog = useCallback(async () => {
     try {
@@ -75,6 +85,15 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       setItems(res.items || []);
       setPrCount(res.prCount || 0);
       setIssueCount(res.issueCount || 0);
+      setInboxMeta({
+        stale: Boolean(res.stale),
+        staleError: res.staleError || null,
+        fetchedAt: res.fetchedAt,
+        truncated: Boolean(res.truncated),
+        truncationWarning: res.truncationWarning || null,
+        returnedCount: res.returnedCount ?? (res.items || []).length,
+        totalCount: res.totalCount ?? (res.items || []).length,
+      });
       onCountChange(res.totalCount || 0);
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法获取待审动态');
@@ -115,18 +134,24 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const handleApprove = async (item: InboxItem) => {
     setSubmitting(true);
     try {
-      await window.workbenchAPI.approveInboxItem({
+      const res = await window.workbenchAPI.approveInboxItem({
         repo: item.repo,
         number: item.number,
         kind: item.kind,
         comment: replyDraft.trim() || undefined,
         expectedHeadSha: detail?.headRefOid,
       });
-      onNotify(
-        item.kind === 'pr'
-          ? `已同意并合并 ${item.repo} #${item.number}`
-          : `已同意并关闭 ${item.repo} #${item.number}`,
-      );
+      if (res?.auditWarning) {
+        onNotify(res.auditWarning, 'error');
+      } else if (res?.commentWarning) {
+        onNotify(res.commentWarning, 'error');
+      } else {
+        onNotify(
+          item.kind === 'pr'
+            ? `已同意并合并 ${item.repo} #${item.number}`
+            : `已同意并关闭 ${item.repo} #${item.number}`,
+        );
+      }
       setSelectedId(null);
       setDetail(null);
       setReview(null);
@@ -144,14 +169,18 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const handleReject = async (item: InboxItem, closeItem: boolean) => {
     setSubmitting(true);
     try {
-      await window.workbenchAPI.rejectInboxItem({
+      const res = await window.workbenchAPI.rejectInboxItem({
         repo: item.repo,
         number: item.number,
         kind: item.kind,
         reason: replyDraft.trim() || '暂不合并，请按意见修改后再提交。',
         closeItem,
       });
-      onNotify(closeItem ? `已打回并关闭 #${item.number}` : `已发送审片意见到 #${item.number}`);
+      if (res?.auditWarning) {
+        onNotify(res.auditWarning, 'error');
+      } else {
+        onNotify(closeItem ? `已打回并关闭 #${item.number}` : `已发送审片意见到 #${item.number}`);
+      }
       setRejectOpen(false);
       if (closeItem) {
         setSelectedId(null);
@@ -247,6 +276,26 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         <SegmentedControlItem value="pr" label={`PR (${prCount})`} />
         <SegmentedControlItem value="issue" label={`Issue (${issueCount})`} />
       </SegmentedControl>
+
+      {inboxMeta.stale && (
+        <Banner
+          status="warning"
+          title="GitHub 回源失败，当前展示为历史缓存"
+          description={
+            inboxMeta.fetchedAt
+              ? `缓存时间：${new Date(inboxMeta.fetchedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} · ${inboxMeta.staleError || '请稍后重试'}`
+              : inboxMeta.staleError || '请检查网络或 gh 登录状态后重试'
+          }
+        />
+      )}
+
+      {inboxMeta.truncated && inboxMeta.truncationWarning && (
+        <Banner
+          status="warning"
+          title="待审列表已分页截断"
+          description={inboxMeta.truncationWarning}
+        />
+      )}
 
       {error ? (
         <EmptyState

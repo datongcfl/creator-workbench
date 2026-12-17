@@ -11,7 +11,9 @@ const require = createRequire(import.meta.url);
 const { AgentEngine } = require('../agent-engine.js');
 const { DualGateEngine } = require('../dual-gate-engine.js');
 const { AuditLog } = require('../audit-log.js');
+const { WriteGateway, ALLOWED_WRITE_ACTIONS } = require('../write-guard.js');
 const mcpClient = require('../mcp-client.js');
+import { createBridge } from '../../glance-github/github-bridge.mjs';
 
 function startMockApiServer() {
   const calls = [];
@@ -110,6 +112,38 @@ process.stdin.on('end', () => {
   }
   if (input.includes('CASE_PLAIN_TEXT')) {
     process.stdout.write('第一条建议：保持精简\\n第二条建议：补充边界校验');
+    return;
+  }
+  if (input.includes('CASE_SINGLE_DUPLICATE_ROLE')) {
+    process.stdout.write(JSON.stringify({
+      reviewers: [
+        { role: '架构守门员', stance: 'approve', bullets: ['重复视角 1'], keyConcern: '无' },
+        { role: '架构守门员', stance: 'approve', bullets: ['重复视角 2'], keyConcern: '无' },
+        { role: '架构守门员', stance: 'approve', bullets: ['重复视角 3'], keyConcern: '无' }
+      ],
+      verdict: 'pass',
+      verdictLabel: '放行',
+      consensus: '三个重复视角假装完整',
+      tradeoff: '无',
+      steps: ['直接合并'],
+      handoffPrompt: '直接合并'
+    }));
+    return;
+  }
+  if (input.includes('CASE_SINGLE_EMPTY_ROLE')) {
+    process.stdout.write(JSON.stringify({
+      reviewers: [
+        { role: '架构守门员', stance: 'approve', bullets: ['有效'], keyConcern: '无' },
+        { role: '', stance: 'approve', bullets: ['缺角色名'], keyConcern: '无' },
+        { role: '工程实用官', stance: 'approve', bullets: [], keyConcern: '空要点' }
+      ],
+      verdict: 'pass',
+      verdictLabel: '放行',
+      consensus: '缺角色名与空要点',
+      tradeoff: '无',
+      steps: ['直接合并'],
+      handoffPrompt: '直接合并'
+    }));
     return;
   }
   if (input.includes('CASE_SINGLE_ONE_ROLE')) {
@@ -473,4 +507,284 @@ test('DualGateEngine V1.2.1 governance & universal offline suite (0 real quota)'
   });
   setTimeout(() => gateEngine.abortRun(), 150);
   await assert.rejects(slowPromise, /已中止/);
+
+  // 14. Single-engine 3 duplicate perspectives or empty role/bullets -> MUST be incomplete, NOT pass
+  const dupRoleRecord = await gateEngine.runGate({
+    domainPack: 'github',
+    gate: 'pre',
+    mode: 'single',
+    topic: 'CASE_SINGLE_DUPLICATE_ROLE',
+    contextText: '摘要',
+    leadProviderId: 'mock_cli',
+  });
+  assert.equal(dupRoleRecord.verdict, 'incomplete', '3 duplicate roles must never pass');
+  assert.equal(dupRoleRecord.status, 'incomplete');
+  assert.equal(dupRoleRecord.canAuthorizeMerge, false);
+  assert.match(dupRoleRecord.verdictLabel, /缺少独立视角/);
+
+  const emptyRoleRecord = await gateEngine.runGate({
+    domainPack: 'github',
+    gate: 'pre',
+    mode: 'single',
+    topic: 'CASE_SINGLE_EMPTY_ROLE',
+    contextText: '摘要',
+    leadProviderId: 'mock_cli',
+  });
+  assert.equal(emptyRoleRecord.verdict, 'incomplete', 'Missing role or empty bullets must never pass');
+  assert.equal(emptyRoleRecord.canAuthorizeMerge, false);
+});
+
+test('WriteGateway V1.2.2 unified authorization & non-fatal local audit failure', async () => {
+  const setup = createTempSetup();
+  try {
+    const agentEngine = new AgentEngine(setup.dir);
+    const gateEngine = new DualGateEngine(setup.dir, agentEngine);
+    const audit = new AuditLog(setup.dir);
+
+    // 1. Read-only mode blocks all 7 write actions
+    const readOnlyGw = new WriteGateway({
+      dualGateEngine: gateEngine,
+      auditLog: audit,
+      getOwner: () => 'owner',
+      allowWrites: false,
+    });
+    for (const action of ALLOWED_WRITE_ACTIONS) {
+      await assert.rejects(
+        readOnlyGw.executeWrite(
+          { action, repo: 'demo', fullName: 'owner/demo', number: 1, title: 't', expectedHeadSha: 'sha1' },
+          async () => ({ ok: true }),
+        ),
+        /只读保护模式/,
+      );
+    }
+
+    // 2. Normal mode: unauthorized pr_merge blocked, authorized pr_merge with failing disk audit still succeeds with auditWarning
+    gateEngine.writeHistory([
+      {
+        id: 'gate_ok_1',
+        gate: 'post',
+        status: 'complete',
+        verdict: 'pass',
+        canAuthorizeMerge: true,
+        targetRepo: 'demo',
+        targetInboxItem: { repo: 'demo', number: 7, kind: 'pr', headRefOid: 'sha_ok_7' },
+        targetHeadSha: 'sha_ok_7',
+      },
+    ]);
+
+    const failingAudit = {
+      append() {
+        throw new Error('ENOSPC: no space left on device');
+      },
+    };
+    const gw = new WriteGateway({
+      dualGateEngine: gateEngine,
+      auditLog: failingAudit,
+      getOwner: () => 'owner',
+    });
+
+    let remoteCalled = 0;
+    const mergeRes = await gw.executeWrite(
+      {
+        action: 'pr_merge',
+        repo: 'demo',
+        number: 7,
+        kind: 'pr',
+        expectedHeadSha: 'sha_ok_7',
+      },
+      async () => {
+        remoteCalled += 1;
+        return { owner: 'owner', headSha: 'sha_ok_7', url: 'https://github.com/owner/demo/pull/7' };
+      },
+    );
+    assert.equal(remoteCalled, 1);
+    assert.equal(mergeRes.ok, true);
+    assert.equal(mergeRes.auditRecorded, false);
+    assert.match(mergeRes.auditWarning, /远端写入已成功/);
+    assert.match(mergeRes.auditWarning, /请勿重复点击/);
+
+    // 3. Remote failure + failing disk audit must surface original remote error, not audit error
+    await assert.rejects(
+      gw.executeWrite(
+        { action: 'issue_create', repo: 'demo', title: 'Test' },
+        async () => {
+          throw new Error('GitHub 502 Bad Gateway');
+        },
+      ),
+      /GitHub 502 Bad Gateway/,
+    );
+  } finally {
+    setup.cleanup();
+  }
+});
+
+test('GitHub Bridge V1.2.2 atomic SHA merge, 31-item pagination, and stale-cache honesty', async () => {
+  const ghRawCalls = [];
+  let mergeShouldFailMismatch = false;
+  let nowMs = new Date('2026-12-17T10:00:00.000Z').getTime();
+  let upstreamFail = false;
+  let prTotal = 31;
+
+  const makeSearchItem = (kind, idx) => ({
+    number: idx,
+    title: `${kind.toUpperCase()} Item ${idx}`,
+    html_url: `https://github.com/owner/demo/${kind === 'pr' ? 'pull' : 'issues'}/${idx}`,
+    repository_url: 'https://api.github.com/repos/owner/demo',
+    user: { login: 'owner' },
+    created_at: '2026-12-16T00:00:00.000Z',
+    updated_at: `2026-12-17T0${Math.min(9, idx % 10)}:00:00.000Z`,
+    comments: idx % 3,
+  });
+
+  const bridge = createBridge({
+    initialOwner: 'owner',
+    cacheTtlMs: 60_000,
+    inboxPageSize: 30,
+    inboxMaxPages: 5,
+    reposPageSize: 30,
+    reposMaxPages: 5,
+    now: () => nowMs,
+    runGhRaw: async (args) => {
+      ghRawCalls.push(args);
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return JSON.stringify({ headRefOid: 'sha_expected_123', state: 'OPEN', url: 'https://github.com/owner/demo/pull/5' });
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        if (mergeShouldFailMismatch) {
+          throw new Error('Head commit sha_expected_123 does not match remote');
+        }
+        return 'Merged';
+      }
+      if (args[0] === 'pr' && args[1] === 'comment') {
+        return 'Commented';
+      }
+      if (args[0] === 'api') {
+        if (upstreamFail) {
+          throw new Error('GitHub API 503 Service Unavailable');
+        }
+        const endpoint = String(args[1] || '');
+        if (endpoint.startsWith('user/repos')) {
+          return JSON.stringify([
+            {
+              name: 'demo',
+              description: 'Demo repo',
+              private: false,
+              language: 'TypeScript',
+              stargazers_count: 5,
+              updated_at: '2026-12-17T09:00:00.000Z',
+              html_url: 'https://github.com/owner/demo',
+            },
+          ]);
+        }
+        if (endpoint.startsWith('search/issues')) {
+          const isPr = endpoint.includes('is%3Apr');
+          const pageMatch = endpoint.match(/[?&]page=(\d+)/);
+          const page = pageMatch ? Number(pageMatch[1]) : 1;
+          if (!isPr) {
+            return JSON.stringify({ total_count: 0, incomplete_results: false, items: [] });
+          }
+          const start = (page - 1) * 30;
+          const count = Math.max(0, Math.min(30, prTotal - start));
+          const items = Array.from({ length: count }, (_, i) => makeSearchItem('pr', start + i + 1));
+          return JSON.stringify({ total_count: prTotal, incomplete_results: false, items });
+        }
+      }
+      return '{}';
+    },
+  });
+
+  // 1. Atomic SHA merge: mismatch fails immediately without squash fallback or orphan comment
+  mergeShouldFailMismatch = true;
+  await assert.rejects(
+    bridge.approveInboxItem({
+      repo: 'demo',
+      number: 5,
+      kind: 'pr',
+      comment: 'LGTM',
+      expectedHeadSha: 'sha_expected_123',
+    }),
+    /does not match/,
+  );
+  assert.equal(
+    ghRawCalls.filter((a) => a[0] === 'pr' && a[1] === 'merge').length,
+    1,
+    'Head SHA mismatch must NOT retry with --squash',
+  );
+  assert.equal(
+    ghRawCalls.filter((a) => a[0] === 'pr' && a[1] === 'comment').length,
+    0,
+    'Failed merge must NOT leave orphan comment',
+  );
+
+  // 2. Atomic SHA merge success passes --match-head-commit and posts comment afterwards
+  ghRawCalls.length = 0;
+  mergeShouldFailMismatch = false;
+  const okMerge = await bridge.approveInboxItem({
+    repo: 'demo',
+    number: 5,
+    kind: 'pr',
+    comment: 'LGTM',
+    expectedHeadSha: 'sha_expected_123',
+  });
+  assert.equal(okMerge.ok, true);
+  const mergeCall = ghRawCalls.find((a) => a[0] === 'pr' && a[1] === 'merge');
+  assert.ok(mergeCall.includes('--match-head-commit'));
+  assert.ok(mergeCall.includes('sha_expected_123'));
+  assert.equal(ghRawCalls.filter((a) => a[0] === 'pr' && a[1] === 'comment').length, 1);
+
+  // 3. 31-item pagination returns all 31 items
+  const inbox31 = await bridge.loadInbox();
+  assert.equal(inbox31.items.length, 31);
+  assert.equal(inbox31.returnedCount, 31);
+  assert.equal(inbox31.totalCount, 31);
+  assert.equal(inbox31.truncated, false);
+  assert.equal(inbox31.stale, false);
+
+  // 4. Stale cache honesty: after TTL expires and upstream fails, checkedAt stays T0 and stale=true
+  const patrolT0 = await bridge.buildPatrolReport();
+  assert.equal(patrolT0.stale, false);
+  assert.equal(patrolT0.checkedAt, '2026-12-17T10:00:00.000Z');
+
+  nowMs += 120_000; // advance 2 minutes past 60s TTL
+  upstreamFail = true;
+  const patrolT1 = await bridge.buildPatrolReport();
+  assert.equal(patrolT1.stale, true);
+  assert.match(patrolT1.staleError, /503/);
+  assert.equal(
+    patrolT1.checkedAt,
+    '2026-12-17T10:00:00.000Z',
+    'Stale fallback must preserve original fetchedAt instead of faking current time',
+  );
+
+  // 5. Truncation disclosure when total_count exceeds maxPages * pageSize
+  const cappedBridge = createBridge({
+    initialOwner: 'owner',
+    inboxPageSize: 30,
+    inboxMaxPages: 1,
+    runGhRaw: async (args) => {
+      const endpoint = String(args[1] || '');
+      if (endpoint.includes('is%3Apr')) {
+        return JSON.stringify({
+          total_count: 35,
+          incomplete_results: false,
+          items: Array.from({ length: 30 }, (_, i) => makeSearchItem('pr', i + 1)),
+        });
+      }
+      return JSON.stringify({ total_count: 0, incomplete_results: false, items: [] });
+    },
+  });
+  const cappedInbox = await cappedBridge.loadInbox();
+  assert.equal(cappedInbox.returnedCount, 30);
+  assert.equal(cappedInbox.totalCount, 35);
+  assert.equal(cappedInbox.truncated, true);
+  assert.match(cappedInbox.truncationWarning, /35/);
+
+  // 6. GatePane UI completion notice does not unconditionally report success
+  const gatePaneSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', 'renderer', 'src', 'components', 'GatePane.tsx'),
+    'utf8',
+  );
+  assert.match(gatePaneSrc, /formatGateCompletionNotice/);
+  assert.match(gatePaneSrc, /把关未完成：/);
+  assert.match(gatePaneSrc, /把关已阻断：/);
 });

@@ -77,22 +77,53 @@ function formatProviderTag(provider) {
 function enforceVerdictInvariant({
   reviewers,
   expectedCount = 1,
+  expectedRoles = null,
   synthesis,
   chairError = null,
   rawChairText = '',
 }) {
-  const okCount = reviewers.filter(
-    (r) => r && r.ok && Array.isArray(r.bullets) && r.bullets.length > 0,
-  ).length;
+  const okReviewers = reviewers.filter(
+    (r) =>
+      r &&
+      r.ok &&
+      String(r.role || '').trim().length > 0 &&
+      Array.isArray(r.bullets) &&
+      r.bullets.some((b) => String(b || '').trim().length > 0),
+  );
+  const okCount = okReviewers.length;
   const failedCount = Math.max(0, reviewers.length - okCount);
   const rejectCount = reviewers.filter((r) => r && r.stance === 'reject').length;
+
+  const seenRoles = new Set();
+  const duplicateRoles = [];
+  for (const r of okReviewers) {
+    const normalized = String(r.role).trim().toLowerCase();
+    if (seenRoles.has(normalized)) {
+      const label = String(r.role).trim();
+      if (!duplicateRoles.includes(label)) {
+        duplicateRoles.push(label);
+      }
+    } else {
+      seenRoles.add(normalized);
+    }
+  }
+
+  const missingRoles = Array.isArray(expectedRoles)
+    ? expectedRoles.filter((req) => !seenRoles.has(String(req || '').trim().toLowerCase()))
+    : [];
 
   const incompleteReasons = [];
   if (chairError) {
     incompleteReasons.push(`主裁判汇总失败：${chairError}`);
   }
   if (failedCount > 0) {
-    incompleteReasons.push(`有 ${failedCount} 个评审席位调用失败`);
+    incompleteReasons.push(`有 ${failedCount} 个评审席位调用失败或输出无效`);
+  }
+  if (duplicateRoles.length > 0) {
+    incompleteReasons.push(`评审席位存在重复视角：${duplicateRoles.join('、')}`);
+  }
+  if (missingRoles.length > 0) {
+    incompleteReasons.push(`缺少必需评审视角：${missingRoles.join('、')}`);
   }
   if (okCount < expectedCount) {
     incompleteReasons.push(`仅收集到 ${okCount}/${expectedCount} 个有效视角`);
@@ -122,6 +153,8 @@ function enforceVerdictInvariant({
     let verdictLabel = '未完成 · 需复核';
     if (chairError) {
       verdictLabel = '未完成 · 裁判失败';
+    } else if (duplicateRoles.length > 0 || missingRoles.length > 0) {
+      verdictLabel = '未完成 · 缺少独立视角';
     } else if (failedCount > 0) {
       verdictLabel = '未完成 · 席位失败';
     } else if (okCount < expectedCount) {
@@ -404,20 +437,32 @@ class DualGateEngine {
         },
       ];
     } else if (parsed && Array.isArray(parsed.reviewers) && parsed.reviewers.length > 0) {
-      reviewers = parsed.reviewers.slice(0, 3).map((r, i) => ({
-        role: String(r.role || roles[i] || `视角 ${i + 1}`),
-        providerName: leadTag.name,
-        providerKind: leadTag.kind,
-        costLabel: '单引擎 1 次合并',
-        stance: ['approve', 'warn', 'reject'].includes(r.stance) ? r.stance : 'warn',
-        bullets:
-          Array.isArray(r.bullets) && r.bullets.length > 0
-            ? r.bullets.map((b) => String(b).slice(0, 140)).slice(0, 3)
-            : ['已给出评审意见'],
-        keyConcern: r.keyConcern ? String(r.keyConcern).slice(0, 100) : '',
-        rawText: raw.slice(0, 1200),
-        ok: true,
-      }));
+      reviewers = parsed.reviewers.slice(0, roles.length).map((r) => {
+        const rawRole = String(r?.role || '').trim();
+        const cleanBullets = Array.isArray(r?.bullets)
+          ? r.bullets
+              .map((b) => String(b || '').trim().slice(0, 140))
+              .filter(Boolean)
+              .slice(0, 3)
+          : [];
+        const missingRole = !rawRole;
+        const missingBullets = cleanBullets.length === 0;
+        const valid = !missingRole && !missingBullets;
+        return {
+          role: rawRole || '未命名视角',
+          providerName: leadTag.name,
+          providerKind: leadTag.kind,
+          costLabel: '单引擎 1 次合并',
+          stance: ['approve', 'warn', 'reject'].includes(r?.stance) ? r.stance : 'warn',
+          bullets: valid
+            ? cleanBullets
+            : [missingRole ? '未标明评审视角（role）' : '未提供有效评审要点'],
+          keyConcern: r?.keyConcern ? String(r.keyConcern).slice(0, 100) : '',
+          rawText: raw.slice(0, 1200),
+          ok: valid,
+          ...(valid ? {} : { error: missingRole ? '未标明评审视角（role）' : '未提供有效评审要点' }),
+        };
+      });
     } else {
       // Zero-empty-card fallback: preserve raw plain-text reply cleanly
       const fallbackLines = summarizePlainText(raw, 3);
@@ -453,6 +498,7 @@ class DualGateEngine {
       enforceVerdictInvariant({
         reviewers,
         expectedCount: roles.length,
+        expectedRoles: roles,
         synthesis: parsed,
         chairError: callError,
         rawChairText: raw,
@@ -821,6 +867,7 @@ class DualGateEngine {
         enforceVerdictInvariant({
           reviewers: finalReviewers,
           expectedCount: assignments.length,
+          expectedRoles: assignments.map((a) => a.role),
           synthesis,
           chairError,
           rawChairText: chairRaw,
@@ -905,4 +952,5 @@ class DualGateEngine {
 module.exports = {
   DualGateEngine,
   GATE_DOMAIN_PACKS,
+  enforceVerdictInvariant,
 };

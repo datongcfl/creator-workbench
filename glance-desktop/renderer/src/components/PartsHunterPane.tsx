@@ -66,7 +66,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     setStarringName(item.fullName);
     const nextStar = !item.alreadyStarred;
     try {
-      await window.workbenchAPI.toggleStarPart(item.fullName, nextStar);
+      const res = await window.workbenchAPI.toggleStarPart(item.fullName, nextStar);
       setResult((prev) =>
         prev
           ? {
@@ -77,7 +77,11 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             }
           : prev,
       );
-      onNotify(nextStar ? `已收藏 ${item.fullName}` : `已取消收藏 ${item.fullName}`);
+      if (res?.auditWarning) {
+        onNotify(res.auditWarning, 'error');
+      } else {
+        onNotify(nextStar ? `已收藏 ${item.fullName}` : `已取消收藏 ${item.fullName}`);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '收藏操作失败', 'error');
     } finally {

@@ -1,7 +1,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const mcpClient = require('./mcp-client');
 
 const PROVIDER_PRESETS = {
@@ -98,20 +98,31 @@ function ensureCliSandboxDir() {
 function killProcessTree(child) {
   if (!child) return;
   try {
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  } catch {
+    // Ignore stream destroy error
+  }
+  try {
     if (process.platform === 'win32' && child.pid) {
-      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+      execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
+        timeout: 3000,
       });
-      killer.unref();
     }
   } catch {
     // Ignore taskkill error
   }
   try {
-    child.kill('SIGTERM');
+    child.kill('SIGKILL');
   } catch {
-    // Ignore kill error
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Ignore kill error
+    }
   }
 }
 
@@ -142,19 +153,27 @@ class AgentEngine {
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
     this.mcpPath = path.join(userDataDir, 'mcp-servers.json');
     this._usageCache = null;
+    this.lastModelsReadError = null;
+    this.lastMcpReadError = null;
   }
 
   readModelsConfig() {
     try {
       const raw = fs.readFileSync(this.modelsPath, 'utf8');
       const parsed = JSON.parse(raw);
+      this.lastModelsReadError = null;
       return {
         activeId: parsed.activeId || null,
         dailyLimit: Number(parsed.dailyLimit) > 0 ? Number(parsed.dailyLimit) : 40,
         autoPatrolHours: Number(parsed.autoPatrolHours) >= 0 ? Number(parsed.autoPatrolHours) : 0,
         providers: Array.isArray(parsed.providers) ? parsed.providers : [],
       };
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        this.lastModelsReadError = null;
+      } else {
+        this.lastModelsReadError = `模型配置文件读取失败：${err?.message || '格式损坏'}`;
+      }
       return {
         activeId: null,
         dailyLimit: 40,
@@ -239,6 +258,7 @@ class AgentEngine {
       callsToday: usage.calls,
       lastPatrolAt: usage.lastPatrolAt,
       storagePath: this.modelsPath,
+      readError: this.lastModelsReadError,
       presets: PROVIDER_PRESETS,
       providers: cfg.providers.map((p) => ({
         id: p.id,
@@ -694,9 +714,15 @@ class AgentEngine {
 
   async reviewInboxItem(detail, forceAi = false) {
     const ruleResult = this.buildRuleReview(detail);
+    if (!forceAi) {
+      return ruleResult;
+    }
     const provider = this.getActiveProvider();
     if (!provider) {
-      return ruleResult;
+      return {
+        ...ruleResult,
+        aiError: '未配置默认模型或本机 CLI，仅展示本地规则预审',
+      };
     }
 
     const systemPrompt = [
@@ -877,8 +903,14 @@ class AgentEngine {
     try {
       const raw = fs.readFileSync(this.mcpPath, 'utf8');
       const parsed = JSON.parse(raw);
+      this.lastMcpReadError = null;
       return Array.isArray(parsed) ? parsed : [];
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        this.lastMcpReadError = null;
+      } else {
+        this.lastMcpReadError = `MCP 配置文件读取失败：${err?.message || '格式损坏'}`;
+      }
       return [];
     }
   }
@@ -910,6 +942,7 @@ class AgentEngine {
   getMcpConfig() {
     return {
       servers: this.readMcpServers(),
+      readError: this.lastMcpReadError,
       detectedCandidates: mcpClient.detectLocalMcpCandidates(),
       outbound: this.getOutboundMcpSnippet(),
     };

@@ -10,7 +10,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Check, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
-import type { GatePrefillDraft, InboxDetail, InboxItem, ReviewCard } from '../types';
+import type { AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ReviewCard } from '../types';
 
 interface InboxPaneProps {
   onOpenUrl: (url: string) => void;
@@ -53,6 +53,19 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const [rejectOpen, setRejectOpen] = useState(false);
   const [replyDraft, setReplyDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [auditItems, setAuditItems] = useState<AuditLogEntry[]>([]);
+  const [auditError, setAuditError] = useState<string | null>(null);
+
+  const loadAuditLog = useCallback(async () => {
+    try {
+      const res = await window.workbenchAPI.getAuditLog({ limit: 20 });
+      setAuditItems(res.items || []);
+      setAuditError(res.readError || null);
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : '审计日志读取失败');
+    }
+  }, []);
 
   const loadInbox = useCallback(async () => {
     setLoading(true);
@@ -72,7 +85,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
 
   useEffect(() => {
     loadInbox();
-  }, [loadInbox]);
+    loadAuditLog();
+  }, [loadAuditLog, loadInbox]);
 
   const handleSelectItem = async (item: InboxItem, forceAi = false) => {
     setSelectedId(item.id);
@@ -106,6 +120,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         number: item.number,
         kind: item.kind,
         comment: replyDraft.trim() || undefined,
+        expectedHeadSha: detail?.headRefOid,
       });
       onNotify(
         item.kind === 'pr'
@@ -117,7 +132,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       setReview(null);
       setConfirmApprove(false);
       await loadInbox();
+      await loadAuditLog();
     } catch (err) {
+      await loadAuditLog();
       onNotify(err instanceof Error ? err.message : '合并或关闭失败', 'error');
     } finally {
       setSubmitting(false);
@@ -162,15 +179,62 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
             待审 PR {prCount} 个 · 待办 Issue {issueCount} 个
           </span>
         </div>
-        <IconButton
-          label="刷新审片队列"
-          icon={<RefreshCw size={14} />}
-          variant="secondary"
-          size="sm"
-          isLoading={loading}
-          onClick={loadInbox}
-        />
+        <div className="wb-card-actions">
+          <Button
+            label={auditOpen ? '收起审计' : `审计 (${auditItems.length})`}
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setAuditOpen((v) => !v);
+              loadAuditLog();
+            }}
+          />
+          <IconButton
+            label="刷新审片队列"
+            icon={<RefreshCw size={14} />}
+            variant="secondary"
+            size="sm"
+            isLoading={loading}
+            onClick={loadInbox}
+          />
+        </div>
       </div>
+
+      {auditOpen && (
+        <Card padding={3} variant="default">
+          <div className="wb-gate-ctx-box">
+            <div className="wb-repo-head">
+              <span className="wb-gate-label">GitHub 写操作审计账本</span>
+              <Button label="刷新" variant="ghost" size="sm" onClick={loadAuditLog} />
+            </div>
+            {auditError && <div className="wb-gate-note">{auditError}</div>}
+            {auditItems.length === 0 ? (
+              <div className="wb-gate-note">暂无写操作记录（合并、关单、打回、建 Issue 均会记录）。</div>
+            ) : (
+              <div className="wb-gate-history-list">
+                {auditItems.slice(0, 6).map((a) => (
+                  <div key={a.id} className="wb-gate-history-item">
+                    <div className="wb-repo-head">
+                      <span className="wb-meta">
+                        {a.action} · {a.repo}
+                        {a.number ? ` #${a.number}` : ''}
+                        {a.headSha ? ` (${a.headSha.slice(0, 7)})` : ''}
+                      </span>
+                      <Badge
+                        label={a.blocked ? '已拦截' : a.ok ? '成功' : '失败'}
+                        variant={a.ok ? 'success' : a.blocked ? 'warning' : 'error'}
+                      />
+                    </div>
+                    {(a.error || a.detail) && (
+                      <div className="wb-gate-note">{a.error || a.detail}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Card>
+      )}
 
       <SegmentedControl
         value={filterKind}
@@ -270,7 +334,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 />
                               </div>
                               <Button
-                                label="AI 重审"
+                                label={review.mode === 'ai' ? 'AI 重审' : 'AI 审片'}
                                 variant="ghost"
                                 size="sm"
                                 icon={<Sparkles size={12} />}
@@ -283,6 +347,11 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 提示：{review.aiError}
                               </div>
                             )}
+                            {detail.warnings && detail.warnings.length > 0 && (
+                              <div className="wb-meta" style={{ whiteSpace: 'normal' }}>
+                                读取告警：{detail.warnings.join('；')}
+                              </div>
+                            )}
 
                             <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>
                               {review.summary}
@@ -291,6 +360,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                             {detail.kind === 'pr' && (
                               <div className="wb-meta">
                                 改动 {detail.changedFiles} 个文件 · +{detail.additions} / -{detail.deletions}
+                                {detail.headRefOid ? ` · 提交 ${detail.headRefOid.slice(0, 7)}` : ''}
                               </div>
                             )}
 
@@ -401,6 +471,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                           kind: item.kind,
                                           url: item.url,
                                           title: item.title,
+                                          headRefOid: detail.headRefOid,
                                         },
                                         topic: `请交叉复核 ${item.repo} ${item.kind.toUpperCase()} #${item.number}「${item.title}」是否存在隐患或返工点`,
                                         contextText: [

@@ -74,33 +74,95 @@ function formatProviderTag(provider) {
   };
 }
 
-function enforceVerdictInvariant({ reviewers, synthesis, rawChairText }) {
-  const failedCount = reviewers.filter((r) => !r.ok).length;
-  const rejectCount = reviewers.filter((r) => r.stance === 'reject').length;
+function enforceVerdictInvariant({
+  reviewers,
+  expectedCount = 1,
+  synthesis,
+  chairError = null,
+  rawChairText = '',
+}) {
+  const okCount = reviewers.filter(
+    (r) => r && r.ok && Array.isArray(r.bullets) && r.bullets.length > 0,
+  ).length;
+  const failedCount = Math.max(0, reviewers.length - okCount);
+  const rejectCount = reviewers.filter((r) => r && r.stance === 'reject').length;
 
-  let verdict = ['pass', 'conditional', 'block'].includes(synthesis?.verdict)
-    ? synthesis.verdict
-    : 'conditional';
-
-  let verdictLabel = synthesis?.verdictLabel
-    ? String(synthesis.verdictLabel).slice(0, 24)
-    : !synthesis && rawChairText
-      ? '已输出原话 · 待复核'
-      : verdict === 'pass'
-        ? '放行'
-        : verdict === 'block'
-          ? '建议打回'
-          : '有条件放行';
-
-  if (rejectCount > 0 && verdict === 'pass') {
-    verdict = 'block';
-    verdictLabel = '存在反对意见 · 需修改';
-  } else if ((failedCount > 0 || !synthesis) && verdict === 'pass') {
-    verdict = 'conditional';
-    verdictLabel = !synthesis && rawChairText ? '已输出原话 · 待复核' : '审查未完整 · 需复核';
+  const incompleteReasons = [];
+  if (chairError) {
+    incompleteReasons.push(`主裁判汇总失败：${chairError}`);
+  }
+  if (failedCount > 0) {
+    incompleteReasons.push(`有 ${failedCount} 个评审席位调用失败`);
+  }
+  if (okCount < expectedCount) {
+    incompleteReasons.push(`仅收集到 ${okCount}/${expectedCount} 个有效视角`);
+  }
+  if (!chairError && !synthesis) {
+    incompleteReasons.push(
+      rawChairText ? '模型未返回完整 JSON 决议结构（已保留原话）' : '未生成有效决议结构',
+    );
   }
 
-  return { verdict, verdictLabel, failedCount, rejectCount };
+  const incomplete = incompleteReasons.length > 0;
+
+  if (rejectCount > 0) {
+    return {
+      verdict: 'block',
+      verdictLabel: '存在反对意见 · 禁止放行',
+      status: 'blocked',
+      canAuthorizeMerge: false,
+      incompleteReasons,
+      okCount,
+      failedCount,
+      rejectCount,
+    };
+  }
+
+  if (incomplete) {
+    let verdictLabel = '未完成 · 需复核';
+    if (chairError) {
+      verdictLabel = '未完成 · 裁判失败';
+    } else if (failedCount > 0) {
+      verdictLabel = '未完成 · 席位失败';
+    } else if (okCount < expectedCount) {
+      verdictLabel = `未完成 · 仅 ${okCount}/${expectedCount} 视角`;
+    } else if (!synthesis) {
+      verdictLabel = '未完成 · 格式未解析';
+    }
+
+    return {
+      verdict: 'incomplete',
+      verdictLabel,
+      status: 'incomplete',
+      canAuthorizeMerge: false,
+      incompleteReasons,
+      okCount,
+      failedCount,
+      rejectCount,
+    };
+  }
+
+  const verdict = ['pass', 'conditional', 'block'].includes(synthesis?.verdict)
+    ? synthesis.verdict
+    : 'conditional';
+  const verdictLabel = synthesis?.verdictLabel
+    ? String(synthesis.verdictLabel).slice(0, 24)
+    : verdict === 'pass'
+      ? '放行'
+      : verdict === 'block'
+        ? '建议打回'
+        : '有条件放行';
+
+  return {
+    verdict,
+    verdictLabel,
+    status: verdict === 'block' ? 'blocked' : 'complete',
+    canAuthorizeMerge: verdict === 'pass',
+    incompleteReasons: [],
+    okCount,
+    failedCount,
+    rejectCount,
+  };
 }
 
 class DualGateEngine {
@@ -110,14 +172,25 @@ class DualGateEngine {
     this.bridgeBase = bridgeBase;
     this.historyPath = path.join(userDataDir, 'gate-history.json');
     this.activeRun = null;
+    this.lastHistoryReadError = null;
   }
 
   readHistory() {
     try {
       const raw = fs.readFileSync(this.historyPath, 'utf8');
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
+      if (!Array.isArray(parsed)) {
+        this.lastHistoryReadError = '把关历史文件格式异常（非数组）';
+        return [];
+      }
+      this.lastHistoryReadError = null;
+      return parsed;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        this.lastHistoryReadError = null;
+      } else {
+        this.lastHistoryReadError = `把关历史读取失败：${err?.message || '格式损坏'}`;
+      }
       return [];
     }
   }
@@ -126,6 +199,7 @@ class DualGateEngine {
     fs.mkdirSync(this.userDataDir, { recursive: true });
     const trimmed = Array.isArray(list) ? list.slice(0, 30) : [];
     fs.writeFileSync(this.historyPath, JSON.stringify(trimmed, null, 2), 'utf8');
+    this.lastHistoryReadError = null;
     return trimmed;
   }
 
@@ -133,7 +207,70 @@ class DualGateEngine {
     return {
       packs: GATE_DOMAIN_PACKS,
       history: this.readHistory(),
+      readError: this.lastHistoryReadError,
       activeRunId: this.activeRun?.runId || null,
+    };
+  }
+
+  checkMergeAuthorization({ repo, number, headSha, gateRecordId = null }) {
+    const cleanRepo = String(repo || '').trim();
+    const prNumber = Number(number);
+    const cleanSha = String(headSha || '').trim();
+
+    if (!cleanRepo || !Number.isFinite(prNumber) || prNumber <= 0) {
+      return { allowed: false, reason: '缺少有效的仓库或 PR 编号，拒绝合并' };
+    }
+    if (!cleanSha) {
+      return { allowed: false, reason: '未提供当前 PR 提交 SHA，无法核对审查版本' };
+    }
+
+    const history = this.readHistory();
+    if (this.lastHistoryReadError) {
+      return { allowed: false, reason: `${this.lastHistoryReadError}，拒绝合并` };
+    }
+
+    const rec = gateRecordId
+      ? history.find((r) => r.id === gateRecordId)
+      : history.find(
+          (r) =>
+            r.gate === 'post' &&
+            String(r.targetRepo || r.targetInboxItem?.repo || '') === cleanRepo &&
+            Number(r.targetInboxItem?.number) === prNumber,
+        );
+
+    if (!rec) {
+      return {
+        allowed: false,
+        reason: `PR #${prNumber} 尚未通过「后门 · 交付复核」闸门，请先送进后门复核并获得「放行」结论`,
+      };
+    }
+
+    if (rec.status !== 'complete' || rec.verdict !== 'pass' || rec.canAuthorizeMerge !== true) {
+      return {
+        allowed: false,
+        reason: `最近一次后门复核结果为「${rec.verdictLabel || rec.verdict}」（非完整放行），禁止合并`,
+      };
+    }
+
+    const reviewedSha = String(rec.targetHeadSha || '').trim();
+    if (!reviewedSha) {
+      return {
+        allowed: false,
+        reason: `闸门记录 ${rec.id} 未绑定提交 SHA，无法确认当前代码是否已审阅`,
+      };
+    }
+
+    if (reviewedSha !== cleanSha) {
+      return {
+        allowed: false,
+        reason: `提交已变更（已审阅 ${reviewedSha.slice(0, 7)}，当前为 ${cleanSha.slice(0, 7)}），请重新走后门复核`,
+      };
+    }
+
+    return {
+      allowed: true,
+      gateRecordId: rec.id,
+      headSha: cleanSha,
     };
   }
 
@@ -312,25 +449,39 @@ class DualGateEngine {
           }
         : null;
 
-    const { verdict, verdictLabel, failedCount } = enforceVerdictInvariant({
-      reviewers,
-      synthesis: parsed,
-      rawChairText: raw,
-    });
+    const { verdict, verdictLabel, status, canAuthorizeMerge, incompleteReasons, okCount, failedCount } =
+      enforceVerdictInvariant({
+        reviewers,
+        expectedCount: roles.length,
+        synthesis: parsed,
+        chairError: callError,
+        rawChairText: raw,
+      });
 
-    const fallbackConsensus = raw
-      ? summarizePlainText(raw, 2).join('；').slice(0, 200)
-      : `单引擎调用失败：${callError || '未知错误'}`;
+    const fallbackConsensus = callError
+      ? `单引擎把关未完成：${callError}`
+      : raw
+        ? summarizePlainText(raw, 2).join('；').slice(0, 200)
+        : '模型未返回有效结论（把关未完成）';
 
     const rawTradeoff = parsed?.tradeoff
       ? String(parsed.tradeoff).slice(0, 200)
       : '单引擎 1 次合并完成多视角初筛，重要改动建议复核后动手。';
     const tradeoff =
-      failedCount > 0
-        ? `${rawTradeoff}（注意：模型调用失败，不可视为通过）`.slice(0, 220)
+      incompleteReasons.length > 0
+        ? `${rawTradeoff}（未完整原因：${incompleteReasons.join('；')}）`.slice(0, 240)
         : rawTradeoff;
 
-    emit('done', callError ? '把关未完成（已保留错误说明）' : '单引擎 1 次合并把关完成');
+    emit(
+      'done',
+      status === 'incomplete'
+        ? `把关未完成：${incompleteReasons[0] || '证据不完整'}`
+        : '单引擎 1 次合并把关完成',
+    );
+
+    const targetHeadSha = String(
+      params?.targetHeadSha || params?.targetInboxItem?.headRefOid || '',
+    ).trim();
 
     const record = {
       id: runId,
@@ -343,6 +494,7 @@ class DualGateEngine {
       enableRound2: false,
       targetRepo: params?.targetRepo ? String(params.targetRepo) : '',
       targetInboxItem: params?.targetInboxItem || null,
+      targetHeadSha,
       topic,
       leadProviderName: leadTag.name,
       leadProviderKind: leadTag.kind,
@@ -351,6 +503,12 @@ class DualGateEngine {
       disputeChoice: null,
       verdict,
       verdictLabel,
+      status,
+      canAuthorizeMerge,
+      incompleteReasons,
+      expectedReviewerCount: roles.length,
+      completedReviewerCount: okCount,
+      chairError: callError,
       consensus: String(parsed?.consensus || fallbackConsensus).slice(0, 200),
       tradeoff,
       steps:
@@ -640,6 +798,7 @@ class DualGateEngine {
 
       let chairRaw = '';
       let synthesis = null;
+      let chairError = null;
       try {
         chairRaw = await this.agentEngine.callProvider(
           leadProvider,
@@ -653,28 +812,46 @@ class DualGateEngine {
         if (controller.signal.aborted || /已中止/.test(err?.message || '')) {
           throw err;
         }
+        chairError = err?.message || '主裁判调用失败';
       }
 
       completedSteps = totalSteps;
-      emit('done', '把关完成，已生成决议卡');
 
-      const { verdict, verdictLabel, failedCount } = enforceVerdictInvariant({
-        reviewers: finalReviewers,
-        synthesis,
-        rawChairText: chairRaw,
-      });
+      const { verdict, verdictLabel, status, canAuthorizeMerge, incompleteReasons, okCount } =
+        enforceVerdictInvariant({
+          reviewers: finalReviewers,
+          expectedCount: assignments.length,
+          synthesis,
+          chairError,
+          rawChairText: chairRaw,
+        });
+
+      emit(
+        'done',
+        chairError
+          ? `把关未完成：主裁判失败（${chairError}）`
+          : status === 'incomplete'
+            ? `把关未完成：${incompleteReasons[0] || '证据不全'}`
+            : '把关完成，已生成决议卡',
+      );
 
       const rawTradeoff = String(
         synthesis?.tradeoff || '中间执行阶段由单一执行者落地，避免多方同时改动。',
       ).slice(0, 200);
       const tradeoff =
-        failedCount > 0
-          ? `${rawTradeoff}（注意：有 ${failedCount} 个席位未返回有效结果，不可视为完整通过）`.slice(0, 220)
+        incompleteReasons.length > 0
+          ? `${rawTradeoff}（未完整原因：${incompleteReasons.join('；')}）`.slice(0, 240)
           : rawTradeoff;
 
-      const fallbackConsensus = chairRaw
-        ? summarizePlainText(chairRaw, 2).join('；').slice(0, 200)
-        : '已完成多方评审，请核对上方各家意见并拍板。';
+      const fallbackConsensus = chairError
+        ? `主裁判汇总失败：${chairError}（把关未完成，请勿作为放行依据）`
+        : chairRaw
+          ? summarizePlainText(chairRaw, 2).join('；').slice(0, 200)
+          : '未能生成完整决议，请核对上方各家原始评审并重试。';
+
+      const targetHeadSha = String(
+        params?.targetHeadSha || params?.targetInboxItem?.headRefOid || '',
+      ).trim();
 
       const record = {
         id: runId,
@@ -687,6 +864,7 @@ class DualGateEngine {
         enableRound2,
         targetRepo: params?.targetRepo ? String(params.targetRepo) : '',
         targetInboxItem: params?.targetInboxItem || null,
+        targetHeadSha,
         topic,
         leadProviderName: leadTag.name,
         leadProviderKind: leadTag.kind,
@@ -695,6 +873,12 @@ class DualGateEngine {
         disputeChoice: null,
         verdict,
         verdictLabel,
+        status,
+        canAuthorizeMerge,
+        incompleteReasons,
+        expectedReviewerCount: assignments.length,
+        completedReviewerCount: okCount,
+        chairError,
         consensus: String(synthesis?.consensus || fallbackConsensus).slice(0, 200),
         tradeoff,
         steps:

@@ -22,6 +22,7 @@ function resolveUserDataDir() {
 const USER_DATA_DIR = resolveUserDataDir();
 const REPO_META_PATH = path.join(USER_DATA_DIR, 'repo-meta.json');
 const GATE_HISTORY_PATH = path.join(USER_DATA_DIR, 'gate-history.json');
+const AUDIT_LOG_PATH = path.join(USER_DATA_DIR, 'github-audit-log.jsonl');
 
 function readGateHistory() {
   try {
@@ -30,6 +31,26 @@ function readGateHistory() {
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
+  }
+}
+
+function readAuditLog(limit = 20, repoFilter = '') {
+  try {
+    const raw = fs.readFileSync(AUDIT_LOG_PATH, 'utf8');
+    const rows = raw
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const cleanRepo = String(repoFilter || '').trim().toLowerCase();
+    const filtered = cleanRepo
+      ? rows.filter((r) => String(r.repo || '').toLowerCase() === cleanRepo)
+      : rows;
+    return { count: filtered.length, items: filtered.slice(-limit).reverse() };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { count: 0, items: [] };
+    }
+    return { count: 0, items: [], readError: err?.message || '审计日志读取失败' };
   }
 }
 
@@ -53,6 +74,7 @@ async function bridgeJson(pathname, method = 'GET', body = undefined) {
     method,
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(10000),
   });
   const json = await res.json();
   if (!res.ok) {
@@ -120,6 +142,17 @@ const TOOLS = [
       type: 'object',
       properties: {
         limit: { type: 'number', description: 'Maximum number of decision records to return (default 5)' },
+        repo: { type: 'string', description: 'Optional repository name filter' },
+      },
+    },
+  },
+  {
+    name: 'workbench_get_audit_log',
+    description: 'Read reconcilable GitHub write audit records (PR merges, issue closes, rejections, created issues) from Creator Workbench.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum number of audit records to return (default 20)' },
         repo: { type: 'string', description: 'Optional repository name filter' },
       },
     },
@@ -192,6 +225,11 @@ async function executeTool(name, args = {}) {
     return { count: list.length, items: list.slice(0, limit) };
   }
 
+  if (name === 'workbench_get_audit_log') {
+    const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
+    return readAuditLog(limit, args.repo || '');
+  }
+
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -224,7 +262,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'creator-workbench-mcp', version: '1.2.0' },
+          serverInfo: { name: 'creator-workbench-mcp', version: '1.2.1' },
         },
       });
     } else if (msg.method === 'ping') {
@@ -257,3 +295,9 @@ rl.on('line', async (line) => {
     });
   }
 });
+
+rl.on('close', () => process.exit(0));
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('error', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGINT', () => process.exit(0));

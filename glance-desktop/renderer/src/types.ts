@@ -124,11 +124,13 @@ export interface InboxDetail {
   comments: Array<{ author: string; body: string; createdAt: string }>;
   labels: string[];
   headRefName: string;
+  headRefOid?: string;
   baseRefName: string;
   author: string;
   updatedAt: string;
   url: string;
   readmeSnippet: string;
+  warnings?: string[];
 }
 
 export interface ReviewCard {
@@ -243,6 +245,7 @@ export interface McpProbeResult {
 
 export interface McpConfigPublic {
   servers: McpServerConfig[];
+  readError?: string | null;
   detectedCandidates: McpCandidate[];
   outbound: {
     scriptPath: string;
@@ -257,6 +260,7 @@ export interface ModelConfigPublic {
   callsToday: number;
   lastPatrolAt: string | null;
   storagePath: string;
+  readError?: string | null;
   presets: Record<string, ProviderPreset>;
   providers: ModelProviderPublic[];
 }
@@ -297,6 +301,8 @@ export interface RepoContextData {
   readmeSnippet: string;
   rootFiles: Array<{ name: string; type: 'dir' | 'file' }>;
   recentCommits: Array<{ sha: string; message: string; date: string }>;
+  partial?: boolean;
+  warnings?: string[];
 }
 
 export interface GateReviewerOutput {
@@ -332,15 +338,29 @@ export interface GateRecord {
   mode: 'cross' | 'single';
   enableRound2: boolean;
   targetRepo: string;
-  targetInboxItem?: { repo: string; number: number; kind: 'pr' | 'issue'; url: string; title: string } | null;
+  targetInboxItem?: {
+    repo: string;
+    number: number;
+    kind: 'pr' | 'issue';
+    url: string;
+    title: string;
+    headRefOid?: string;
+  } | null;
+  targetHeadSha?: string;
   topic: string;
   leadProviderName: string;
   leadProviderKind: 'cli' | 'api';
   reviewers: GateReviewerOutput[];
   dispute: GateDispute | null;
   disputeChoice: 'a' | 'b' | 'hold' | null;
-  verdict: 'pass' | 'conditional' | 'block';
+  verdict: 'pass' | 'conditional' | 'block' | 'incomplete';
   verdictLabel: string;
+  status?: 'complete' | 'incomplete' | 'blocked';
+  canAuthorizeMerge?: boolean;
+  incompleteReasons?: string[];
+  expectedReviewerCount?: number;
+  completedReviewerCount?: number;
+  chairError?: string | null;
   consensus: string;
   tradeoff: string;
   steps: string[];
@@ -353,7 +373,15 @@ export interface GateRunParams {
   topic: string;
   contextText: string;
   targetRepo?: string;
-  targetInboxItem?: { repo: string; number: number; kind: 'pr' | 'issue'; url: string; title: string } | null;
+  targetInboxItem?: {
+    repo: string;
+    number: number;
+    kind: 'pr' | 'issue';
+    url: string;
+    title: string;
+    headRefOid?: string;
+  } | null;
+  targetHeadSha?: string;
   leadProviderId?: string;
   reviewerProviderIds?: string[];
   enableRound2: boolean;
@@ -372,6 +400,7 @@ export interface GateProgressEvent {
 export interface GateConfigPublic {
   packs: GateDomainPack[];
   history: GateRecord[];
+  readError?: string | null;
   activeRunId: string | null;
 }
 
@@ -381,7 +410,38 @@ export interface GatePrefillDraft {
   topic: string;
   contextText: string;
   targetRepo: string;
-  targetInboxItem?: { repo: string; number: number; kind: 'pr' | 'issue'; url: string; title: string } | null;
+  targetInboxItem?: {
+    repo: string;
+    number: number;
+    kind: 'pr' | 'issue';
+    url: string;
+    title: string;
+    headRefOid?: string;
+  } | null;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  action: string;
+  owner: string;
+  repo: string;
+  number: number | null;
+  kind: 'pr' | 'issue' | null;
+  headSha: string;
+  gateRecordId: string;
+  ok: boolean;
+  blocked: boolean;
+  url: string;
+  detail: string;
+  error: string | null;
+}
+
+export interface AuditLogResponse {
+  items: AuditLogEntry[];
+  totalCount: number;
+  readError: string | null;
+  logPath: string;
 }
 
 export interface WorkbenchAPI {
@@ -410,7 +470,14 @@ export interface WorkbenchAPI {
   getInbox: () => Promise<{ prCount: number; issueCount: number; totalCount: number; items: InboxItem[] }>;
   getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
   reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
-  approveInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; comment?: string }) => Promise<{ ok: boolean }>;
+  approveInboxItem: (params: {
+    repo: string;
+    number: number;
+    kind: 'pr' | 'issue';
+    comment?: string;
+    expectedHeadSha?: string;
+    gateRecordId?: string;
+  }) => Promise<{ ok: boolean; headSha?: string; url?: string }>;
   rejectInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; reason: string; closeItem?: boolean }) => Promise<{ ok: boolean }>;
   runPatrol: (deep?: boolean) => Promise<PatrolReport>;
   createGitHubIssue: (params: { repo: string; title: string; body: string }) => Promise<{ ok: boolean; url: string }>;
@@ -435,6 +502,7 @@ export interface WorkbenchAPI {
   abortGate: (runId?: string) => Promise<{ ok: boolean; abortedRunId?: string }>;
   saveGateDecision: (recordId: string, disputeChoice: 'a' | 'b' | 'hold' | null) => Promise<GateRecord[]>;
   deleteGateHistory: (recordId: string) => Promise<GateRecord[]>;
+  getAuditLog: (params?: { limit?: number; repo?: string }) => Promise<AuditLogResponse>;
   onGateProgress: (callback: (progress: GateProgressEvent) => void) => () => void;
 }
 

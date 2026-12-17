@@ -68,6 +68,7 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   saveGateDecision: (recordId, disputeChoice) =>
     ipcRenderer.invoke('workbench:save-gate-decision', { recordId, disputeChoice }),
   deleteGateHistory: (recordId) => ipcRenderer.invoke('workbench:delete-gate-history', recordId),
+  getAuditLog: (params) => ipcRenderer.invoke('workbench:get-audit-log', params),
   onGateProgress: (callback) => {
     const listener = (_event, progress) => callback(progress);
     ipcRenderer.on('workbench:gate-progress', listener);

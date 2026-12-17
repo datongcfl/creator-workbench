@@ -66,6 +66,7 @@ const VERDICT_VARIANT: Record<GateRecord['verdict'], 'success' | 'warning' | 'er
   pass: 'success',
   conditional: 'warning',
   block: 'error',
+  incomplete: 'warning',
 };
 
 export const GatePane: React.FC<GatePaneProps> = ({
@@ -233,6 +234,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
         kind: item.kind,
         url: item.url,
         title: item.title,
+        headRefOid: detail.headRefOid,
       });
       setTopic(`请交叉复核 ${item.repo} ${item.kind.toUpperCase()} #${item.number}「${item.title}」是否存在隐患或返工点`);
       setContextText(
@@ -356,6 +358,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
         contextText: contextText.trim(),
         targetRepo: domainPack === 'github' ? targetRepo : undefined,
         targetInboxItem: domainPack === 'github' ? boundInbox : null,
+        targetHeadSha: domainPack === 'github' ? boundInbox?.headRefOid : undefined,
         leadProviderId,
         reviewerProviderIds: reviewerIds,
         enableRound2,
@@ -570,6 +573,9 @@ export const GatePane: React.FC<GatePaneProps> = ({
                 <div className="wb-gate-note">
                   已装填：{repoContext.rootFiles.length} 个根目录项 · {repoContext.recentCommits.length} 条提交
                   {repoContext.readmeSnippet ? ' · README' : ''}
+                  {repoContext.warnings && repoContext.warnings.length > 0
+                    ? `（部分读取失败：${repoContext.warnings.join('；')}）`
+                    : ''}
                 </div>
               )}
             </>
@@ -804,9 +810,25 @@ export const GatePane: React.FC<GatePaneProps> = ({
             <Badge label={record.verdictLabel} variant={VERDICT_VARIANT[record.verdict]} />
             <Badge label={record.gateLabel} variant="neutral" />
             <Badge label={record.domainName} variant="neutral" />
+            {record.targetHeadSha && (
+              <Badge label={`提交 ${record.targetHeadSha.slice(0, 7)}`} variant="neutral" />
+            )}
           </div>
           <span className="wb-meta">主裁判：{record.leadProviderName}</span>
         </div>
+
+        {record.incompleteReasons && record.incompleteReasons.length > 0 && (
+          <Card padding={3} variant="default">
+            <div className="wb-gate-ctx-box">
+              <span className="wb-gate-label">未完成原因（当前不可作为放行/合并依据）</span>
+              <ul className="wb-risk-list">
+                {record.incompleteReasons.map((reason, rIdx) => (
+                  <li key={rIdx}>{reason}</li>
+                ))}
+              </ul>
+            </div>
+          </Card>
+        )}
 
         {/* 模型分歧争议区（仅真实存在分歧时显示琥珀色强提示与拍板按钮） */}
         {record.dispute && (
@@ -907,7 +929,10 @@ export const GatePane: React.FC<GatePaneProps> = ({
                 {record.gate === 'pre' ? '《准入决议卡》' : '《验收决议卡》'}
               </span>
             </div>
-            <Badge label="单一执行者可接单" variant="success" />
+            <Badge
+              label={record.canAuthorizeMerge ? '可授权合并 · 单一执行' : '不可作为合并许可'}
+              variant={record.canAuthorizeMerge ? 'success' : 'warning'}
+            />
           </div>
 
           <div className="wb-gate-body-text">
@@ -972,12 +997,14 @@ export const GatePane: React.FC<GatePaneProps> = ({
 
   const renderHistoryList = () => {
     const history = gateConfig?.history || [];
-    if (history.length === 0) return null;
+    const readError = gateConfig?.readError;
+    if (history.length === 0 && !readError) return null;
     return (
       <div className="wb-gate-history-box">
         <div className="wb-repo-head">
           <span className="wb-gate-label">历史把关记录 ({history.length})</span>
         </div>
+        {readError && <div className="wb-gate-note">{readError}</div>}
         <div className="wb-gate-history-list">
           {history.map((rec) => {
             const isActive = activeRecord?.id === rec.id;

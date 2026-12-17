@@ -1,5 +1,36 @@
 const { spawn, execFileSync } = require('child_process');
 
+function killProcessTree(child) {
+  if (!child) return;
+  try {
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  } catch {
+    // Ignore stream destroy error
+  }
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 3000,
+      });
+    }
+  } catch {
+    // Ignore taskkill error
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Ignore kill error
+    }
+  }
+}
+
 const KNOWN_MCP_COMMANDS = [
   {
     id: 'mcp-server-github',
@@ -123,10 +154,17 @@ function runMcpSession(serverConfig, actionFn, timeoutMs = 12000) {
       return;
     }
 
-    const child = spawn(command, args, {
+    const useShell = process.platform === 'win32';
+    const spawnCmd =
+      useShell && /\s/.test(command) && !command.startsWith('"') ? `"${command}"` : command;
+    const finalArgs = useShell
+      ? args.map((a) => (/\s/.test(a) && !a.startsWith('"') ? `"${a}"` : a))
+      : args;
+
+    const child = spawn(spawnCmd, finalArgs, {
       env: { ...process.env, ...extraEnv },
       windowsHide: true,
-      shell: process.platform === 'win32',
+      shell: useShell,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -143,10 +181,24 @@ function runMcpSession(serverConfig, actionFn, timeoutMs = 12000) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      for (const { rej } of pending.values()) {
+        try {
+          rej(err || new Error('MCP 会话已关闭'));
+        } catch {
+          // Ignore
+        }
+      }
+      pending.clear();
       try {
-        child.kill();
+        child.stdin?.end();
       } catch {
-        // Ignore cleanup errors
+        // Ignore
+      }
+      killProcessTree(child);
+      try {
+        child.unref();
+      } catch {
+        // Ignore
       }
       if (err) reject(err);
       else resolve(result);
@@ -229,10 +281,14 @@ async function probeMcpServer(serverConfig) {
   }
 }
 
-async function callMcpTool(serverConfig, toolName, toolArgs = {}) {
-  return runMcpSession(serverConfig, async ({ sendRequest }) => {
-    return sendRequest('tools/call', { name: toolName, arguments: toolArgs });
-  });
+async function callMcpTool(serverConfig, toolName, toolArgs = {}, timeoutMs = 12000) {
+  return runMcpSession(
+    serverConfig,
+    async ({ sendRequest }) => {
+      return sendRequest('tools/call', { name: toolName, arguments: toolArgs });
+    },
+    timeoutMs,
+  );
 }
 
 module.exports = {

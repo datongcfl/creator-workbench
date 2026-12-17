@@ -300,7 +300,7 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
           '--repo',
           slug,
           '--json',
-          'number,title,body,state,mergeable,additions,deletions,changedFiles,files,comments,url,headRefName,baseRefName,author,updatedAt',
+          'number,title,body,state,mergeable,additions,deletions,changedFiles,files,comments,url,headRefName,headRefOid,baseRefName,author,updatedAt',
         ])
       : runGhJson([
           'issue',
@@ -312,12 +312,16 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
           'number,title,body,state,comments,labels,url,author,updatedAt',
         ]);
 
+  const detailWarnings = [];
   const readmePromise = runGhJson(['api', `repos/${slug}/readme`])
     .then((res) => {
       if (!res?.content) return '';
       return Buffer.from(res.content, 'base64').toString('utf8').slice(0, 1600);
     })
-    .catch(() => '');
+    .catch((err) => {
+      detailWarnings.push(`README 读取失败：${err?.message || '无权限或不存在'}`);
+      return '';
+    });
 
   const [detail, readmeSnippet] = await Promise.all([detailPromise, readmePromise]);
   return {
@@ -348,11 +352,13 @@ async function loadInboxDetail(repoRaw, numRaw, kindRaw) {
       : [],
     labels: Array.isArray(detail.labels) ? detail.labels.map((l) => l.name) : [],
     headRefName: detail.headRefName || '',
+    headRefOid: detail.headRefOid || '',
     baseRefName: detail.baseRefName || '',
     author: detail.author?.login || owner,
     updatedAt: detail.updatedAt,
     url: detail.url,
     readmeSnippet,
+    warnings: detailWarnings,
   };
 }
 
@@ -362,12 +368,16 @@ async function loadRepoContext(repoRaw) {
   const slug = `${owner}/${repo}`;
 
   return getCached(`repo_ctx:${slug}`, async () => {
+    const warnings = [];
     const readmePromise = runGhJson(['api', `repos/${slug}/readme`])
       .then((res) => {
         if (!res?.content) return '';
         return Buffer.from(res.content, 'base64').toString('utf8').slice(0, 1600);
       })
-      .catch(() => '');
+      .catch((err) => {
+        warnings.push(`README 读取失败：${err?.message || '不存在或无权限'}`);
+        return '';
+      });
 
     const contentsPromise = runGhJson(['api', `repos/${slug}/contents`])
       .then((items) =>
@@ -378,7 +388,10 @@ async function loadRepoContext(repoRaw) {
             }))
           : [],
       )
-      .catch(() => []);
+      .catch((err) => {
+        warnings.push(`根目录读取失败：${err?.message || '空仓库或接口失败'}`);
+        return [];
+      });
 
     const commitsPromise = runGhJson(['api', `repos/${slug}/commits?per_page=5`])
       .then((items) =>
@@ -390,9 +403,15 @@ async function loadRepoContext(repoRaw) {
             }))
           : [],
       )
-      .catch(() => []);
+      .catch((err) => {
+        warnings.push(`最近提交读取失败：${err?.message || '无提交记录或接口失败'}`);
+        return [];
+      });
 
-    const reposPromise = loadAllRepos().catch(() => []);
+    const reposPromise = loadAllRepos().catch((err) => {
+      warnings.push(`仓库元信息读取失败：${err?.message || '接口异常'}`);
+      return [];
+    });
 
     const [readmeSnippet, rootFiles, recentCommits, allRepos] = await Promise.all([
       readmePromise,
@@ -412,17 +431,42 @@ async function loadRepoContext(repoRaw) {
       readmeSnippet,
       rootFiles,
       recentCommits,
+      partial: warnings.length > 0,
+      warnings,
     };
   });
 }
 
-async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment }) {
+async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment, expectedHeadSha }) {
   const owner = await resolveOwner();
   const repo = assertRepoName(repoRaw);
   const number = assertNumber(numRaw);
   const slug = `${owner}/${repo}`;
+  let headSha = '';
+  let targetUrl = `https://github.com/${slug}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`;
 
   if (kind === 'pr') {
+    const cleanExpected = String(expectedHeadSha || '').trim();
+    if (!cleanExpected) {
+      throw new Error('合并 PR 必须提供已审阅的提交 SHA（expectedHeadSha）');
+    }
+    const live = await runGhJson([
+      'pr',
+      'view',
+      String(number),
+      '--repo',
+      slug,
+      '--json',
+      'headRefOid,state,url',
+    ]);
+    headSha = String(live?.headRefOid || '').trim();
+    if (live?.url) targetUrl = live.url;
+    if (headSha !== cleanExpected) {
+      throw new Error(
+        `提交已变更（审阅时为 ${cleanExpected.slice(0, 7)}，当前远端为 ${headSha.slice(0, 7)}），已拒绝合并`,
+      );
+    }
+
     if (comment && String(comment).trim()) {
       await runGhRaw(['pr', 'comment', String(number), '--repo', slug, '--body', String(comment).trim()]);
     }
@@ -439,7 +483,7 @@ async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment }
   }
   cache.delete('inbox');
   cache.delete('repos');
-  return { ok: true };
+  return { ok: true, owner, repo, number, kind, headSha, url: targetUrl };
 }
 
 async function rejectInboxItem({ repo: repoRaw, number: numRaw, kind, reason, closeItem }) {
@@ -461,7 +505,15 @@ async function rejectInboxItem({ repo: repoRaw, number: numRaw, kind, reason, cl
     }
   }
   cache.delete('inbox');
-  return { ok: true };
+  return {
+    ok: true,
+    owner,
+    repo,
+    number,
+    kind,
+    closed: Boolean(closeItem),
+    url: `https://github.com/${slug}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+  };
 }
 
 async function buildPatrolReport() {

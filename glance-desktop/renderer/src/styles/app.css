@@ -792,6 +792,11 @@ body,
   flex-shrink: 0;
 }
 
+.wb-section-nav [role="radio"] {
+  padding-inline: 6px;
+  white-space: nowrap;
+}
+
 .wb-section-body {
   flex: 1;
   min-height: 0;
@@ -1067,6 +1072,110 @@ body,
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.wb-gate-dispute-card.is-dispute {
+  border: 1.5px solid #d97706;
+  background: rgba(217, 119, 6, 0.08);
+}
+
+.wb-gate-dispute-card.is-info {
+  border: 1px solid var(--color-border-emphasized);
+  background: var(--color-background-surface);
+}
+
+.wb-gate-role-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.wb-gate-role-card {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-body);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wb-gate-role-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-gate-role-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+}
+
+.wb-gate-role-model {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.wb-gate-role-cost {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.wb-gate-submit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wb-gate-submit-row > :first-child {
+  flex: 1;
+}
+
+.wb-gate-rev-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-gate-rev-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.wb-gate-rev-source {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.wb-gate-rev-stance {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.wb-gate-concern {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  white-space: normal;
+  word-break: break-word;
+  padding-top: 2px;
 }
 
 .wb-gate-dispute-title {

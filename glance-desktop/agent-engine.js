@@ -418,8 +418,8 @@ class AgentEngine {
         settled = true;
         killProcessTree(child);
         cleanup();
-        reject(new Error('本机 CLI 执行超时 (45s)'));
-      }, 45000);
+        reject(new Error('本机 CLI 执行超时 (90s)'));
+      }, 90000);
 
       child.stdout.on('data', (d) => {
         stdout += d.toString('utf8');

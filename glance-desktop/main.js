@@ -944,7 +944,23 @@ async function runSmokeTest(shotDirArg) {
   const gatePaneRendered = await mainWindow.webContents.executeJavaScript(
     `Boolean(document.querySelector('.wb-gate-pane'))`,
   );
+  const navClippedTabs = await mainWindow.webContents.executeJavaScript(`
+    Array.from(document.querySelectorAll('.wb-section-nav [role="radio"]'))
+      .filter(el => el.scrollWidth > el.clientWidth + 2)
+      .map(el => el.textContent)
+  `);
   await captureDesktopRegion(bounds, path.join(shotDir, '04-gate-split.png'));
+
+  // 4b. Verify Light mode parity on "把关" tab
+  prefs.colorMode = 'light';
+  applyColorMode();
+  pushState();
+  await sleep(700);
+  await captureDesktopRegion(bounds, path.join(shotDir, '04-gate-split-light.png'));
+  prefs.colorMode = 'dark';
+  applyColorMode();
+  pushState();
+  await sleep(400);
 
   // 5. Switch to overview mode while on "把关" tab -> verify wide 2-column layout -> capture
   prefs.mode = 'overview';
@@ -966,6 +982,7 @@ async function runSmokeTest(shotDirArg) {
     reviewCardVisible: inboxStats.reviewCardVisible,
     gatePaneRendered,
     gateOverviewRendered,
+    navClippedTabs,
     githubLoaded: githubView.webContents.getURL().startsWith('https://github.com/'),
     rendererConsoleErrors: rendererConsoleErrors.length,
     errors: rendererConsoleErrors,
@@ -980,6 +997,7 @@ async function runSmokeTest(shotDirArg) {
     report.mcpToolsCount !== 7 ||
     !report.gatePaneRendered ||
     !report.gateOverviewRendered ||
+    report.navClippedTabs.length > 0 ||
     report.rendererConsoleErrors > 0
   ) {
     process.exitCode = 1;

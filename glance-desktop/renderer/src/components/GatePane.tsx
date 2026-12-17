@@ -91,6 +91,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
 
   const [topic, setTopic] = useState('');
   const [contextText, setContextText] = useState('');
+  const [contextExpanded, setContextExpanded] = useState(false);
 
   const [leadProviderId, setLeadProviderId] = useState('');
   const [reviewerIds, setReviewerIds] = useState<string[]>([]);
@@ -101,6 +102,10 @@ export const GatePane: React.FC<GatePaneProps> = ({
   const [creatingIssue, setCreatingIssue] = useState(false);
 
   const providers = useMemo(() => modelConfig?.providers || [], [modelConfig]);
+
+  useEffect(() => {
+    setContextExpanded(domainPack !== 'github');
+  }, [domainPack]);
 
   // Load gate config & inbox items
   useEffect(() => {
@@ -254,6 +259,66 @@ export const GatePane: React.FC<GatePaneProps> = ({
     () => gateConfig?.packs.find((p) => p.id === domainPack) || gateConfig?.packs[0],
     [domainPack, gateConfig],
   );
+
+  const previewLineup = useMemo(() => {
+    const roles = activePack?.roles || ['架构守门员', '红队挑刺官', '工程实用官'];
+    const chairRole = activePack?.chairRole || '主 Agent 裁判';
+    const lead = providers.find((p) => p.id === leadProviderId) || providers[0] || null;
+    if (!lead) {
+      return [
+        ...roles.map((role) => ({ role, providerName: '待接入', costLabel: '未配置' })),
+        { role: chairRole, providerName: '待接入', costLabel: '未配置' },
+      ];
+    }
+
+    if (engineMode === 'single') {
+      return [
+        ...roles.map((role) => ({
+          role,
+          providerName: lead.name,
+          costLabel: '单引擎分饰角色',
+        })),
+        {
+          role: chairRole,
+          providerName: lead.name,
+          costLabel: lead.kind === 'cli' ? '本机 CLI · 0 额外费' : '云端 API',
+        },
+      ];
+    }
+
+    const picked = reviewerIds
+      .map((id) => providers.find((p) => p.id === id))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const pool = [...picked];
+    for (const p of providers) {
+      if (!pool.some((x) => x.id === p.id)) pool.push(p);
+    }
+    const diversePool = [
+      ...pool.filter((p) => p.id !== lead.id),
+      ...pool.filter((p) => p.id === lead.id),
+    ];
+
+    return [
+      ...roles.map((role, idx) => {
+        const assigned = diversePool[idx % diversePool.length] || lead;
+        return {
+          role,
+          providerName: assigned.name,
+          costLabel:
+            diversePool.length === 1
+              ? '单引擎分饰角色'
+              : assigned.kind === 'cli'
+                ? '本机 CLI · 0 额外费'
+                : '云端 API',
+        };
+      }),
+      {
+        role: chairRole,
+        providerName: lead.name,
+        costLabel: lead.kind === 'cli' ? '本机 CLI · 0 额外费' : '云端 API',
+      },
+    ];
+  }, [activePack, engineMode, leadProviderId, providers, reviewerIds]);
 
   const estimatedCalls = enableRound2 ? 5 : 4;
 
@@ -440,7 +505,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
         <SegmentedControlItem value="post" label="后门 · 交付复核" />
       </SegmentedControl>
 
-      {/* 上下文装填区 */}
+      {/* 上下文装填区（默认折叠为一行摘要，按需展开查看/编辑） */}
       <Card padding={3} variant="default">
         <div className="wb-gate-ctx-box">
           <div className="wb-repo-head">
@@ -451,16 +516,26 @@ export const GatePane: React.FC<GatePaneProps> = ({
                   : '绑定 PR / Issue 交付件'
                 : '粘贴待把关材料'}
             </span>
-            {domainPack === 'github' && gate === 'pre' && (
-              <Button
-                label="拉取上下文"
-                variant="ghost"
-                size="sm"
-                icon={<RefreshCw size={12} />}
-                isLoading={loadingContext}
-                onClick={() => fetchRepoCtx(targetRepo, false)}
-              />
-            )}
+            <div className="wb-card-actions">
+              {domainPack === 'github' && gate === 'pre' && (
+                <Button
+                  label="拉取"
+                  variant="ghost"
+                  size="sm"
+                  icon={<RefreshCw size={12} />}
+                  isLoading={loadingContext}
+                  onClick={() => fetchRepoCtx(targetRepo, false)}
+                />
+              )}
+              {domainPack === 'github' && (
+                <Button
+                  label={contextExpanded ? '收起文本' : '查看/编辑'}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setContextExpanded((v) => !v)}
+                />
+              )}
+            </div>
           </div>
 
           {domainPack === 'github' && gate === 'pre' && (
@@ -480,7 +555,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
                 ))}
               </select>
               {repoContext && (
-                <div className="wb-meta">
+                <div className="wb-gate-note">
                   已装填：{repoContext.rootFiles.length} 个根目录项 · {repoContext.recentCommits.length} 条提交
                   {repoContext.readmeSnippet ? ' · README' : ''}
                 </div>
@@ -497,7 +572,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
                   if (e.target.value) handleSelectInboxForPost(e.target.value);
                 }}
               >
-                <option value="">选择待复核的 PR / Issue（或下方直接粘贴改动）</option>
+                <option value="">选择待复核的 PR / Issue（或展开粘贴改动）</option>
                 {inboxItems.map((it) => (
                   <option key={it.id} value={it.id}>
                     [{it.kind.toUpperCase()}] {it.repo} #{it.number} · {it.title}
@@ -505,26 +580,28 @@ export const GatePane: React.FC<GatePaneProps> = ({
                 ))}
               </select>
               {boundInbox && (
-                <div className="wb-meta">
+                <div className="wb-gate-note">
                   已绑定：{boundInbox.repo} #{boundInbox.number}（{boundInbox.title}）
                 </div>
               )}
             </>
           )}
 
-          <textarea
-            className="wb-gate-textarea"
-            rows={3}
-            value={contextText}
-            onChange={(e) => setContextText(e.target.value)}
-            placeholder={
-              domainPack === 'github'
-                ? '自动装填的仓库结构、提交或 PR Diff（也可手动补充）'
-                : domainPack === 'video'
-                  ? '粘贴口播稿、分镜 JSON、时长目标或成片自检记录…'
-                  : '粘贴产品定位、结构材质、BOM 成本清单或打样反馈…'
-            }
-          />
+          {(contextExpanded || domainPack !== 'github') && (
+            <textarea
+              className="wb-gate-textarea"
+              rows={3}
+              value={contextText}
+              onChange={(e) => setContextText(e.target.value)}
+              placeholder={
+                domainPack === 'github'
+                  ? '自动装填的仓库结构、提交或 PR Diff（也可手动补充）'
+                  : domainPack === 'video'
+                    ? '粘贴口播稿、分镜 JSON、时长目标或成片自检记录…'
+                    : '粘贴产品定位、结构材质、BOM 成本清单或打样反馈…'
+              }
+            />
+          )}
         </div>
       </Card>
 
@@ -567,7 +644,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
             <SegmentedControlItem value="single" label="单引擎分饰多角" />
           </SegmentedControl>
 
-          {engineMode === 'cross' && (
+          {engineMode === 'cross' && providers.length > 1 && (
             <div className="wb-gate-reviewer-chips">
               {providers.map((p) => {
                 const selected = reviewerIds.includes(p.id);
@@ -588,6 +665,19 @@ export const GatePane: React.FC<GatePaneProps> = ({
             </div>
           )}
 
+          {/* 2×2 角色席位矩阵 */}
+          <div className="wb-gate-role-grid">
+            {previewLineup.map((item) => (
+              <div key={item.role} className="wb-gate-role-card">
+                <div className="wb-gate-role-top">
+                  <span className="wb-gate-role-name">{item.role}</span>
+                  <span className="wb-gate-role-model">{item.providerName}</span>
+                </div>
+                <span className="wb-gate-role-cost">{item.costLabel}</span>
+              </div>
+            ))}
+          </div>
+
           <label className="wb-gate-toggle-row">
             <input
               type="checkbox"
@@ -599,7 +689,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
         </div>
       </Card>
 
-      {/* 议题输入与触发 */}
+      {/* 议题输入与全宽发起按钮 */}
       <div className="wb-gate-ctx-box">
         <textarea
           className="wb-gate-textarea"
@@ -612,7 +702,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
               : '输入这次交付想重点核查的风险点…'
           }
         />
-        <div className="wb-card-actions">
+        <div className="wb-gate-submit-row">
           <Button
             label={running ? '正在交叉把关…' : gate === 'pre' ? '发起前门把关' : '发起后门复核'}
             variant="primary"
@@ -691,9 +781,9 @@ export const GatePane: React.FC<GatePaneProps> = ({
           <span className="wb-meta">主裁判：{record.leadProviderName}</span>
         </div>
 
-        {/* 模型分歧争议区 */}
+        {/* 模型分歧争议区（仅真实存在分歧时显示琥珀色强提示与拍板按钮） */}
         {record.dispute && (
-          <div className="wb-gate-dispute-card">
+          <div className={`wb-gate-dispute-card ${record.dispute.hasDispute ? 'is-dispute' : 'is-info'}`}>
             <div className="wb-repo-head">
               <div className="wb-repo-badges">
                 <AlertTriangle size={14} />
@@ -701,7 +791,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
                   {record.dispute.hasDispute ? '模型分歧争议区（请拍板）' : '交叉复核提示'}
                 </span>
               </div>
-              {record.disputeChoice && (
+              {record.dispute.hasDispute && record.disputeChoice && (
                 <Badge
                   label={
                     record.disputeChoice === 'a'
@@ -725,45 +815,49 @@ export const GatePane: React.FC<GatePaneProps> = ({
                 <div className="wb-gate-side-body">{record.dispute.sideB}</div>
               </div>
             </div>
-            <div className="wb-card-actions">
-              <Button
-                label="采纳甲方观点"
-                variant={record.disputeChoice === 'a' ? 'primary' : 'secondary'}
-                size="sm"
-                onClick={() => handleChooseDispute('a')}
-              />
-              <Button
-                label="采纳红队观点"
-                variant={record.disputeChoice === 'b' ? 'primary' : 'secondary'}
-                size="sm"
-                onClick={() => handleChooseDispute('b')}
-              />
-              <Button
-                label="暂缓待定"
-                variant={record.disputeChoice === 'hold' ? 'primary' : 'ghost'}
-                size="sm"
-                onClick={() => handleChooseDispute('hold')}
-              />
-            </div>
+            {record.dispute.hasDispute && (
+              <div className="wb-card-actions" style={{ flexWrap: 'wrap' }}>
+                <Button
+                  label="采纳甲方观点"
+                  variant={record.disputeChoice === 'a' ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => handleChooseDispute('a')}
+                />
+                <Button
+                  label="采纳红队观点"
+                  variant={record.disputeChoice === 'b' ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => handleChooseDispute('b')}
+                />
+                <Button
+                  label="暂缓待定"
+                  variant={record.disputeChoice === 'hold' ? 'primary' : 'ghost'}
+                  size="sm"
+                  onClick={() => handleChooseDispute('hold')}
+                />
+              </div>
+            )}
           </div>
         )}
 
         {/* 各席位原始意见 */}
-        <div className="wb-meta">第 1 轮 · 独立评审原话（工作台直出，主 Agent 不可隐瞒）</div>
+        <div className="wb-gate-note">第 1 轮 · 独立评审原话（工作台直出，主 Agent 不可隐瞒）</div>
         {record.reviewers.map((rev, idx) => (
           <Card key={idx} padding={3} variant="default">
             <div className="wb-gate-ctx-box">
-              <div className="wb-repo-head">
-                <div className="wb-repo-badges">
+              <div className="wb-gate-rev-head">
+                <div className="wb-gate-rev-meta">
                   <Badge label={rev.role} variant="neutral" />
-                  <span className="wb-meta">
+                  <span className="wb-gate-rev-source">
                     {rev.providerName} · {rev.costLabel}
                   </span>
                 </div>
-                <Badge
-                  label={STANCE_LABEL[rev.stance]}
-                  variant={STANCE_VARIANT[rev.stance]}
-                />
+                <div className="wb-gate-rev-stance">
+                  <Badge
+                    label={STANCE_LABEL[rev.stance]}
+                    variant={STANCE_VARIANT[rev.stance]}
+                  />
+                </div>
               </div>
               <ul className="wb-risk-list">
                 {rev.bullets.map((b, bIdx) => (
@@ -771,7 +865,7 @@ export const GatePane: React.FC<GatePaneProps> = ({
                 ))}
               </ul>
               {rev.keyConcern && (
-                <div className="wb-meta">最担心：{rev.keyConcern}</div>
+                <div className="wb-gate-concern">最担心：{rev.keyConcern}</div>
               )}
             </div>
           </Card>

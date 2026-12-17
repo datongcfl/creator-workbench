@@ -258,7 +258,7 @@ export const App: React.FC = () => {
         <SegmentedControlItem value="repos" label="仓库" />
         <SegmentedControlItem
           value="inbox"
-          label={inboxCount > 0 ? `审片 (${inboxCount})` : '审片'}
+          label={inboxCount > 0 ? `审片${inboxCount}` : '审片'}
         />
         <SegmentedControlItem value="patrol" label="巡检" />
         <SegmentedControlItem value="gate" label="把关" />

@@ -431,11 +431,32 @@ class DualGateEngine {
       completedSteps = totalSteps;
       emit('done', '把关完成，已生成决议卡');
 
-      const verdict = ['pass', 'conditional', 'block'].includes(synthesis?.verdict)
+      const failedCount = finalReviewers.filter((r) => !r.ok).length;
+      const rejectCount = finalReviewers.filter((r) => r.stance === 'reject').length;
+
+      let verdict = ['pass', 'conditional', 'block'].includes(synthesis?.verdict)
         ? synthesis.verdict
-        : dispute?.hasDispute
-          ? 'conditional'
-          : 'pass';
+        : 'conditional';
+      let verdictLabel = String(
+        synthesis?.verdictLabel ||
+          (verdict === 'pass' ? '放行' : verdict === 'block' ? '建议打回' : '有条件放行'),
+      ).slice(0, 24);
+
+      if (rejectCount > 0 && verdict === 'pass') {
+        verdict = 'block';
+        verdictLabel = '存在反对意见 · 需修改';
+      } else if ((failedCount > 0 || !synthesis) && verdict === 'pass') {
+        verdict = 'conditional';
+        verdictLabel = '审查未完整 · 需复核';
+      }
+
+      const rawTradeoff = String(
+        synthesis?.tradeoff || '中间执行阶段由单一执行者落地，避免多方同时改动。',
+      ).slice(0, 200);
+      const tradeoff =
+        failedCount > 0
+          ? `${rawTradeoff}（注意：有 ${failedCount} 个席位未返回有效结果，不可视为完整通过）`.slice(0, 220)
+          : rawTradeoff;
 
       const record = {
         id: runId,
@@ -455,12 +476,9 @@ class DualGateEngine {
         dispute,
         disputeChoice: null,
         verdict,
-        verdictLabel: String(
-          synthesis?.verdictLabel ||
-            (verdict === 'pass' ? '放行' : verdict === 'block' ? '建议打回' : '有条件放行'),
-        ).slice(0, 24),
+        verdictLabel,
         consensus: String(synthesis?.consensus || '已完成多方评审，请核对上方各家意见并拍板。').slice(0, 200),
-        tradeoff: String(synthesis?.tradeoff || '中间执行阶段由单一执行者落地，避免多方同时改动。').slice(0, 200),
+        tradeoff,
         steps:
           Array.isArray(synthesis?.steps) && synthesis.steps.length > 0
             ? synthesis.steps.map((s) => String(s).slice(0, 140)).slice(0, 4)

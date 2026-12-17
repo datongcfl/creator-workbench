@@ -15,6 +15,7 @@ branding:
   hide-footer: true
 
 theme:
+  disable-picker: true
   background-color: 240 8 9
   primary-color: 43 50 70
   positive-color: 148 48 52
@@ -33,19 +34,19 @@ pages:
             template: |
               <div class="flex justify-between text-center">
                 <div>
-                  <div class="color-highlight size-h3">{{ .JSON.Int "totalRepos" }}</div>
+                  <div class="color-highlight zh-kpi-num">{{ .JSON.Int "totalRepos" }}</div>
                   <div class="size-h6">全部仓库</div>
                 </div>
                 <div>
-                  <div class="color-positive size-h3">{{ .JSON.Int "publicCount" }}</div>
+                  <div class="color-positive zh-kpi-num">{{ .JSON.Int "publicCount" }}</div>
                   <div class="size-h6">公开</div>
                 </div>
                 <div>
-                  <div class="color-primary size-h3">{{ .JSON.Int "privateCount" }}</div>
+                  <div class="color-primary zh-kpi-num">{{ .JSON.Int "privateCount" }}</div>
                   <div class="size-h6">私有</div>
                 </div>
                 <div>
-                  <div class="color-highlight size-h3">{{ .JSON.Int "recentStarsCount" }}+</div>
+                  <div class="color-highlight zh-kpi-num">{{ .JSON.Int "recentStarsCount" }}+</div>
                   <div class="size-h6">近期星标</div>
                 </div>
               </div>

@@ -1,18 +1,50 @@
-/* 仅注入开源中文字体栈与极轻量标签样式，100% 保留 Glance 原版布局、字号与色彩体系 */
+/* 保留 Glance 原版色彩与布局体系，针对中文阅读拉出清晰的四级字号阶梯 */
 :root {
   --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --font-size-h1: 2.0rem;
+  --font-size-h2: 1.8rem;
+  --font-size-h3: 1.6rem;
+  --font-size-h4: 1.6rem;
+  --font-size-base: 1.4rem;
+  --font-size-h5: 1.4rem;
+  --font-size-h6: 1.2rem;
 }
 
 body {
   font-family: var(--font-sans);
 }
 
+.zh-kpi-num {
+  font-size: 2.4rem;
+  font-weight: 600;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+a.size-h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.color-paragraph.size-h5 {
+  line-height: 1.55;
+}
+
+.widget-header-title {
+  font-size: 1.3rem;
+  letter-spacing: 0.04em;
+}
+
 .zh-badge {
   display: inline-block;
-  padding: 0 5px;
-  border-radius: 3px;
-  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 1.2rem;
+  line-height: 1.4;
   border: 1px solid var(--color-widget-content-border);
-  color: var(--color-text-subdue);
+  color: var(--color-text-base);
 }

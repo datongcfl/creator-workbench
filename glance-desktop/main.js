@@ -9,7 +9,7 @@ const BRIDGE_URL = 'http://127.0.0.1:4782/api/summary';
 const GITHUB_HOME = 'https://github.com/datongcfl';
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 
-const TOP_BAR_HEIGHT = 38;
+const TOP_BAR_HEIGHT = 42;
 const SPLITTER_WIDTH = 6;
 
 const GITHUB_HOSTS = new Set([
@@ -350,7 +350,9 @@ function createWindow() {
   });
 
   layoutViews();
-  glanceView.webContents.loadURL(GLANCE_URL);
+  glanceView.webContents.session.clearCache().catch(() => {}).finally(() => {
+    glanceView.webContents.loadURL(GLANCE_URL);
+  });
   githubView.webContents.loadURL(GITHUB_HOME);
   pushState();
 }

@@ -1,15 +1,15 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, nativeTheme, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { spawn, execFile } = require('child_process');
 
-const GLANCE_URL = 'http://127.0.0.1:8080/';
 const BRIDGE_URL = 'http://127.0.0.1:4782/api/summary';
 const GITHUB_HOME = 'https://github.com/datongcfl';
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
+const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
-const TOP_BAR_HEIGHT = 42;
+const TOP_BAR_HEIGHT = 48;
 const SPLITTER_WIDTH = 6;
 
 const GITHUB_HOSTS = new Set([
@@ -27,20 +27,22 @@ const OAUTH_POPUP_HOSTS = new Set([
 
 const spawnedChildren = [];
 let mainWindow = null;
-let glanceView = null;
 let githubView = null;
 
 let prefs = {
   mode: 'split',
-  splitWidth: 440,
+  splitWidth: 460,
 };
 
 let githubLoading = false;
-const toolbarConsoleErrors = [];
-const glanceConsoleErrors = [];
+const rendererConsoleErrors = [];
 
 function getPrefsPath() {
   return path.join(app.getPath('userData'), 'workbench-prefs.json');
+}
+
+function getRepoMetaPath() {
+  return path.join(app.getPath('userData'), 'repo-meta.json');
 }
 
 function loadPrefs() {
@@ -66,6 +68,20 @@ function savePrefs() {
   }
 }
 
+function loadRepoMeta() {
+  try {
+    const raw = fs.readFileSync(getRepoMetaPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRepoMetaMap(map) {
+  fs.writeFileSync(getRepoMetaPath(), JSON.stringify(map, null, 2), 'utf8');
+}
+
 function checkHttpOk(urlString, timeoutMs = 1200) {
   return new Promise((resolve) => {
     const req = http.get(urlString, { timeout: timeoutMs }, (res) => {
@@ -84,7 +100,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function ensureLocalServices() {
+async function ensureBridgeService() {
   const bridgeUp = await checkHttpOk(BRIDGE_URL);
   if (!bridgeUp) {
     const bridgeScript = path.join(GLANCE_DIR, 'github-bridge.mjs');
@@ -97,21 +113,9 @@ async function ensureLocalServices() {
     spawnedChildren.push(child);
   }
 
-  const glanceUp = await checkHttpOk(GLANCE_URL);
-  if (!glanceUp) {
-    const glanceExe = path.join(GLANCE_DIR, 'bin', 'glance.exe');
-    const child = spawn(glanceExe, ['--config', 'glance.yml'], {
-      cwd: GLANCE_DIR,
-      windowsHide: true,
-      stdio: 'ignore',
-      detached: false,
-    });
-    spawnedChildren.push(child);
-  }
-
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 12000;
   while (Date.now() < deadline) {
-    if (await checkHttpOk(GLANCE_URL)) {
+    if (await checkHttpOk(BRIDGE_URL)) {
       return;
     }
     await sleep(250);
@@ -141,28 +145,23 @@ function isOAuthPopupUrl(rawUrl) {
 }
 
 function clampSplitWidth(requested, contentWidth) {
-  const maxW = Math.max(340, Math.min(640, Math.floor(contentWidth * 0.52)));
-  return Math.max(340, Math.min(maxW, Math.round(requested)));
+  const maxW = Math.max(380, Math.min(680, Math.floor(contentWidth * 0.52)));
+  return Math.max(380, Math.min(maxW, Math.round(requested)));
 }
 
 function layoutViews() {
-  if (!mainWindow || mainWindow.isDestroyed() || !glanceView || !githubView) return;
+  if (!mainWindow || mainWindow.isDestroyed() || !githubView) return;
   const [w, h] = mainWindow.getContentSize();
   const bodyH = Math.max(0, h - TOP_BAR_HEIGHT);
 
   if (prefs.mode === 'overview') {
-    glanceView.setVisible(true);
-    glanceView.setBounds({ x: 0, y: TOP_BAR_HEIGHT, width: w, height: bodyH });
     githubView.setVisible(false);
   } else if (prefs.mode === 'github') {
-    glanceView.setVisible(false);
     githubView.setVisible(true);
     githubView.setBounds({ x: 0, y: TOP_BAR_HEIGHT, width: w, height: bodyH });
   } else {
     const sw = clampSplitWidth(prefs.splitWidth, w);
     prefs.splitWidth = sw;
-    glanceView.setVisible(true);
-    glanceView.setBounds({ x: 0, y: TOP_BAR_HEIGHT, width: sw, height: bodyH });
     githubView.setVisible(true);
     const rightX = sw + SPLITTER_WIDTH;
     githubView.setBounds({
@@ -222,6 +221,18 @@ function attachShortcuts(wc) {
         savePrefs();
         layoutViews();
         pushState();
+      } else if (input.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (prefs.mode === 'github') {
+          prefs.mode = 'split';
+          savePrefs();
+          layoutViews();
+          pushState();
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.focus();
+          mainWindow.webContents.send('workbench:focus-search');
+        }
       }
     } else if (input.alt && !input.control && !input.shift) {
       if (input.key === 'ArrowLeft' && githubView && githubView.webContents.navigationHistory.canGoBack()) {
@@ -241,7 +252,7 @@ function createWindow() {
     height: 920,
     minWidth: 1024,
     minHeight: 680,
-    backgroundColor: '#151518',
+    backgroundColor: '#111113',
     autoHideMenuBar: true,
     title: 'GitHub 工作台',
     webPreferences: {
@@ -252,43 +263,10 @@ function createWindow() {
   });
 
   mainWindow.webContents.on('console-message', (_ev, level, message) => {
-    if (level >= 3) toolbarConsoleErrors.push(message);
+    if (level >= 3) rendererConsoleErrors.push(message);
   });
 
-  mainWindow.loadFile(path.join(__dirname, 'toolbar.html'));
-
-  glanceView = new WebContentsView({
-    webPreferences: {
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-  glanceView.setBackgroundColor('#151518');
-
-  glanceView.webContents.on('console-message', (_ev, level, message) => {
-    if (level >= 3) glanceConsoleErrors.push(message);
-  });
-
-  glanceView.webContents.setWindowOpenHandler(({ url }) => {
-    if (isGitHubUrl(url)) {
-      openInGitHub(url);
-    } else {
-      shell.openExternal(url);
-    }
-    return { action: 'deny' };
-  });
-
-  glanceView.webContents.on('will-navigate', (event, url) => {
-    if (url.startsWith('http://127.0.0.1:8080') || url.startsWith('http://localhost:8080')) {
-      return;
-    }
-    event.preventDefault();
-    if (isGitHubUrl(url)) {
-      openInGitHub(url);
-    } else {
-      shell.openExternal(url);
-    }
-  });
+  mainWindow.loadFile(RENDERER_INDEX);
 
   githubView = new WebContentsView({
     webPreferences: {
@@ -329,11 +307,9 @@ function createWindow() {
   githubView.webContents.on('did-navigate-in-page', pushState);
   githubView.webContents.on('page-title-updated', pushState);
 
-  mainWindow.contentView.addChildView(glanceView);
   mainWindow.contentView.addChildView(githubView);
 
   attachShortcuts(mainWindow.webContents);
-  attachShortcuts(glanceView.webContents);
   attachShortcuts(githubView.webContents);
 
   mainWindow.on('resize', () => {
@@ -350,9 +326,6 @@ function createWindow() {
   });
 
   layoutViews();
-  glanceView.webContents.session.clearCache().catch(() => {}).finally(() => {
-    glanceView.webContents.loadURL(GLANCE_URL);
-  });
   githubView.webContents.loadURL(GITHUB_HOME);
   pushState();
 }
@@ -408,6 +381,52 @@ function registerIpc() {
 
   ipcMain.on('workbench:request-state', () => {
     pushState();
+  });
+
+  ipcMain.handle('workbench:get-repo-meta', () => {
+    return loadRepoMeta();
+  });
+
+  ipcMain.handle('workbench:save-repo-meta', (_ev, repoKey, nextMeta) => {
+    const map = loadRepoMeta();
+    if (!nextMeta || (!nextMeta.note && !nextMeta.localPath && !nextMeta.status)) {
+      delete map[repoKey];
+    } else {
+      map[repoKey] = nextMeta;
+    }
+    saveRepoMetaMap(map);
+    return map;
+  });
+
+  ipcMain.handle('workbench:pick-folder', async (_ev, defaultPath) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择本地项目文件夹',
+      defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : 'D:\\',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('workbench:open-folder', async (_ev, folderPath) => {
+    if (typeof folderPath !== 'string' || !folderPath) return 'Invalid path';
+    return shell.openPath(folderPath);
+  });
+
+  ipcMain.handle('workbench:open-vscode', async (_ev, folderPath) => {
+    if (typeof folderPath !== 'string' || !folderPath) return false;
+    try {
+      const child = spawn('cmd.exe', ['/c', 'code', folderPath], {
+        windowsHide: true,
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return true;
+    } catch {
+      return false;
+    }
   });
 }
 
@@ -476,14 +495,23 @@ async function runSmokeTest(shotDirArg) {
   fs.mkdirSync(shotDir, { recursive: true });
 
   prefs.mode = 'split';
-  prefs.splitWidth = 440;
+  prefs.splitWidth = 460;
   layoutViews();
   pushState();
 
   await Promise.all([
-    waitForFinishLoad(glanceView.webContents),
+    waitForFinishLoad(mainWindow.webContents),
     waitForFinishLoad(githubView.webContents),
   ]);
+
+  // Wait until Astryx repo cards render from bridge API
+  for (let i = 0; i < 40; i++) {
+    const count = await mainWindow.webContents.executeJavaScript(
+      `document.querySelectorAll('.wb-repo-card').length`,
+    );
+    if (count > 0) break;
+    await sleep(250);
+  }
   await sleep(1500);
 
   mainWindow.show();
@@ -491,71 +519,106 @@ async function runSmokeTest(shotDirArg) {
   await sleep(300);
 
   const bounds = mainWindow.getBounds();
-  fs.writeFileSync(path.join(shotDir, 'bounds.json'), JSON.stringify(bounds, null, 2), 'utf8');
-
-  const [toolbarImg, glanceImg, githubImg] = await Promise.all([
-    mainWindow.webContents.capturePage(),
-    glanceView.webContents.capturePage(),
-    githubView.webContents.capturePage(),
-  ]);
-  fs.writeFileSync(path.join(shotDir, 'toolbar-view.png'), toolbarImg.toPNG());
-  fs.writeFileSync(path.join(shotDir, 'glance-view.png'), glanceImg.toPNG());
-  fs.writeFileSync(path.join(shotDir, 'github-view.png'), githubImg.toPNG());
-
   await captureDesktopRegion(bounds, path.join(shotDir, '01-split-initial.png'));
 
-  const targetHref = await glanceView.webContents.executeJavaScript(`
-    (() => {
-      const links = Array.from(document.querySelectorAll('a[href*="github.com/datongcfl/"]'));
-      const preferred = links.find(a => a.href.includes('/toolbox')) || links[0];
-      if (!preferred) return null;
-      const href = preferred.href;
-      preferred.click();
-      return href;
-    })();
+  const initialStats = await mainWindow.webContents.executeJavaScript(`
+    (() => ({
+      repoCount: document.querySelectorAll('.wb-repo-card').length,
+      kpis: Array.from(document.querySelectorAll('.wb-kpi-num')).map(el => el.textContent),
+    }))();
   `);
 
-  if (!targetHref) {
-    throw new Error('Could not find any repository link in Glance view');
-  }
+  // Test real-time search for public repo "radar" and click it
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const input = document.querySelector('.wb-sidebar input');
+      if (!input) return false;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'radar');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })();
+  `);
+  await sleep(400);
+
+  const clickedRadar = await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const cards = Array.from(document.querySelectorAll('.wb-repo-card'));
+      const target = cards.find(c => {
+        const title = c.querySelector('.wb-repo-title');
+        return title && title.textContent && title.textContent.trim() === 'radar';
+      });
+      if (!target) return false;
+      target.click();
+      return true;
+    })();
+  `);
 
   await waitForStopLoading(githubView.webContents, 20000);
   await sleep(1500);
 
   const navigatedUrl = githubView.webContents.getURL();
-  const repoSlug = new URL(targetHref).pathname.split('/').filter(Boolean).slice(0, 2).join('/');
-  const clickIntercepted = Boolean(repoSlug && navigatedUrl.includes(repoSlug));
+  await captureDesktopRegion(bounds, path.join(shotDir, '02-split-after-search-and-click.png'));
 
-  await captureDesktopRegion(bounds, path.join(shotDir, '02-split-after-click.png'));
+  // Clear search and test inline memo/folder editor
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const input = document.querySelector('.wb-sidebar input');
+      if (!input) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, '');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })();
+  `);
+  await sleep(300);
 
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const firstCard = document.querySelector('.wb-repo-card');
+      const btns = firstCard ? Array.from(firstCard.querySelectorAll('button')) : [];
+      const memoBtn = btns.find(b => b.textContent && b.textContent.includes('备注'));
+      if (memoBtn) memoBtn.click();
+    })();
+  `);
+  await sleep(400);
+  await captureDesktopRegion(bounds, path.join(shotDir, '03-inline-memo-editor.png'));
+
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const cancelBtn = Array.from(document.querySelectorAll('.wb-inline-editor button'))
+        .find(b => b.textContent && b.textContent.includes('取消'));
+      if (cancelBtn) cancelBtn.click();
+    })();
+  `);
+  await sleep(200);
+
+  // Switch to overview full-width Astryx dashboard
   prefs.mode = 'overview';
   layoutViews();
   pushState();
   await sleep(600);
-  const overviewBounds = glanceView.getBounds();
-  await captureDesktopRegion(bounds, path.join(shotDir, '03-overview-mode.png'));
+  await captureDesktopRegion(bounds, path.join(shotDir, '04-overview-dashboard.png'));
 
+  // Switch to full GitHub mode
   prefs.mode = 'github';
   layoutViews();
   pushState();
   await sleep(600);
-  const githubFullBounds = githubView.getBounds();
-  await captureDesktopRegion(bounds, path.join(shotDir, '04-github-full.png'));
+  await captureDesktopRegion(bounds, path.join(shotDir, '05-github-full.png'));
 
   const report = {
-    glanceLoaded: glanceView.webContents.getURL().startsWith(GLANCE_URL),
-    githubLoaded: githubView.webContents.getURL().startsWith('https://github.com/'),
-    clickIntercepted,
-    clickedRepoUrl: targetHref,
+    astryxRendered: initialStats.repoCount > 0,
+    repoCount: initialStats.repoCount,
+    kpis: initialStats.kpis,
+    githubLoaded: navigatedUrl.startsWith('https://github.com/'),
+    searchAndClickWorked: Boolean(clickedRadar && navigatedUrl.includes('/datongcfl/radar')),
     navigatedUrl,
-    toolbarConsoleErrors: toolbarConsoleErrors.length,
-    glanceConsoleErrors: glanceConsoleErrors.length,
-    overviewBounds,
-    githubFullBounds,
+    rendererConsoleErrors: rendererConsoleErrors.length,
+    errors: rendererConsoleErrors,
   };
 
   console.log(JSON.stringify(report, null, 2));
-  if (!report.glanceLoaded || !report.githubLoaded || !report.clickIntercepted) {
+  if (!report.astryxRendered || !report.githubLoaded || !report.searchAndClickWorked || report.rendererConsoleErrors > 0) {
     process.exitCode = 1;
   }
 }
@@ -564,7 +627,7 @@ app.whenReady().then(async () => {
   nativeTheme.themeSource = 'dark';
   loadPrefs();
   registerIpc();
-  await ensureLocalServices();
+  await ensureBridgeService();
   createWindow();
 
   const isSmoke = process.argv.includes('--smoke-test');

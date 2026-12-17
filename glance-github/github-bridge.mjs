@@ -98,7 +98,7 @@ async function loadAllRepos() {
 
 async function loadStars() {
   return getCached('stars', async () => {
-    const raw = await runGhJson(['api', `users/${OWNER}/starred?per_page=20`]);
+    const raw = await runGhJson(['api', `users/${OWNER}/starred?per_page=60`]);
     return raw.map((r) => ({
       fullName: r.full_name,
       description: r.description || '开源项目',
@@ -157,7 +157,19 @@ async function loadSummary() {
   };
 }
 
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
 const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, CORS_HEADERS);
+    res.end();
+    return;
+  }
+
   try {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     let payload = null;
@@ -178,19 +190,24 @@ const server = http.createServer(async (req, res) => {
       payload = { count: items.length, items };
     } else if (reqUrl.pathname === '/api/activity') {
       payload = await loadActivity();
+    } else if (reqUrl.pathname === '/api/refresh') {
+      cache.clear();
+      await Promise.all([loadAllRepos(), loadStars(), loadActivity()]);
+      payload = { ok: true, summary: await loadSummary() };
     } else {
-      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(404, { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'Not Found' }));
       return;
     }
 
     res.writeHead(200, {
+      ...CORS_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
     });
     res.end(JSON.stringify(payload));
   } catch (err) {
-    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(500, { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: err?.message || 'GitHub Bridge Error' }));
   }
 });

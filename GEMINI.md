@@ -1,7 +1,7 @@
 # Creator Workbench · 个人工作台总规范
 
 ## 1. 项目总定位与分期边界
-- **当前唯一重心**：打磨「GitHub 桌面双栏工作台」（左侧官方 Glance 中文总览 + 右侧官方 `github.com` 暗色交互面板），让用户留在工作台内完成全部 GitHub 日常操作。
+- **当前唯一重心**：打磨「GitHub 桌面双栏工作台」（左侧 **React 19 + Meta Astryx `@astryxdesign/core` + `@astryxdesign/theme-neutral`** 交互控制面 + 右侧官方 `github.com` 暗色交互面板），让用户留在工作台内完成检索、备注、本地目录/VS Code 联动与全部 GitHub 日常操作。
 - **严格分期**：公开个人主页（`datongcfl.github.io`）、腾讯云 `4C8G40G` VPS 后台同步、多 AI 收件台与本地创作软件联动属于后续分期；未经用户明确指令，**严禁提前扩建或堆叠其他板块**。
 - **跨项目红线**：本工作区仅限 `D:\creator-workbench\`，**严禁修改** `d:\video\my-video\` 下的任何文件。
 

@@ -14,4 +14,14 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     ipcRenderer.on('workbench:state', listener);
     return () => ipcRenderer.removeListener('workbench:state', listener);
   },
+  onFocusSearch: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('workbench:focus-search', listener);
+    return () => ipcRenderer.removeListener('workbench:focus-search', listener);
+  },
+  getRepoMeta: () => ipcRenderer.invoke('workbench:get-repo-meta'),
+  saveRepoMeta: (repoKey, meta) => ipcRenderer.invoke('workbench:save-repo-meta', repoKey, meta),
+  pickFolder: (defaultPath) => ipcRenderer.invoke('workbench:pick-folder', defaultPath),
+  openFolder: (folderPath) => ipcRenderer.invoke('workbench:open-folder', folderPath),
+  openInVSCode: (folderPath) => ipcRenderer.invoke('workbench:open-vscode', folderPath),
 });

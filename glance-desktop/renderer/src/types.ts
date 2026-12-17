@@ -4,9 +4,35 @@ export type ThemeSlug = 'neutral' | 'stone' | 'chocolate' | 'gothic' | 'matcha';
 
 export type ColorMode = 'dark' | 'light';
 
+export type FontPreset = 'sans' | 'wenkai' | 'serif' | 'mono';
+
+export type FontScale = 'sm' | 'md' | 'lg';
+
+export type ListLayout = 'card' | 'compact';
+
+export type Density = 'compact' | 'default' | 'comfortable';
+
+export type SurfaceStyle = 'card' | 'flat';
+
+export type SortBy = 'updated' | 'stars' | 'noted' | 'name';
+
+export type OverviewCols = 2 | 3;
+
 export type FilterTab = 'all' | 'public' | 'private' | 'stars' | 'activity';
 
 export type RepoStatus = 'active' | 'maintaining' | 'shipped' | 'archived';
+
+export interface UiPrefs {
+  themeSlug: ThemeSlug;
+  colorMode: ColorMode;
+  fontPreset: FontPreset;
+  fontScale: FontScale;
+  listLayout: ListLayout;
+  density: Density;
+  surfaceStyle: SurfaceStyle;
+  sortBy: SortBy;
+  overviewCols: OverviewCols;
+}
 
 export interface SummaryData {
   owner: string;
@@ -49,15 +75,14 @@ export interface RepoLocalMeta {
   note?: string;
   status?: RepoStatus;
   localPath?: string;
+  pinned?: boolean;
 }
 
 export type RepoMetaMap = Record<string, RepoLocalMeta>;
 
-export interface WorkbenchState {
+export interface WorkbenchState extends UiPrefs {
   mode: ViewMode;
   splitWidth: number;
-  themeSlug: ThemeSlug;
-  colorMode: ColorMode;
   url: string;
   title: string;
   canGoBack: boolean;
@@ -71,6 +96,8 @@ export interface WorkbenchAPI {
   openThemeMenu: () => void;
   setTheme: (slug: ThemeSlug) => void;
   setColorMode: (mode: ColorMode) => void;
+  updatePrefs: (patch: Partial<UiPrefs>) => void;
+  resetUiPrefs: () => void;
   navBack: () => void;
   navForward: () => void;
   navReload: () => void;
@@ -79,6 +106,7 @@ export interface WorkbenchAPI {
   requestState: () => void;
   onState: (callback: (state: WorkbenchState) => void) => () => void;
   onFocusSearch: (callback: () => void) => () => void;
+  onToggleAppearance: (callback: () => void) => () => void;
   getRepoMeta: () => Promise<RepoMetaMap>;
   saveRepoMeta: (repoKey: string, meta: RepoLocalMeta) => Promise<RepoMetaMap>;
   pickFolder: (defaultPath?: string) => Promise<string | null>;

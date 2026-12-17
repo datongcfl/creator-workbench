@@ -7,10 +7,10 @@ import {
   ArrowRight,
   ExternalLink,
   Moon,
-  Palette,
   Plus,
   RefreshCw,
   RotateCw,
+  SlidersHorizontal,
   Sun,
 } from 'lucide-react';
 import { ASTRYX_THEMES } from '../themes';
@@ -20,13 +20,14 @@ interface TopBarProps {
   mode: ViewMode;
   themeSlug: ThemeSlug;
   colorMode: ColorMode;
+  appearanceOpen: boolean;
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
   refreshingData: boolean;
   onModeChange: (mode: ViewMode) => void;
-  onOpenThemeMenu: () => void;
+  onToggleAppearance: () => void;
   onToggleColorMode: () => void;
   onBack: () => void;
   onForward: () => void;
@@ -52,13 +53,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   mode,
   themeSlug,
   colorMode,
+  appearanceOpen,
   url,
   canGoBack,
   canGoForward,
   loading,
   refreshingData,
   onModeChange,
-  onOpenThemeMenu,
+  onToggleAppearance,
   onToggleColorMode,
   onBack,
   onForward,
@@ -70,6 +72,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const effectiveMode: ColorMode = themeSlug === 'gothic' ? 'dark' : colorMode;
   const themeLabel = ASTRYX_THEMES[themeSlug]?.label || '极简灰';
+
   return (
     <header className={`wb-topbar${loading ? ' is-loading' : ''}`}>
       <div className="wb-topbar-left">
@@ -129,12 +132,12 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       <div className="wb-topbar-right">
         <Button
-          label={themeLabel}
-          variant="ghost"
+          label={`外观 · ${themeLabel}`}
+          variant={appearanceOpen ? 'secondary' : 'ghost'}
           size="sm"
-          icon={<Palette size={14} />}
-          tooltip="切换 Meta Astryx 官方主题"
-          onClick={onOpenThemeMenu}
+          icon={<SlidersHorizontal size={14} />}
+          tooltip="外观、字体与布局设置 (Ctrl+,)"
+          onClick={onToggleAppearance}
         />
         <IconButton
           label="切换明暗模式"

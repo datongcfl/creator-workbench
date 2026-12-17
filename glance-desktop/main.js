@@ -30,6 +30,25 @@ let mainWindow = null;
 let githubView = null;
 
 const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
+const VALID_FONTS = ['sans', 'wenkai', 'serif', 'mono'];
+const VALID_SCALES = ['sm', 'md', 'lg'];
+const VALID_LAYOUTS = ['card', 'compact'];
+const VALID_DENSITIES = ['compact', 'default', 'comfortable'];
+const VALID_SURFACES = ['card', 'flat'];
+const VALID_SORTS = ['updated', 'stars', 'noted', 'name'];
+
+const DEFAULT_UI_PREFS = {
+  themeSlug: 'neutral',
+  colorMode: 'dark',
+  fontPreset: 'sans',
+  fontScale: 'md',
+  listLayout: 'card',
+  density: 'default',
+  surfaceStyle: 'card',
+  sortBy: 'updated',
+  overviewCols: 3,
+};
+
 const THEME_MENU_ITEMS = [
   { slug: 'neutral', label: '极简灰 · Neutral' },
   { slug: 'stone', label: '暖石板 · Stone' },
@@ -41,8 +60,7 @@ const THEME_MENU_ITEMS = [
 let prefs = {
   mode: 'split',
   splitWidth: 460,
-  themeSlug: 'neutral',
-  colorMode: 'dark',
+  ...DEFAULT_UI_PREFS,
 };
 
 let isSmokeMode = false;
@@ -72,6 +90,27 @@ function loadPrefs() {
     }
     if (parsed && ['dark', 'light'].includes(parsed.colorMode)) {
       prefs.colorMode = parsed.colorMode;
+    }
+    if (parsed && VALID_FONTS.includes(parsed.fontPreset)) {
+      prefs.fontPreset = parsed.fontPreset;
+    }
+    if (parsed && VALID_SCALES.includes(parsed.fontScale)) {
+      prefs.fontScale = parsed.fontScale;
+    }
+    if (parsed && VALID_LAYOUTS.includes(parsed.listLayout)) {
+      prefs.listLayout = parsed.listLayout;
+    }
+    if (parsed && VALID_DENSITIES.includes(parsed.density)) {
+      prefs.density = parsed.density;
+    }
+    if (parsed && VALID_SURFACES.includes(parsed.surfaceStyle)) {
+      prefs.surfaceStyle = parsed.surfaceStyle;
+    }
+    if (parsed && VALID_SORTS.includes(parsed.sortBy)) {
+      prefs.sortBy = parsed.sortBy;
+    }
+    if (parsed && (parsed.overviewCols === 2 || parsed.overviewCols === 3)) {
+      prefs.overviewCols = parsed.overviewCols;
     }
   } catch {
     // Use defaults
@@ -216,6 +255,13 @@ function pushState() {
     splitWidth: prefs.splitWidth,
     themeSlug: prefs.themeSlug,
     colorMode: prefs.colorMode,
+    fontPreset: prefs.fontPreset,
+    fontScale: prefs.fontScale,
+    listLayout: prefs.listLayout,
+    density: prefs.density,
+    surfaceStyle: prefs.surfaceStyle,
+    sortBy: prefs.sortBy,
+    overviewCols: prefs.overviewCols,
     url: wc ? wc.getURL() || GITHUB_HOME : GITHUB_HOME,
     title: wc ? wc.getTitle() : '',
     canGoBack: navHist ? navHist.canGoBack() : false,
@@ -268,6 +314,18 @@ function attachShortcuts(wc) {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.focus();
           mainWindow.webContents.send('workbench:focus-search');
+        }
+      } else if (input.key === ',') {
+        event.preventDefault();
+        if (prefs.mode === 'github') {
+          prefs.mode = 'split';
+          savePrefs();
+          layoutViews();
+          pushState();
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.focus();
+          mainWindow.webContents.send('workbench:toggle-appearance');
         }
       }
     } else if (input.alt && !input.control && !input.shift) {
@@ -398,6 +456,32 @@ function registerIpc() {
     if (mode === 'light' && prefs.themeSlug === 'gothic') {
       prefs.themeSlug = 'neutral';
     }
+    savePrefs();
+    applyColorMode();
+    pushState();
+  });
+
+  ipcMain.on('workbench:update-prefs', (_ev, patch) => {
+    if (!patch || typeof patch !== 'object') return;
+    if (VALID_THEMES.includes(patch.themeSlug)) prefs.themeSlug = patch.themeSlug;
+    if (['dark', 'light'].includes(patch.colorMode)) prefs.colorMode = patch.colorMode;
+    if (prefs.colorMode === 'light' && prefs.themeSlug === 'gothic') {
+      if (patch.colorMode === 'light') prefs.themeSlug = 'neutral';
+    }
+    if (VALID_FONTS.includes(patch.fontPreset)) prefs.fontPreset = patch.fontPreset;
+    if (VALID_SCALES.includes(patch.fontScale)) prefs.fontScale = patch.fontScale;
+    if (VALID_LAYOUTS.includes(patch.listLayout)) prefs.listLayout = patch.listLayout;
+    if (VALID_DENSITIES.includes(patch.density)) prefs.density = patch.density;
+    if (VALID_SURFACES.includes(patch.surfaceStyle)) prefs.surfaceStyle = patch.surfaceStyle;
+    if (VALID_SORTS.includes(patch.sortBy)) prefs.sortBy = patch.sortBy;
+    if (patch.overviewCols === 2 || patch.overviewCols === 3) prefs.overviewCols = patch.overviewCols;
+    savePrefs();
+    applyColorMode();
+    pushState();
+  });
+
+  ipcMain.on('workbench:reset-ui-prefs', () => {
+    Object.assign(prefs, DEFAULT_UI_PREFS);
     savePrefs();
     applyColorMode();
     pushState();
@@ -595,6 +679,8 @@ async function runSmokeTest(shotDirArg) {
 
   prefs.mode = 'split';
   prefs.splitWidth = 460;
+  Object.assign(prefs, DEFAULT_UI_PREFS);
+  applyColorMode();
   layoutViews();
   pushState();
 
@@ -618,16 +704,84 @@ async function runSmokeTest(shotDirArg) {
   await sleep(300);
 
   const bounds = mainWindow.getBounds();
-  await captureDesktopRegion(bounds, path.join(shotDir, '01-split-initial.png'));
-
   const initialStats = await mainWindow.webContents.executeJavaScript(`
     (() => ({
-      repoCount: document.querySelectorAll('.wb-repo-card').length,
+      repoCount: document.querySelectorAll('.wb-repo-card, .wb-compact-row, .wb-flat-item').length,
       kpis: Array.from(document.querySelectorAll('.wb-kpi-num')).map(el => el.textContent),
     }))();
   `);
 
-  // Test real-time search for public repo "radar" and click it
+  // 1. Default split card view
+  await captureDesktopRegion(bounds, path.join(shotDir, '01-split-card-default.png'));
+
+  // 2. Open live Appearance & Layout Panel
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.wb-topbar button')).find(b => b.textContent && b.textContent.includes('外观'));
+      if (btn) btn.click();
+    })();
+  `);
+  await sleep(450);
+  await captureDesktopRegion(bounds, path.join(shotDir, '02-appearance-panel.png'));
+
+  // Close appearance panel
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.wb-appearance-panel button')).find(b => b.textContent && b.textContent.includes('返回列表'));
+      if (btn) btn.click();
+    })();
+  `);
+  await sleep(300);
+
+  // 3. Chocolate dark + LXGW WenKai + compact list + compact density + pin first repo
+  Object.assign(prefs, {
+    themeSlug: 'chocolate',
+    colorMode: 'dark',
+    fontPreset: 'wenkai',
+    fontScale: 'md',
+    listLayout: 'compact',
+    density: 'compact',
+    surfaceStyle: 'card',
+  });
+  applyColorMode();
+  pushState();
+  await sleep(450);
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const firstRow = document.querySelector('.wb-compact-row');
+      const pinBtn = firstRow ? Array.from(firstRow.querySelectorAll('button')).find(b => b.title && b.title.includes('置顶')) : null;
+      if (pinBtn) pinBtn.click();
+    })();
+  `);
+  await sleep(450);
+  await captureDesktopRegion(bounds, path.join(shotDir, '03-compact-wenkai-chocolate.png'));
+
+  // Unpin so user repo-meta.json stays untouched
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const firstRow = document.querySelector('.wb-compact-row');
+      const pinBtn = firstRow ? Array.from(firstRow.querySelectorAll('button')).find(b => b.title && b.title.includes('置顶')) : null;
+      if (pinBtn) pinBtn.click();
+    })();
+  `);
+  await sleep(250);
+
+  // 4. Stone light + Serif SC + flat hairline dividers + lg font scale + search radar & click
+  Object.assign(prefs, {
+    themeSlug: 'stone',
+    colorMode: 'light',
+    fontPreset: 'serif',
+    fontScale: 'lg',
+    listLayout: 'card',
+    density: 'default',
+    surfaceStyle: 'flat',
+  });
+  applyColorMode();
+  pushState();
+  await sleep(900);
+  await captureDesktopRegion(bounds, path.join(shotDir, '04-flat-serif-stone-light.png'));
+
+  // Test search "radar" + click in split mode
   await mainWindow.webContents.executeJavaScript(`
     (() => {
       const input = document.querySelector('.wb-sidebar input');
@@ -642,7 +796,7 @@ async function runSmokeTest(shotDirArg) {
 
   const clickedRadar = await mainWindow.webContents.executeJavaScript(`
     (() => {
-      const cards = Array.from(document.querySelectorAll('.wb-repo-card'));
+      const cards = Array.from(document.querySelectorAll('.wb-repo-card, .wb-compact-row, .wb-flat-item'));
       const target = cards.find(c => {
         const title = c.querySelector('.wb-repo-title');
         return title && title.textContent && title.textContent.trim() === 'radar';
@@ -654,12 +808,10 @@ async function runSmokeTest(shotDirArg) {
   `);
 
   await waitForStopLoading(githubView.webContents, 20000);
-  await sleep(1500);
-
+  await sleep(1000);
   const navigatedUrl = githubView.webContents.getURL();
-  await captureDesktopRegion(bounds, path.join(shotDir, '02-split-after-search-and-click.png'));
 
-  // Clear search and test inline memo/folder editor
+  // Clear search
   await mainWindow.webContents.executeJavaScript(`
     (() => {
       const input = document.querySelector('.wb-sidebar input');
@@ -669,41 +821,25 @@ async function runSmokeTest(shotDirArg) {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })();
   `);
-  await sleep(300);
+  await sleep(250);
 
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const firstCard = document.querySelector('.wb-repo-card');
-      const btns = firstCard ? Array.from(firstCard.querySelectorAll('button')) : [];
-      const memoBtn = btns.find(b => b.textContent && b.textContent.includes('备注'));
-      if (memoBtn) memoBtn.click();
-    })();
-  `);
-  await sleep(400);
-  await captureDesktopRegion(bounds, path.join(shotDir, '03-inline-memo-editor.png'));
-
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const cancelBtn = Array.from(document.querySelectorAll('.wb-inline-editor button'))
-        .find(b => b.textContent && b.textContent.includes('取消'));
-      if (cancelBtn) cancelBtn.click();
-    })();
-  `);
-  await sleep(200);
-
-  // Switch to overview full-width Astryx dashboard
-  prefs.mode = 'overview';
+  // 5. Overview 2-column dashboard (neutral dark)
+  Object.assign(prefs, {
+    mode: 'overview',
+    themeSlug: 'neutral',
+    colorMode: 'dark',
+    fontPreset: 'sans',
+    fontScale: 'md',
+    listLayout: 'card',
+    density: 'default',
+    surfaceStyle: 'card',
+    overviewCols: 2,
+  });
   layoutViews();
+  applyColorMode();
   pushState();
   await sleep(600);
-  await captureDesktopRegion(bounds, path.join(shotDir, '04-overview-dashboard.png'));
-
-  // Switch to full GitHub mode
-  prefs.mode = 'github';
-  layoutViews();
-  pushState();
-  await sleep(600);
-  await captureDesktopRegion(bounds, path.join(shotDir, '05-github-full.png'));
+  await captureDesktopRegion(bounds, path.join(shotDir, '05-overview-2col-dashboard.png'));
 
   // Test official Meta Astryx theme switching + dark/light sync
   prefs.mode = 'split';

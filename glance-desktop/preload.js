@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   openThemeMenu: () => ipcRenderer.send('workbench:open-theme-menu'),
   setTheme: (slug) => ipcRenderer.send('workbench:set-theme', slug),
   setColorMode: (mode) => ipcRenderer.send('workbench:set-color-mode', mode),
+  updatePrefs: (patch) => ipcRenderer.send('workbench:update-prefs', patch),
+  resetUiPrefs: () => ipcRenderer.send('workbench:reset-ui-prefs'),
   navBack: () => ipcRenderer.send('workbench:nav-back'),
   navForward: () => ipcRenderer.send('workbench:nav-forward'),
   navReload: () => ipcRenderer.send('workbench:nav-reload'),
@@ -21,6 +23,11 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     const listener = () => callback();
     ipcRenderer.on('workbench:focus-search', listener);
     return () => ipcRenderer.removeListener('workbench:focus-search', listener);
+  },
+  onToggleAppearance: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('workbench:toggle-appearance', listener);
+    return () => ipcRenderer.removeListener('workbench:toggle-appearance', listener);
   },
   getRepoMeta: () => ipcRenderer.invoke('workbench:get-repo-meta'),
   saveRepoMeta: (repoKey, meta) => ipcRenderer.invoke('workbench:save-repo-meta', repoKey, meta),

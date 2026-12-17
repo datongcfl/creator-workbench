@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Theme } from '@astryxdesign/core/theme';
+import { Toast } from '@astryxdesign/core/Toast';
 import { ASTRYX_THEMES } from './themes';
+import { AppearancePanel } from './components/AppearancePanel';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
@@ -12,10 +14,17 @@ import type {
   RepoMetaMap,
   StarItem,
   SummaryData,
+  UiPrefs,
   WorkbenchState,
 } from './types';
 
 const BRIDGE_BASE = 'http://127.0.0.1:4782';
+
+interface ToastItem {
+  id: number;
+  body: string;
+  type: 'info' | 'error';
+}
 
 export const App: React.FC = () => {
   const [wbState, setWbState] = useState<WorkbenchState>({
@@ -23,12 +32,22 @@ export const App: React.FC = () => {
     splitWidth: 460,
     themeSlug: 'neutral',
     colorMode: 'dark',
+    fontPreset: 'sans',
+    fontScale: 'md',
+    listLayout: 'card',
+    density: 'default',
+    surfaceStyle: 'card',
+    sortBy: 'updated',
+    overviewCols: 3,
     url: 'https://github.com/datongcfl',
     title: '',
     canGoBack: false,
     canGoForward: false,
     loading: false,
   });
+
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [summary, setSummary] = useState<SummaryData | null>(null);
   const [repos, setRepos] = useState<RepoItem[]>([]);
@@ -46,6 +65,16 @@ export const App: React.FC = () => {
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const splitterRef = useRef<HTMLDivElement | null>(null);
+  const toastSeq = useRef(1);
+
+  const showToast = useCallback((body: string, type: 'info' | 'error' = 'info') => {
+    const id = toastSeq.current++;
+    setToasts((prev) => [...prev.slice(-1), { id, body, type }]);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
     if (forceRefresh) {
@@ -79,13 +108,20 @@ export const App: React.FC = () => {
       setStars(starsJson.items || []);
       setFeatured(actJson.featured || []);
       setEvents(actJson.events || []);
+      if (forceRefresh) {
+        showToast('已同步最新 GitHub 仓库与星标');
+      }
     } catch (err) {
-      setDataError(err instanceof Error ? err.message : '无法连接本地 GitHub 桥接服务');
+      const msg = err instanceof Error ? err.message : '无法连接本地 GitHub 桥接服务';
+      setDataError(msg);
+      if (forceRefresh) {
+        showToast(msg, 'error');
+      }
     } finally {
       setDataLoading(false);
       setRefreshingData(false);
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     fetchBridgeData(false);
@@ -95,17 +131,22 @@ export const App: React.FC = () => {
       setWbState(next);
     });
     const unsubSearch = window.workbenchAPI.onFocusSearch(() => {
+      setAppearanceOpen(false);
       setTimeout(() => {
         const input = searchContainerRef.current?.querySelector('input');
         input?.focus();
         input?.select();
       }, 40);
     });
+    const unsubAppearance = window.workbenchAPI.onToggleAppearance(() => {
+      setAppearanceOpen((prev) => !prev);
+    });
     window.workbenchAPI.requestState();
 
     return () => {
       unsubState();
       unsubSearch();
+      unsubAppearance();
     };
   }, [fetchBridgeData]);
 
@@ -113,6 +154,24 @@ export const App: React.FC = () => {
     const updated = await window.workbenchAPI.saveRepoMeta(repoKey, nextMeta);
     setRepoMeta(updated);
   }, []);
+
+  const handleUpdatePrefs = useCallback((patch: Partial<UiPrefs>) => {
+    window.workbenchAPI.updatePrefs(patch);
+  }, []);
+
+  const handleResetPrefs = useCallback(() => {
+    window.workbenchAPI.resetUiPrefs();
+    showToast('已恢复默认外观与布局');
+  }, [showToast]);
+
+  const handleToggleAppearance = useCallback(() => {
+    if (wbState.mode === 'github') {
+      window.workbenchAPI.setMode('split');
+      setAppearanceOpen(true);
+    } else {
+      setAppearanceOpen((prev) => !prev);
+    }
+  }, [wbState.mode]);
 
   const handleSplitterDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setIsDragging(true);
@@ -148,20 +207,41 @@ export const App: React.FC = () => {
 
   const activeTheme = ASTRYX_THEMES[wbState.themeSlug]?.theme || ASTRYX_THEMES.neutral.theme;
 
+  const uiPrefs: UiPrefs = {
+    themeSlug: wbState.themeSlug,
+    colorMode: wbState.colorMode,
+    fontPreset: wbState.fontPreset,
+    fontScale: wbState.fontScale,
+    listLayout: wbState.listLayout,
+    density: wbState.density,
+    surfaceStyle: wbState.surfaceStyle,
+    sortBy: wbState.sortBy,
+    overviewCols: wbState.overviewCols,
+  };
+
   return (
     <Theme theme={activeTheme} mode={effectiveColorMode}>
-      <div className="wb-shell">
+      <div
+        className="wb-shell"
+        data-theme-slug={wbState.themeSlug}
+        data-font-preset={wbState.fontPreset}
+        data-font-scale={wbState.fontScale}
+        data-density={wbState.density}
+        data-surface={wbState.surfaceStyle}
+        data-list-layout={wbState.listLayout}
+      >
         <TopBar
           mode={wbState.mode}
           themeSlug={wbState.themeSlug}
           colorMode={wbState.colorMode}
+          appearanceOpen={appearanceOpen}
           url={wbState.url}
           canGoBack={wbState.canGoBack}
           canGoForward={wbState.canGoForward}
           loading={wbState.loading}
           refreshingData={refreshingData}
           onModeChange={(m) => window.workbenchAPI.setMode(m)}
-          onOpenThemeMenu={() => window.workbenchAPI.openThemeMenu()}
+          onToggleAppearance={handleToggleAppearance}
           onToggleColorMode={() =>
             window.workbenchAPI.setColorMode(effectiveColorMode === 'dark' ? 'light' : 'dark')
           }
@@ -178,26 +258,57 @@ export const App: React.FC = () => {
           className={`wb-body${wbState.mode === 'github' ? ' is-hidden' : ''}`}
           style={bodyStyle}
         >
-          <WorkspacePane
-            mode={wbState.mode}
-            summary={summary}
-            repos={repos}
-            stars={stars}
-            featured={featured}
-            events={events}
-            repoMeta={repoMeta}
-            activeTab={activeTab}
-            searchQuery={searchQuery}
-            currentUrl={wbState.url}
-            dataLoading={dataLoading}
-            dataError={dataError}
-            searchInputRef={searchContainerRef}
-            onTabChange={setActiveTab}
-            onSearchChange={setSearchQuery}
-            onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-            onSaveMeta={handleSaveMeta}
-            onRetry={() => fetchBridgeData(true)}
-          />
+          {appearanceOpen ? (
+            <AppearancePanel
+              prefs={uiPrefs}
+              onUpdatePrefs={handleUpdatePrefs}
+              onResetPrefs={handleResetPrefs}
+              onClose={() => setAppearanceOpen(false)}
+            />
+          ) : (
+            <WorkspacePane
+              mode={wbState.mode}
+              listLayout={wbState.listLayout}
+              density={wbState.density}
+              surfaceStyle={wbState.surfaceStyle}
+              sortBy={wbState.sortBy}
+              overviewCols={wbState.overviewCols}
+              summary={summary}
+              repos={repos}
+              stars={stars}
+              featured={featured}
+              events={events}
+              repoMeta={repoMeta}
+              activeTab={activeTab}
+              searchQuery={searchQuery}
+              currentUrl={wbState.url}
+              dataLoading={dataLoading}
+              dataError={dataError}
+              searchInputRef={searchContainerRef}
+              onTabChange={setActiveTab}
+              onSearchChange={setSearchQuery}
+              onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+              onSaveMeta={handleSaveMeta}
+              onUpdatePrefs={handleUpdatePrefs}
+              onNotify={showToast}
+              onRetry={() => fetchBridgeData(true)}
+            />
+          )}
+
+          {toasts.length > 0 && (
+            <div className="wb-toast-host">
+              {toasts.map((t) => (
+                <Toast
+                  key={t.id}
+                  body={t.body}
+                  type={t.type}
+                  isAutoHide
+                  autoHideDuration={2600}
+                  onDismiss={() => dismissToast(t.id)}
+                />
+              ))}
+            </div>
+          )}
         </main>
 
         <div

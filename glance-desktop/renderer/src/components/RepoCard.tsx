@@ -2,11 +2,13 @@ import React, { useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { Divider } from '@astryxdesign/core/Divider';
+import { IconButton } from '@astryxdesign/core/IconButton';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Code2, FolderOpen, Pencil, Star } from 'lucide-react';
-import type { RepoLocalMeta, RepoStatus } from '../types';
+import { Code2, FolderOpen, Pencil, Pin, Star } from 'lucide-react';
+import type { Density, ListLayout, RepoLocalMeta, RepoStatus, SurfaceStyle } from '../types';
 
 export interface UnifiedCardItem {
   key: string;
@@ -15,6 +17,8 @@ export interface UnifiedCardItem {
   url: string;
   language: string;
   metaText: string;
+  updatedDate?: string;
+  starsNum?: number;
   visibilityLabel?: string;
   isPrivate?: boolean;
   starsText?: string;
@@ -25,8 +29,14 @@ interface RepoCardProps {
   item: UnifiedCardItem;
   meta?: RepoLocalMeta;
   isActiveUrl: boolean;
+  isKbdFocused?: boolean;
+  kbdIndex?: number;
+  listLayout: ListLayout;
+  density: Density;
+  surfaceStyle: SurfaceStyle;
   onOpenUrl: (url: string) => void;
   onSaveMeta: (repoKey: string, nextMeta: RepoLocalMeta) => Promise<void>;
+  onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
 const STATUS_LABEL: Record<RepoStatus, string> = {
@@ -47,8 +57,14 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   item,
   meta,
   isActiveUrl,
+  isKbdFocused = false,
+  kbdIndex,
+  listLayout,
+  density,
+  surfaceStyle,
   onOpenUrl,
   onSaveMeta,
+  onNotify,
 }) => {
   const [editing, setEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState(meta?.note || '');
@@ -64,6 +80,16 @@ export const RepoCard: React.FC<RepoCardProps> = ({
     setEditing((prev) => !prev);
   };
 
+  const handleTogglePin = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextPinned = !meta?.pinned;
+    await onSaveMeta(item.key, {
+      ...meta,
+      pinned: nextPinned,
+    });
+    onNotify(nextPinned ? `已置顶 ${item.title}` : `已取消置顶 ${item.title}`);
+  };
+
   const handlePickFolder = async (e: React.MouseEvent) => {
     e.stopPropagation();
     const picked = await window.workbenchAPI.pickFolder(localPathDraft || undefined);
@@ -77,21 +103,284 @@ export const RepoCard: React.FC<RepoCardProps> = ({
     setSaving(true);
     try {
       await onSaveMeta(item.key, {
+        ...meta,
         note: noteDraft.trim(),
         status: noteDraft.trim() || localPathDraft.trim() || meta?.status ? statusDraft : undefined,
         localPath: localPathDraft.trim(),
       });
       setEditing(false);
+      onNotify(`已保存 ${item.title} 的备注与本地绑定`);
     } finally {
       setSaving(false);
     }
   };
 
+  const handleOpenFolder = async (folderPath: string) => {
+    await window.workbenchAPI.openFolder(folderPath);
+    onNotify(`已打开本地目录：${folderPath}`);
+  };
+
+  const handleOpenVSCode = async (folderPath: string) => {
+    await window.workbenchAPI.openInVSCode(folderPath);
+    onNotify(`正在用 VS Code 打开 ${item.title}`);
+  };
+
   const currentStatus = meta?.status;
+  const isPinned = Boolean(meta?.pinned);
+  const cardPadding = density === 'compact' ? 2 : density === 'comfortable' ? 4 : 3;
+
+  const editorNode = editing ? (
+    <div className="wb-inline-editor" onClick={(e) => e.stopPropagation()}>
+      <TextInput
+        label="项目中文备注"
+        isLabelHidden
+        value={noteDraft}
+        onChange={setNoteDraft}
+        placeholder="写一句中文备注（如：上次停在哪个功能 / 用途）"
+        size="sm"
+        hasClear
+      />
+
+      <SegmentedControl
+        value={statusDraft}
+        onChange={(v) => setStatusDraft(v as RepoStatus)}
+        label="项目状态"
+        size="sm"
+        layout="fill"
+      >
+        <SegmentedControlItem value="active" label="进行中" />
+        <SegmentedControlItem value="maintaining" label="维护中" />
+        <SegmentedControlItem value="shipped" label="已定版" />
+        <SegmentedControlItem value="archived" label="归档" />
+      </SegmentedControl>
+
+      <div className="wb-editor-row">
+        <span className="wb-folder-pill" title={localPathDraft || '未绑定本地目录'}>
+          {localPathDraft ? `本地：${localPathDraft}` : '未绑定本地目录'}
+        </span>
+        <Button
+          label="选目录"
+          variant="secondary"
+          size="sm"
+          icon={<FolderOpen size={13} />}
+          onClick={handlePickFolder}
+        />
+      </div>
+
+      <div className="wb-editor-row">
+        <Button
+          label="取消"
+          variant="ghost"
+          size="sm"
+          onClick={(e) => {
+            e.stopPropagation();
+            setEditing(false);
+          }}
+        />
+        <Button
+          label="保存设置"
+          variant="primary"
+          size="sm"
+          isLoading={saving}
+          onClick={handleSave}
+        />
+      </div>
+    </div>
+  ) : null;
+
+  if (listLayout === 'compact') {
+    return (
+      <div
+        className={`wb-compact-row${isActiveUrl ? ' is-current' : ''}${isKbdFocused ? ' is-kbd-focus' : ''}`}
+        data-kbd-index={kbdIndex}
+        onClick={() => onOpenUrl(item.url)}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onOpenUrl(item.url);
+          }
+        }}
+      >
+        <div className="wb-compact-main">
+          <div className="wb-repo-title-wrap">
+            {currentStatus && (
+              <StatusDot
+                variant={STATUS_VARIANT[currentStatus]}
+                label={STATUS_LABEL[currentStatus]}
+              />
+            )}
+            <span className="wb-repo-title" title={item.description ? `${item.title} — ${item.description}` : item.title}>
+              {item.title}
+            </span>
+            {meta?.note && (
+              <span className="wb-meta" style={{ maxWidth: 130 }} title={meta.note}>
+                · {meta.note}
+              </span>
+            )}
+          </div>
+
+          <div className="wb-compact-meta" onClick={(e) => e.stopPropagation()}>
+            <span className="wb-meta">{item.language}</span>
+            {item.visibilityLabel && (
+              <Badge
+                label={item.visibilityLabel}
+                variant={item.isPrivate ? 'neutral' : 'info'}
+              />
+            )}
+            <IconButton
+              label={isPinned ? '取消置顶' : '置顶仓库'}
+              tooltip={isPinned ? '取消置顶' : '置顶到最前'}
+              icon={<Pin size={12} />}
+              variant={isPinned ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={handleTogglePin}
+            />
+            {meta?.localPath && (
+              <IconButton
+                label="在 VS Code 中打开"
+                tooltip={`VS Code: ${meta.localPath}`}
+                icon={<Code2 size={13} />}
+                variant="ghost"
+                size="sm"
+                onClick={() => handleOpenVSCode(meta.localPath!)}
+              />
+            )}
+            <IconButton
+              label="备注与目录"
+              tooltip="备注 / 状态 / 本地目录"
+              icon={<Pencil size={12} />}
+              variant={editing ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={openEditor}
+            />
+          </div>
+        </div>
+        {editorNode}
+      </div>
+    );
+  }
+
+  const cardContent = (
+    <div className="wb-repo-card-inner">
+      <div className="wb-repo-head">
+        <div className="wb-repo-title-wrap">
+          {currentStatus && (
+            <StatusDot
+              variant={STATUS_VARIANT[currentStatus]}
+              label={STATUS_LABEL[currentStatus]}
+            />
+          )}
+          <span className="wb-repo-title" title={item.title}>
+            {item.title}
+          </span>
+        </div>
+
+        <div className="wb-repo-badges">
+          {currentStatus && (
+            <Badge label={STATUS_LABEL[currentStatus]} variant="neutral" />
+          )}
+          {item.visibilityLabel && (
+            <Badge
+              label={item.visibilityLabel}
+              variant={item.isPrivate ? 'neutral' : 'info'}
+            />
+          )}
+          {item.showStarBadge && item.starsText && (
+            <Badge
+              label={item.starsText}
+              icon={<Star size={11} />}
+              variant="warning"
+            />
+          )}
+        </div>
+      </div>
+
+      <div className="wb-repo-desc">{item.description}</div>
+
+      {meta?.note && !editing && (
+        <div className="wb-repo-memo">备忘：{meta.note}</div>
+      )}
+
+      <div className="wb-repo-foot">
+        <div className="wb-meta">
+          <span>{item.language}</span>
+          <span>·</span>
+          <span>{item.metaText}</span>
+        </div>
+
+        <div className="wb-card-actions" onClick={(e) => e.stopPropagation()}>
+          <IconButton
+            label={isPinned ? '取消置顶' : '置顶仓库'}
+            tooltip={isPinned ? '取消置顶' : '置顶到最前'}
+            icon={<Pin size={12} />}
+            variant={isPinned ? 'secondary' : 'ghost'}
+            size="sm"
+            onClick={handleTogglePin}
+          />
+          {meta?.localPath && (
+            <>
+              <Button
+                label="目录"
+                variant="ghost"
+                size="sm"
+                icon={<FolderOpen size={13} />}
+                tooltip={`打开本地目录：${meta.localPath}`}
+                onClick={() => handleOpenFolder(meta.localPath!)}
+              />
+              <Button
+                label="VS Code"
+                variant="ghost"
+                size="sm"
+                icon={<Code2 size={13} />}
+                tooltip={`在 VS Code 中打开：${meta.localPath}`}
+                onClick={() => handleOpenVSCode(meta.localPath!)}
+              />
+            </>
+          )}
+          <Button
+            label="备注"
+            variant={editing ? 'secondary' : 'ghost'}
+            size="sm"
+            icon={<Pencil size={12} />}
+            tooltip="记录中文备注、状态或绑定本地目录"
+            onClick={openEditor}
+          />
+        </div>
+      </div>
+
+      {editorNode}
+    </div>
+  );
+
+  if (surfaceStyle === 'flat') {
+    return (
+      <div>
+        <div
+          className={`wb-flat-item${isActiveUrl ? ' is-current' : ''}${isKbdFocused ? ' is-kbd-focus' : ''}`}
+          data-kbd-index={kbdIndex}
+          onClick={() => onOpenUrl(item.url)}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onOpenUrl(item.url);
+            }
+          }}
+        >
+          {cardContent}
+        </div>
+        <Divider variant="subtle" />
+      </div>
+    );
+  }
 
   return (
     <div
-      className={`wb-repo-card${isActiveUrl ? ' is-current' : ''}`}
+      className={`wb-repo-card${isActiveUrl ? ' is-current' : ''}${isKbdFocused ? ' is-kbd-focus' : ''}`}
+      data-kbd-index={kbdIndex}
       onClick={() => onOpenUrl(item.url)}
       role="button"
       tabIndex={0}
@@ -102,145 +391,8 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         }
       }}
     >
-      <Card padding={3} variant="default">
-        <div className="wb-repo-card-inner">
-          <div className="wb-repo-head">
-            <div className="wb-repo-title-wrap">
-              {currentStatus && (
-                <StatusDot
-                  variant={STATUS_VARIANT[currentStatus]}
-                  label={STATUS_LABEL[currentStatus]}
-                />
-              )}
-              <span className="wb-repo-title" title={item.title}>
-                {item.title}
-              </span>
-            </div>
-
-            <div className="wb-repo-badges">
-              {currentStatus && (
-                <Badge label={STATUS_LABEL[currentStatus]} variant="neutral" />
-              )}
-              {item.visibilityLabel && (
-                <Badge
-                  label={item.visibilityLabel}
-                  variant={item.isPrivate ? 'neutral' : 'info'}
-                />
-              )}
-              {item.showStarBadge && item.starsText && (
-                <Badge
-                  label={item.starsText}
-                  icon={<Star size={11} />}
-                  variant="warning"
-                />
-              )}
-            </div>
-          </div>
-
-          <div className="wb-repo-desc">{item.description}</div>
-
-          {meta?.note && !editing && (
-            <div className="wb-repo-memo">备忘：{meta.note}</div>
-          )}
-
-          <div className="wb-repo-foot">
-            <div className="wb-meta">
-              <span>{item.language}</span>
-              <span>·</span>
-              <span>{item.metaText}</span>
-            </div>
-
-            <div className="wb-card-actions" onClick={(e) => e.stopPropagation()}>
-              {meta?.localPath && (
-                <>
-                  <Button
-                    label="目录"
-                    variant="ghost"
-                    size="sm"
-                    icon={<FolderOpen size={13} />}
-                    tooltip={`打开本地目录：${meta.localPath}`}
-                    onClick={() => window.workbenchAPI.openFolder(meta.localPath!)}
-                  />
-                  <Button
-                    label="VS Code"
-                    variant="ghost"
-                    size="sm"
-                    icon={<Code2 size={13} />}
-                    tooltip={`在 VS Code 中打开：${meta.localPath}`}
-                    onClick={() => window.workbenchAPI.openInVSCode(meta.localPath!)}
-                  />
-                </>
-              )}
-              <Button
-                label="备注"
-                variant={editing ? 'secondary' : 'ghost'}
-                size="sm"
-                icon={<Pencil size={12} />}
-                tooltip="记录中文备注、状态或绑定本地目录"
-                onClick={openEditor}
-              />
-            </div>
-          </div>
-
-          {editing && (
-            <div className="wb-inline-editor" onClick={(e) => e.stopPropagation()}>
-              <TextInput
-                label="项目中文备注"
-                isLabelHidden
-                value={noteDraft}
-                onChange={setNoteDraft}
-                placeholder="写一句中文备注（如：上次停在哪个功能 / 用途）"
-                size="sm"
-                hasClear
-              />
-
-              <SegmentedControl
-                value={statusDraft}
-                onChange={(v) => setStatusDraft(v as RepoStatus)}
-                label="项目状态"
-                size="sm"
-                layout="fill"
-              >
-                <SegmentedControlItem value="active" label="进行中" />
-                <SegmentedControlItem value="maintaining" label="维护中" />
-                <SegmentedControlItem value="shipped" label="已定版" />
-                <SegmentedControlItem value="archived" label="归档" />
-              </SegmentedControl>
-
-              <div className="wb-editor-row">
-                <span className="wb-folder-pill" title={localPathDraft || '未绑定本地目录'}>
-                  {localPathDraft ? `本地：${localPathDraft}` : '未绑定本地目录'}
-                </span>
-                <Button
-                  label="选目录"
-                  variant="secondary"
-                  size="sm"
-                  icon={<FolderOpen size={13} />}
-                  onClick={handlePickFolder}
-                />
-              </div>
-
-              <div className="wb-editor-row">
-                <Button
-                  label="取消"
-                  variant="ghost"
-                  size="sm"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setEditing(false);
-                  }}
-                />
-                <Button
-                  label="保存设置"
-                  variant="primary"
-                  size="sm"
-                  isLoading={saving}
-                  onClick={handleSave}
-                />
-              </div>
-            </div>
-          )}
-        </div>
+      <Card padding={cardPadding} variant="default">
+        {cardContent}
       </Card>
     </div>
   );

@@ -1,27 +1,41 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { Kbd } from '@astryxdesign/core/Kbd';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Button } from '@astryxdesign/core/Button';
-import { ArrowUpRight, Search } from 'lucide-react';
+import { ArrowUpRight, LayoutGrid, List, Pin, Search } from 'lucide-react';
+import { SORT_OPTIONS } from '../themes';
 import { RepoCard, type UnifiedCardItem } from './RepoCard';
 import type {
   ActivityEvent,
+  Density,
   FilterTab,
+  ListLayout,
+  OverviewCols,
   RepoItem,
   RepoLocalMeta,
   RepoMetaMap,
+  SortBy,
   StarItem,
   SummaryData,
+  SurfaceStyle,
+  UiPrefs,
   ViewMode,
 } from '../types';
 
 interface WorkspacePaneProps {
   mode: ViewMode;
+  listLayout: ListLayout;
+  density: Density;
+  surfaceStyle: SurfaceStyle;
+  sortBy: SortBy;
+  overviewCols: OverviewCols;
   summary: SummaryData | null;
   repos: RepoItem[];
   stars: StarItem[];
@@ -38,6 +52,8 @@ interface WorkspacePaneProps {
   onSearchChange: (q: string) => void;
   onOpenUrl: (url: string) => void;
   onSaveMeta: (repoKey: string, nextMeta: RepoLocalMeta) => Promise<void>;
+  onUpdatePrefs: (patch: Partial<UiPrefs>) => void;
+  onNotify: (msg: string, type?: 'info' | 'error') => void;
   onRetry: () => void;
 }
 
@@ -52,6 +68,11 @@ const QUICK_LINKS = [
 
 export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   mode,
+  listLayout,
+  density,
+  surfaceStyle,
+  sortBy,
+  overviewCols,
   summary,
   repos,
   stars,
@@ -68,8 +89,12 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   onSearchChange,
   onOpenUrl,
   onSaveMeta,
+  onUpdatePrefs,
+  onNotify,
   onRetry,
 }) => {
+  const [kbdIndex, setKbdIndex] = useState<number>(-1);
+  const listHostRef = useRef<HTMLDivElement | null>(null);
   const query = searchQuery.trim().toLowerCase();
 
   const repoToCard = (r: RepoItem): UnifiedCardItem => ({
@@ -79,6 +104,8 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     url: r.url,
     language: r.language,
     metaText: `${r.updatedText}更新 · ${r.updatedDate}`,
+    updatedDate: r.updatedDate,
+    starsNum: r.stars,
     visibilityLabel: r.visibilityLabel,
     isPrivate: r.isPrivate,
     starsText: r.stars > 0 ? r.starsText : undefined,
@@ -92,38 +119,110 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     url: s.url,
     language: s.language,
     metaText: '开源收藏',
+    starsNum: parseFloat(s.starsText) || 0,
     starsText: s.starsText,
     showStarBadge: true,
   });
 
-  const matchesQuery = (item: UnifiedCardItem): boolean => {
-    if (!query) return true;
-    const note = repoMeta[item.key]?.note || '';
-    const localPath = repoMeta[item.key]?.localPath || '';
-    return (
-      item.title.toLowerCase().includes(query) ||
-      item.description.toLowerCase().includes(query) ||
-      item.language.toLowerCase().includes(query) ||
-      note.toLowerCase().includes(query) ||
-      localPath.toLowerCase().includes(query)
+  const { pinnedCards, regularCards, allSortedCards } = useMemo(() => {
+    const matchesQuery = (item: UnifiedCardItem): boolean => {
+      if (!query) return true;
+      const note = repoMeta[item.key]?.note || '';
+      const localPath = repoMeta[item.key]?.localPath || '';
+      return (
+        item.title.toLowerCase().includes(query) ||
+        item.description.toLowerCase().includes(query) ||
+        item.language.toLowerCase().includes(query) ||
+        note.toLowerCase().includes(query) ||
+        localPath.toLowerCase().includes(query)
+      );
+    };
+
+    let base: UnifiedCardItem[] = [];
+    if (activeTab === 'stars') {
+      base = stars.map(starToCard).filter(matchesQuery);
+    } else if (activeTab === 'public') {
+      base = repos.filter((r) => !r.isPrivate).map(repoToCard).filter(matchesQuery);
+    } else if (activeTab === 'private') {
+      base = repos.filter((r) => r.isPrivate).map(repoToCard).filter(matchesQuery);
+    } else if (activeTab === 'all') {
+      base = repos.map(repoToCard).filter(matchesQuery);
+    }
+
+    const compare = (a: UnifiedCardItem, b: UnifiedCardItem): number => {
+      if (sortBy === 'stars') {
+        return (b.starsNum || 0) - (a.starsNum || 0);
+      }
+      if (sortBy === 'noted') {
+        const aNoted = repoMeta[a.key]?.note || repoMeta[a.key]?.localPath ? 1 : 0;
+        const bNoted = repoMeta[b.key]?.note || repoMeta[b.key]?.localPath ? 1 : 0;
+        if (aNoted !== bNoted) return bNoted - aNoted;
+      }
+      if (sortBy === 'name') {
+        return a.title.localeCompare(b.title);
+      }
+      return 0;
+    };
+
+    const pinned = base.filter((c) => repoMeta[c.key]?.pinned).sort(compare);
+    const regular = base.filter((c) => !repoMeta[c.key]?.pinned).sort(compare);
+    return {
+      pinnedCards: pinned,
+      regularCards: regular,
+      allSortedCards: [...pinned, ...regular],
+    };
+  }, [activeTab, query, repoMeta, repos, sortBy, stars]);
+
+  const visibleEvents = useMemo(() => {
+    if (!query) return events;
+    return events.filter(
+      (ev) => ev.repo.toLowerCase().includes(query) || ev.action.toLowerCase().includes(query),
     );
-  };
+  }, [events, query]);
 
-  let visibleCards: UnifiedCardItem[] = [];
-  if (activeTab === 'stars') {
-    visibleCards = stars.map(starToCard).filter(matchesQuery);
-  } else if (activeTab === 'public') {
-    visibleCards = repos.filter((r) => !r.isPrivate).map(repoToCard).filter(matchesQuery);
-  } else if (activeTab === 'private') {
-    visibleCards = repos.filter((r) => r.isPrivate).map(repoToCard).filter(matchesQuery);
-  } else if (activeTab === 'all') {
-    visibleCards = repos.map(repoToCard).filter(matchesQuery);
-  }
+  useEffect(() => {
+    setKbdIndex(-1);
+  }, [activeTab, query, sortBy]);
 
-  const visibleEvents = events.filter((ev) => {
-    if (!query) return true;
-    return ev.repo.toLowerCase().includes(query) || ev.action.toLowerCase().includes(query);
-  });
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (mode === 'github') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditingOtherInput =
+        activeEl &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') &&
+        !searchInputRef.current?.contains(activeEl);
+      if (isEditingOtherInput) return;
+
+      if (e.key === 'ArrowDown') {
+        if (allSortedCards.length === 0) return;
+        e.preventDefault();
+        setKbdIndex((prev) => {
+          const next = prev < allSortedCards.length - 1 ? prev + 1 : 0;
+          const target = listHostRef.current?.querySelector(`[data-kbd-index="${next}"]`);
+          target?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
+      } else if (e.key === 'ArrowUp') {
+        if (allSortedCards.length === 0) return;
+        e.preventDefault();
+        setKbdIndex((prev) => {
+          const next = prev > 0 ? prev - 1 : allSortedCards.length - 1;
+          const target = listHostRef.current?.querySelector(`[data-kbd-index="${next}"]`);
+          target?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
+      } else if (e.key === 'Enter' && kbdIndex >= 0 && allSortedCards[kbdIndex]) {
+        const isInSearch = searchInputRef.current?.contains(activeEl);
+        if (isInSearch || activeEl === document.body) {
+          e.preventDefault();
+          onOpenUrl(allSortedCards[kbdIndex].url);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [allSortedCards, kbdIndex, mode, onOpenUrl, searchInputRef]);
 
   const isUrlActive = (url: string): boolean => {
     if (!currentUrl || !url) return false;
@@ -194,10 +293,37 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         <SegmentedControlItem value="stars" label="收藏" />
         {includeActivityTab && <SegmentedControlItem value="activity" label="动态" />}
       </SegmentedControl>
+      {(!includeActivityTab || activeTab !== 'activity') && (
+        <div className="wb-list-controls">
+          <div className="wb-list-controls-left">
+            <IconButton
+              label={listLayout === 'card' ? '切到紧凑清单' : '切到卡片视图'}
+              tooltip={listLayout === 'card' ? '切换为紧凑清单（一屏看更多）' : '切换为卡片视图'}
+              icon={listLayout === 'card' ? <List size={14} /> : <LayoutGrid size={14} />}
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                onUpdatePrefs({ listLayout: listLayout === 'card' ? 'compact' : 'card' })
+              }
+            />
+            {SORT_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`wb-sort-chip${sortBy === opt.value ? ' is-active' : ''}`}
+                onClick={() => onUpdatePrefs({ sortBy: opt.value })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <span className="wb-meta">{allSortedCards.length} 项</span>
+        </div>
+      )}
     </>
   );
 
-  const renderMainList = (showActivity: boolean) => {
+  const renderMainList = (showActivity: boolean, useGridInOverview = false) => {
     if (dataError) {
       return (
         <EmptyState
@@ -236,7 +362,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         );
       }
       return (
-        <div className="wb-scroll-list">
+        <div className="wb-scroll-list" ref={listHostRef}>
           {visibleEvents.map((ev, idx) => (
             <button
               key={`${ev.repo}-${idx}`}
@@ -253,7 +379,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       );
     }
 
-    if (visibleCards.length === 0) {
+    if (allSortedCards.length === 0) {
       return (
         <EmptyState
           title="没有匹配的仓库或零件"
@@ -275,24 +401,63 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     }
 
     return (
-      <div className="wb-scroll-list">
-        {visibleCards.map((item) => (
+      <div
+        className={`wb-scroll-list${useGridInOverview ? ' is-grid' : ''}`}
+        ref={listHostRef}
+      >
+        {pinnedCards.length > 0 && (
+          <div className="wb-section-tag" style={useGridInOverview ? { gridColumn: '1 / -1' } : undefined}>
+            <Pin size={12} />
+            <span>已置顶（{pinnedCards.length}）</span>
+          </div>
+        )}
+        {pinnedCards.map((item, idx) => (
           <RepoCard
             key={item.key}
             item={item}
             meta={repoMeta[item.key]}
             isActiveUrl={isUrlActive(item.url)}
+            isKbdFocused={kbdIndex === idx}
+            kbdIndex={idx}
+            listLayout={listLayout}
+            density={density}
+            surfaceStyle={surfaceStyle}
             onOpenUrl={onOpenUrl}
             onSaveMeta={onSaveMeta}
+            onNotify={onNotify}
           />
         ))}
+        {pinnedCards.length > 0 && regularCards.length > 0 && (
+          <div className="wb-section-tag" style={useGridInOverview ? { gridColumn: '1 / -1' } : undefined}>
+            <span>全部条目</span>
+          </div>
+        )}
+        {regularCards.map((item, idx) => {
+          const globalIdx = pinnedCards.length + idx;
+          return (
+            <RepoCard
+              key={item.key}
+              item={item}
+              meta={repoMeta[item.key]}
+              isActiveUrl={isUrlActive(item.url)}
+              isKbdFocused={kbdIndex === globalIdx}
+              kbdIndex={globalIdx}
+              listLayout={listLayout}
+              density={density}
+              surfaceStyle={surfaceStyle}
+              onOpenUrl={onOpenUrl}
+              onSaveMeta={onSaveMeta}
+              onNotify={onNotify}
+            />
+          );
+        })}
       </div>
     );
   };
 
   if (mode === 'overview') {
     return (
-      <div className="wb-overview">
+      <div className={`wb-overview ${overviewCols === 2 ? 'cols-2' : 'cols-3'}`}>
         <div className="wb-col">
           <Card padding={3} variant="default">
             <Heading level={5}>账号概览</Heading>
@@ -324,56 +489,58 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
         <div className="wb-col">
           {renderSearchAndTabs(false)}
-          {renderMainList(false)}
+          {renderMainList(false, overviewCols === 2 && listLayout === 'card')}
         </div>
 
-        <div className="wb-col">
-          <Card padding={3} variant="default">
-            <Heading level={5}>核心仓库状态</Heading>
-            <div className="wb-quick-list" style={{ marginTop: 8 }}>
-              {featured.map((repo) => (
-                <button
-                  key={repo.name}
-                  type="button"
-                  className="wb-quick-link"
-                  onClick={() => onOpenUrl(repo.url)}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div className="wb-repo-title" style={{ fontSize: 15 }}>
-                      {repo.name}
+        {overviewCols === 3 && (
+          <div className="wb-col">
+            <Card padding={3} variant="default">
+              <Heading level={5}>核心仓库状态</Heading>
+              <div className="wb-quick-list" style={{ marginTop: 8 }}>
+                {featured.map((repo) => (
+                  <button
+                    key={repo.name}
+                    type="button"
+                    className="wb-quick-link"
+                    onClick={() => onOpenUrl(repo.url)}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="wb-repo-title" style={{ fontSize: 15 }}>
+                        {repo.name}
+                      </div>
+                      <div className="wb-meta">
+                        {repo.language} · {repo.visibilityLabel} · {repo.updatedText}
+                      </div>
                     </div>
-                    <div className="wb-meta">
-                      {repo.language} · {repo.visibilityLabel} · {repo.updatedText}
-                    </div>
-                  </div>
-                  <ArrowUpRight size={14} />
-                </button>
-              ))}
-            </div>
-          </Card>
+                    <ArrowUpRight size={14} />
+                  </button>
+                ))}
+              </div>
+            </Card>
 
-          <Card padding={3} variant="default">
-            <Heading level={5}>最近 GitHub 动态</Heading>
-            <div className="wb-scroll-list" style={{ marginTop: 8, maxHeight: 360 }}>
-              {events.map((ev, idx) => (
-                <button
-                  key={`${ev.repo}-${idx}`}
-                  type="button"
-                  className="wb-activity-item"
-                  onClick={() => onOpenUrl(ev.url)}
-                >
-                  <span className="wb-repo-title" style={{ fontSize: 14 }}>
-                    {ev.repo}
-                  </span>
-                  <span className="wb-repo-desc" style={{ fontSize: 13 }}>
-                    {ev.action}
-                  </span>
-                  <span className="wb-meta">{ev.timeText}</span>
-                </button>
-              ))}
-            </div>
-          </Card>
-        </div>
+            <Card padding={3} variant="default">
+              <Heading level={5}>最近 GitHub 动态</Heading>
+              <div className="wb-scroll-list" style={{ marginTop: 8, maxHeight: 360 }}>
+                {events.map((ev, idx) => (
+                  <button
+                    key={`${ev.repo}-${idx}`}
+                    type="button"
+                    className="wb-activity-item"
+                    onClick={() => onOpenUrl(ev.url)}
+                  >
+                    <span className="wb-repo-title" style={{ fontSize: 14 }}>
+                      {ev.repo}
+                    </span>
+                    <span className="wb-repo-desc" style={{ fontSize: 13 }}>
+                      {ev.action}
+                    </span>
+                    <span className="wb-meta">{ev.timeText}</span>
+                  </button>
+                ))}
+              </div>
+            </Card>
+          </div>
+        )}
       </div>
     );
   }
@@ -382,7 +549,21 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     <aside className="wb-sidebar">
       {renderKpiGrid()}
       {renderSearchAndTabs(true)}
-      {renderMainList(true)}
+      {renderMainList(true, false)}
+      <footer className="wb-kbd-footer">
+        <span className="wb-kbd-pair">
+          <Kbd keys="Ctrl+K" /> 搜索
+        </span>
+        <span className="wb-kbd-pair">
+          <Kbd keys="↑↓" /> 切换
+        </span>
+        <span className="wb-kbd-pair">
+          <Kbd keys="Enter" /> 打开
+        </span>
+        <span className="wb-kbd-pair">
+          <Kbd keys="Ctrl+," /> 外观
+        </span>
+      </footer>
     </aside>
   );
 };

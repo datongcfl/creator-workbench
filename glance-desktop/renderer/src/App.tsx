@@ -101,8 +101,15 @@ export const App: React.FC = () => {
     setDataError(null);
 
     try {
+      let refreshFailed = false;
+      let refreshErrText = '';
       if (forceRefresh) {
-        await fetch(`${BRIDGE_BASE}/api/refresh`);
+        const refreshRes = await fetch(`${BRIDGE_BASE}/api/refresh`);
+        const refreshJson = await refreshRes.json().catch(() => null);
+        if (!refreshRes.ok || refreshJson?.ok === false || refreshJson?.stale === true) {
+          refreshFailed = true;
+          refreshErrText = refreshJson?.error || '刷新失败，当前保留历史缓存';
+        }
       }
       const [sumRes, reposRes, starsRes, actRes, inboxRes] = await Promise.all([
         fetch(`${BRIDGE_BASE}/api/summary`),
@@ -127,8 +134,17 @@ export const App: React.FC = () => {
       setFeatured(actJson.featured || []);
       setEvents(actJson.events || []);
       setInboxCount(Number(inboxJson?.totalCount) || 0);
+      const anyStale = Boolean(
+        sumJson?.stale || reposJson?.stale || starsJson?.stale || actJson?.stale || inboxJson?.stale,
+      );
       if (forceRefresh) {
-        showToast('已同步最新 GitHub 仓库、审片与星标');
+        if (refreshFailed || anyStale) {
+          const msg = refreshErrText || '部分数据源回源失败，当前保留历史缓存';
+          setDataError(msg);
+          showToast(`刷新未完全成功（保留历史缓存）：${msg}`, 'error');
+        } else {
+          showToast('已同步最新 GitHub 仓库、审片与星标');
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '无法连接本地 GitHub 桥接服务';

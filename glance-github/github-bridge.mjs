@@ -1,7 +1,14 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/write-guard.js');
+const { DualGateEngine } = require('../glance-desktop/dual-gate-engine.js');
+const { AuditLog } = require('../glance-desktop/audit-log.js');
 
 const execFileAsync = promisify(execFile);
 const HOST = '127.0.0.1';
@@ -33,6 +40,20 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 };
+
+const WRITE_PATHS = new Set([
+  '/api/inbox/approve',
+  '/api/inbox/reject',
+  '/api/issues/create',
+  '/api/parts/star',
+]);
+
+function timingSafeMatch(expected, actual) {
+  const a = Buffer.from(String(expected || ''), 'utf8');
+  const b = Buffer.from(String(actual || ''), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 function assertRepoName(repo) {
   if (typeof repo !== 'string' || !/^[A-Za-z0-9._-]+$/.test(repo)) {
@@ -113,12 +134,71 @@ export function createBridge(options = {}) {
 
   const cache = new Map();
   const inflight = new Map();
+  const keyVersions = new Map();
   let cachedOwner =
     options.initialOwner !== undefined
       ? String(options.initialOwner || '').trim()
       : process.env.GITHUB_OWNER
         ? String(process.env.GITHUB_OWNER).trim()
         : '';
+
+  const userDataDir =
+    options.userDataDir !== undefined
+      ? String(options.userDataDir || '').trim()
+      : process.env.WORKBENCH_USER_DATA
+        ? String(process.env.WORKBENCH_USER_DATA).trim()
+        : '';
+  const dualGateEngine =
+    options.dualGateEngine || (userDataDir ? new DualGateEngine(userDataDir, null) : null);
+  const auditLog = options.auditLog || (userDataDir ? new AuditLog(userDataDir) : null);
+  const bridgeWriteGateway =
+    options.writeGateway ||
+    new WriteGateway({
+      dualGateEngine,
+      auditLog,
+      getOwner: () => cachedOwner,
+      allowWrites: options.allowWrites !== false,
+      writeToken:
+        options.writeToken !== undefined
+          ? options.writeToken
+          : process.env.WORKBENCH_WRITE_TOKEN || null,
+      requireToken: Boolean(options.requireToken),
+    });
+
+  function authorizeWrite(request) {
+    const auth = bridgeWriteGateway.authorize(request);
+    if (!auth.allowed) {
+      if (bridgeWriteGateway.auditLog) {
+        bridgeWriteGateway.safeAppendAudit({
+          action: String(request?.action || 'unknown'),
+          owner: String(request?.owner || cachedOwner || ''),
+          repo: String(request?.repo || request?.fullName || ''),
+          number: request?.number ?? null,
+          kind: request?.kind || null,
+          headSha: String(request?.expectedHeadSha || ''),
+          gateRecordId: String(request?.gateRecordId || ''),
+          ok: false,
+          blocked: true,
+          error: auth.reason,
+          detail: '本地桥统一写入网关拦截',
+        });
+      }
+      throw new WriteAuthorizationError(auth.reason);
+    }
+    return auth;
+  }
+
+  function nextKeyVersion(key) {
+    const next = (keyVersions.get(key) || 0) + 1;
+    keyVersions.set(key, next);
+    return next;
+  }
+
+  function invalidateKey(key) {
+    nextKeyVersion(key);
+    cache.delete(key);
+    inflight.delete(key);
+  }
 
   function formatRelativeZh(iso) {
     if (!iso) return '未知';
@@ -159,12 +239,40 @@ export function createBridge(options = {}) {
     if (!forceRefresh && inflight.has(key)) {
       return inflight.get(key);
     }
+
+    const reqVersion = nextKeyVersion(key);
     const promise = loader()
-      .then((data) => {
+      .then(async (data) => {
+        if (inflight.get(key) === promise) {
+          inflight.delete(key);
+        }
+        const currentVersion = keyVersions.get(key) || 0;
+        if (reqVersion < currentVersion) {
+          const latest = cache.get(key);
+          if (latest && latest.version > reqVersion) {
+            return {
+              data: latest.data,
+              fetchedAt: latest.fetchedAt,
+              stale: false,
+              staleError: null,
+              superseded: true,
+            };
+          }
+          if (inflight.has(key)) {
+            return inflight.get(key);
+          }
+          return {
+            data,
+            fetchedAt: new Date(now()).toISOString(),
+            stale: true,
+            staleError: '旧请求已被更新的刷新或写入替代，未写入缓存',
+            superseded: true,
+          };
+        }
+
         const ts = now();
         const fetchedAt = new Date(ts).toISOString();
-        cache.set(key, { at: ts, fetchedAt, data });
-        inflight.delete(key);
+        cache.set(key, { version: reqVersion, at: ts, fetchedAt, data });
         return {
           data,
           fetchedAt,
@@ -173,11 +281,24 @@ export function createBridge(options = {}) {
         };
       })
       .catch((err) => {
-        inflight.delete(key);
-        if (hit) {
+        if (inflight.get(key) === promise) {
+          inflight.delete(key);
+        }
+        const latest = cache.get(key);
+        if (latest && latest.version > reqVersion) {
           return {
-            data: hit.data,
-            fetchedAt: hit.fetchedAt,
+            data: latest.data,
+            fetchedAt: latest.fetchedAt,
+            stale: false,
+            staleError: null,
+            superseded: true,
+          };
+        }
+        const fallback = latest || hit;
+        if (fallback) {
+          return {
+            data: fallback.data,
+            fetchedAt: fallback.fetchedAt,
             stale: true,
             staleError: err?.message || 'GitHub 回源失败，当前展示为历史缓存',
           };
@@ -254,9 +375,9 @@ export function createBridge(options = {}) {
     return meta.data.items;
   }
 
-  async function loadStars({ forceRefresh = false } = {}) {
+  async function loadStarsMeta({ forceRefresh = false } = {}) {
     const owner = await resolveOwner();
-    return getCached(
+    return getCachedWithMeta(
       'stars',
       async () => {
         const raw = await runGhJson(['api', `users/${owner}/starred?per_page=60`]);
@@ -270,6 +391,11 @@ export function createBridge(options = {}) {
       },
       { forceRefresh },
     );
+  }
+
+  async function loadStars(opts) {
+    const meta = await loadStarsMeta(opts);
+    return meta.data;
   }
 
   function mapEventZh(ev, owner) {
@@ -292,13 +418,13 @@ export function createBridge(options = {}) {
     return { repo, action, timeText, url };
   }
 
-  async function loadActivity({ forceRefresh = false } = {}) {
+  async function loadActivityMeta({ forceRefresh = false } = {}) {
     const owner = await resolveOwner();
-    return getCached(
+    return getCachedWithMeta(
       'activity',
       async () => {
         const [repos, rawEvents] = await Promise.all([
-          loadAllRepos({ forceRefresh }),
+          loadAllRepos(),
           runGhJson(['api', `users/${owner}/events?per_page=15`]),
         ]);
         const featured = repos.slice(0, 5);
@@ -311,15 +437,23 @@ export function createBridge(options = {}) {
     );
   }
 
+  async function loadActivity(opts) {
+    const meta = await loadActivityMeta(opts);
+    return meta.data;
+  }
+
   async function loadSummary({ forceRefresh = false } = {}) {
-    const [owner, reposMeta, stars] = await Promise.all([
+    const [owner, reposMeta, starsMeta] = await Promise.all([
       resolveOwner(),
       loadAllReposMeta({ forceRefresh }),
-      loadStars({ forceRefresh }),
+      loadStarsMeta({ forceRefresh }),
     ]);
     const repos = reposMeta.data.items;
+    const stars = starsMeta.data;
     const publicCount = repos.filter((r) => !r.isPrivate).length;
     const privateCount = repos.filter((r) => r.isPrivate).length;
+    const stale = Boolean(reposMeta.stale || starsMeta.stale);
+    const staleError = [reposMeta.staleError, starsMeta.staleError].filter(Boolean).join('；') || null;
     return {
       owner,
       totalRepos: repos.length,
@@ -328,8 +462,8 @@ export function createBridge(options = {}) {
       recentStarsCount: stars.length,
       latestUpdate: repos[0]?.updatedText || '未知',
       fetchedAt: reposMeta.fetchedAt,
-      stale: reposMeta.stale,
-      staleError: reposMeta.staleError,
+      stale,
+      staleError,
       truncated: reposMeta.data.truncated,
       truncationWarning: reposMeta.data.truncationWarning,
     };
@@ -598,7 +732,20 @@ export function createBridge(options = {}) {
     });
   }
 
-  async function approveInboxItem({ repo: repoRaw, number: numRaw, kind, comment, expectedHeadSha }) {
+  async function approveInboxItem(
+    { repo: repoRaw, number: numRaw, kind, comment, expectedHeadSha, gateRecordId },
+    authMeta = {},
+  ) {
+    authorizeWrite({
+      action: kind === 'pr' ? 'pr_merge' : 'issue_close',
+      repo: repoRaw,
+      number: numRaw,
+      kind: kind || 'issue',
+      expectedHeadSha,
+      gateRecordId,
+      writeToken: authMeta?.writeToken,
+    });
+
     const owner = await resolveOwner();
     const repo = assertRepoName(repoRaw);
     const number = assertNumber(numRaw);
@@ -675,8 +822,8 @@ export function createBridge(options = {}) {
       }
     }
 
-    cache.delete('inbox');
-    cache.delete('repos');
+    invalidateKey('inbox');
+    invalidateKey('repos');
     return {
       ok: true,
       owner,
@@ -689,7 +836,18 @@ export function createBridge(options = {}) {
     };
   }
 
-  async function rejectInboxItem({ repo: repoRaw, number: numRaw, kind, reason, closeItem }) {
+  async function rejectInboxItem(
+    { repo: repoRaw, number: numRaw, kind, reason, closeItem },
+    authMeta = {},
+  ) {
+    authorizeWrite({
+      action: kind === 'pr' ? 'pr_reject' : 'issue_reject',
+      repo: repoRaw,
+      number: numRaw,
+      kind: kind || 'pr',
+      writeToken: authMeta?.writeToken,
+    });
+
     const owner = await resolveOwner();
     const repo = assertRepoName(repoRaw);
     const number = assertNumber(numRaw);
@@ -707,7 +865,7 @@ export function createBridge(options = {}) {
         await runGhRaw(['issue', 'close', String(number), '--repo', slug]);
       }
     }
-    cache.delete('inbox');
+    invalidateKey('inbox');
     return {
       ok: true,
       owner,
@@ -870,16 +1028,49 @@ export function createBridge(options = {}) {
   }
 
   async function refreshAll() {
-    await Promise.all([
-      loadAllReposMeta({ forceRefresh: true }),
-      loadStars({ forceRefresh: true }),
-      loadActivity({ forceRefresh: true }),
-      loadInboxMeta({ forceRefresh: true }),
-    ]);
-    return { ok: true, summary: await loadSummary() };
+    const sources = [
+      ['repos', loadAllReposMeta({ forceRefresh: true })],
+      ['stars', loadStarsMeta({ forceRefresh: true })],
+      ['activity', loadActivityMeta({ forceRefresh: true })],
+      ['inbox', loadInboxMeta({ forceRefresh: true })],
+    ];
+    const settled = await Promise.allSettled(sources.map(([, p]) => p));
+
+    const errors = [];
+    settled.forEach((result, idx) => {
+      const label = sources[idx][0];
+      if (result.status === 'rejected') {
+        errors.push(`${label}: ${result.reason?.message || '回源失败'}`);
+      } else if (result.value?.stale) {
+        errors.push(`${label}: ${result.value.staleError || '回源失败，已回退旧缓存'}`);
+      }
+    });
+
+    let summary = null;
+    try {
+      summary = await loadSummary();
+    } catch {
+      summary = null;
+    }
+
+    return {
+      ok: errors.length === 0,
+      stale: errors.length > 0,
+      errors,
+      error: errors.length > 0 ? errors.join('；') : null,
+      summary,
+    };
   }
 
-  async function createIssue(body) {
+  async function createIssue(body, authMeta = {}) {
+    authorizeWrite({
+      action: 'issue_create',
+      repo: body?.repo,
+      kind: 'issue',
+      title: body?.title,
+      writeToken: authMeta?.writeToken,
+    });
+
     const owner = await resolveOwner();
     const repo = assertRepoName(body.repo);
     const title = String(body.title || '').trim();
@@ -896,15 +1087,22 @@ export function createBridge(options = {}) {
         String(body.body || '').trim() || '由工作台巡检建议自动创建。',
       ])
     ).trim();
-    cache.delete('inbox');
+    invalidateKey('inbox');
     return { ok: true, owner, repo, url: issueUrl };
   }
 
-  async function toggleStarPart(body) {
+  async function toggleStarPart(body, authMeta = {}) {
+    const star = Boolean(body?.star);
+    authorizeWrite({
+      action: star ? 'repo_star' : 'repo_unstar',
+      fullName: body?.fullName,
+      repo: String(body?.fullName || ''),
+      writeToken: authMeta?.writeToken,
+    });
+
     const fullName = assertFullName(body.fullName);
-    const star = Boolean(body.star);
     await runGhRaw(['api', '-X', star ? 'PUT' : 'DELETE', `user/starred/${fullName}`]);
-    cache.delete('stars');
+    invalidateKey('stars');
     return { ok: true, starred: star };
   }
 
@@ -913,7 +1111,9 @@ export function createBridge(options = {}) {
     resolveOwner,
     loadAllReposMeta,
     loadAllRepos,
+    loadStarsMeta,
     loadStars,
+    loadActivityMeta,
     loadActivity,
     loadSummary,
     loadInboxMeta,
@@ -930,17 +1130,57 @@ export function createBridge(options = {}) {
   };
 }
 
-export function startBridgeServer(bridge = createBridge(), { host = HOST, port = PORT } = {}) {
+export function startBridgeServer(
+  bridge = createBridge(),
+  {
+    host = HOST,
+    port = PORT,
+    writeToken = process.env.WORKBENCH_WRITE_TOKEN || null,
+    requireWriteToken = true,
+    autoWarmup = true,
+  } = {},
+) {
+  const cleanWriteToken = writeToken ? String(writeToken).trim() : null;
+
   const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
+    const isWritePath = WRITE_PATHS.has(reqUrl.pathname);
+
     if (req.method === 'OPTIONS') {
+      if (isWritePath) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '禁止写接口跨源预检', code: 'WRITE_FORBIDDEN' }));
+        return;
+      }
       res.writeHead(204, CORS_HEADERS);
       res.end();
       return;
     }
 
+    if (isWritePath && req.headers.origin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '本地桥写接口禁止浏览器跨源访问', code: 'WRITE_FORBIDDEN' }));
+      return;
+    }
+
     try {
-      const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
+      const reqWriteToken = String(req.headers['x-workbench-write-token'] || '').trim();
+      if (isWritePath && requireWriteToken) {
+        if (!cleanWriteToken || !timingSafeMatch(cleanWriteToken, reqWriteToken)) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              error: '缺少或无效的写入授权令牌（X-Workbench-Write-Token）',
+              code: 'WRITE_FORBIDDEN',
+            }),
+          );
+          return;
+        }
+      }
+
+      const authMeta = { writeToken: reqWriteToken };
       let payload = null;
+      let statusCode = 200;
 
       if (reqUrl.pathname === '/api/whoami') {
         const owner = await bridge.resolveOwner();
@@ -968,12 +1208,27 @@ export function startBridgeServer(bridge = createBridge(), { host = HOST, port =
           truncationWarning: reposMeta.data.truncationWarning,
         };
       } else if (reqUrl.pathname === '/api/stars') {
-        const items = await bridge.loadStars();
-        payload = { count: items.length, items };
+        const starsMeta = await bridge.loadStarsMeta();
+        payload = {
+          count: starsMeta.data.length,
+          items: starsMeta.data,
+          fetchedAt: starsMeta.fetchedAt,
+          stale: starsMeta.stale,
+          staleError: starsMeta.staleError,
+        };
       } else if (reqUrl.pathname === '/api/activity') {
-        payload = await bridge.loadActivity();
+        const actMeta = await bridge.loadActivityMeta();
+        payload = {
+          ...actMeta.data,
+          fetchedAt: actMeta.fetchedAt,
+          stale: actMeta.stale,
+          staleError: actMeta.staleError,
+        };
       } else if (reqUrl.pathname === '/api/refresh') {
         payload = await bridge.refreshAll();
+        if (!payload.ok) {
+          statusCode = 502;
+        }
       } else if (reqUrl.pathname === '/api/inbox') {
         payload = await bridge.loadInbox();
       } else if (reqUrl.pathname === '/api/inbox/detail') {
@@ -984,15 +1239,15 @@ export function startBridgeServer(bridge = createBridge(), { host = HOST, port =
         );
       } else if (reqUrl.pathname === '/api/inbox/approve' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        payload = await bridge.approveInboxItem(body);
+        payload = await bridge.approveInboxItem(body, authMeta);
       } else if (reqUrl.pathname === '/api/inbox/reject' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        payload = await bridge.rejectInboxItem(body);
+        payload = await bridge.rejectInboxItem(body, authMeta);
       } else if (reqUrl.pathname === '/api/patrol') {
         payload = await bridge.buildPatrolReport();
       } else if (reqUrl.pathname === '/api/issues/create' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        payload = await bridge.createIssue(body);
+        payload = await bridge.createIssue(body, authMeta);
       } else if (reqUrl.pathname === '/api/parts/search' && req.method === 'POST') {
         const body = await readJsonBody(req);
         payload = await bridge.searchParts(body);
@@ -1000,34 +1255,56 @@ export function startBridgeServer(bridge = createBridge(), { host = HOST, port =
         payload = await bridge.loadRepoContext(reqUrl.searchParams.get('repo') || '');
       } else if (reqUrl.pathname === '/api/parts/star' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        payload = await bridge.toggleStarPart(body);
+        payload = await bridge.toggleStarPart(body, authMeta);
       } else {
-        res.writeHead(404, { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+        res.writeHead(404, {
+          ...(isWritePath ? {} : CORS_HEADERS),
+          'Content-Type': 'application/json; charset=utf-8',
+        });
         res.end(JSON.stringify({ error: 'Not Found' }));
         return;
       }
 
-      res.writeHead(200, {
-        ...CORS_HEADERS,
+      res.writeHead(statusCode, {
+        ...(isWritePath ? {} : CORS_HEADERS),
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       });
       res.end(JSON.stringify(payload));
     } catch (err) {
-      res.writeHead(500, { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: err?.message || 'GitHub Bridge Error' }));
+      const errStatus =
+        err?.statusCode === 403 || err instanceof WriteAuthorizationError ? 403 : 500;
+      res.writeHead(errStatus, {
+        ...(isWritePath ? {} : CORS_HEADERS),
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(
+        JSON.stringify({
+          error: err?.message || 'GitHub Bridge Error',
+          ...(errStatus === 403 ? { code: 'WRITE_FORBIDDEN' } : {}),
+        }),
+      );
     }
   });
 
+  let refreshTimer = null;
   server.listen(port, host, () => {
     console.log(`GitHub Bridge listening at http://${host}:${port}`);
-    bridge
-      .resolveOwner()
-      .then(() => bridge.refreshAll())
-      .catch(() => {});
-    setInterval(() => {
-      bridge.refreshAll().catch(() => {});
-    }, CACHE_TTL_MS);
+    if (autoWarmup) {
+      bridge
+        .resolveOwner()
+        .then(() => bridge.refreshAll())
+        .catch(() => {});
+      refreshTimer = setInterval(() => {
+        bridge.refreshAll().catch(() => {});
+      }, CACHE_TTL_MS);
+    }
+  });
+  server.on('close', () => {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
   });
 
   return server;
@@ -1037,5 +1314,13 @@ const isMainModule =
   Boolean(process.argv[1]) && pathToFileURL(process.argv[1]).href === import.meta.url;
 
 if (isMainModule) {
-  startBridgeServer();
+  const token = process.env.WORKBENCH_WRITE_TOKEN || null;
+  const bridge = createBridge({
+    writeToken: token,
+    requireToken: true,
+  });
+  startBridgeServer(bridge, {
+    writeToken: token,
+    requireWriteToken: true,
+  });
 }

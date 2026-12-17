@@ -13,7 +13,7 @@ const { DualGateEngine } = require('../dual-gate-engine.js');
 const { AuditLog } = require('../audit-log.js');
 const { WriteGateway, ALLOWED_WRITE_ACTIONS } = require('../write-guard.js');
 const mcpClient = require('../mcp-client.js');
-import { createBridge } from '../../glance-github/github-bridge.mjs';
+import { createBridge, startBridgeServer } from '../../glance-github/github-bridge.mjs';
 
 function startMockApiServer() {
   const calls = [];
@@ -636,8 +636,26 @@ test('GitHub Bridge V1.2.2 atomic SHA merge, 31-item pagination, and stale-cache
     comments: idx % 3,
   });
 
+  const bridgeSetup = createTempSetup();
+  const bridgeAgent = new AgentEngine(bridgeSetup.dir);
+  const bridgeGate = new DualGateEngine(bridgeSetup.dir, bridgeAgent);
+  bridgeGate.writeHistory([
+    {
+      id: 'gate_ok_5',
+      gate: 'post',
+      status: 'complete',
+      verdict: 'pass',
+      canAuthorizeMerge: true,
+      targetRepo: 'demo',
+      targetInboxItem: { repo: 'demo', number: 5, kind: 'pr', headRefOid: 'sha_expected_123' },
+      targetHeadSha: 'sha_expected_123',
+    },
+  ]);
+
   const bridge = createBridge({
     initialOwner: 'owner',
+    dualGateEngine: bridgeGate,
+    auditLog: new AuditLog(bridgeSetup.dir),
     cacheTtlMs: 60_000,
     inboxPageSize: 30,
     inboxMaxPages: 5,
@@ -787,4 +805,257 @@ test('GitHub Bridge V1.2.2 atomic SHA merge, 31-item pagination, and stale-cache
   assert.match(gatePaneSrc, /formatGateCompletionNotice/);
   assert.match(gatePaneSrc, /把关未完成：/);
   assert.match(gatePaneSrc, /把关已阻断：/);
+  bridgeSetup.cleanup();
+});
+
+test('V1.2.3 refresh honesty, cache anti-regression, and bridge unified write authorization', async () => {
+  const setup = createTempSetup();
+  let upstreamFail = false;
+  let ghWriteCalls = 0;
+  let releaseSlowFetch;
+  let slowMode = false;
+  let fetchCount = 0;
+
+  const makeItem = (idx) => ({
+    number: idx,
+    title: `PR ${idx}`,
+    html_url: `https://github.com/owner/demo/pull/${idx}`,
+    repository_url: 'https://api.github.com/repos/owner/demo',
+    user: { login: 'owner' },
+    created_at: '2026-12-16T00:00:00.000Z',
+    updated_at: '2026-12-17T08:00:00.000Z',
+    comments: 0,
+  });
+
+  const agentEngine = new AgentEngine(setup.dir);
+  const gateEngine = new DualGateEngine(setup.dir, agentEngine);
+  const audit = new AuditLog(setup.dir);
+  gateEngine.writeHistory([
+    {
+      id: 'gate_ok_9',
+      gate: 'post',
+      status: 'complete',
+      verdict: 'pass',
+      canAuthorizeMerge: true,
+      targetRepo: 'demo',
+      targetInboxItem: { repo: 'demo', number: 9, kind: 'pr', headRefOid: 'sha_ok_9' },
+      targetHeadSha: 'sha_ok_9',
+    },
+  ]);
+
+  const bridge = createBridge({
+    initialOwner: 'owner',
+    dualGateEngine: gateEngine,
+    auditLog: audit,
+    writeToken: 'secret-token-123',
+    requireToken: true,
+    runGhRaw: async (args) => {
+      if (args[0] === 'pr' && (args[1] === 'merge' || args[1] === 'comment' || args[1] === 'close')) {
+        ghWriteCalls += 1;
+        return 'ok';
+      }
+      if (args[0] === 'issue') {
+        ghWriteCalls += 1;
+        return 'https://github.com/owner/demo/issues/99';
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return JSON.stringify({ headRefOid: 'sha_ok_9', state: 'OPEN', url: 'https://github.com/owner/demo/pull/9' });
+      }
+      if (args[0] === 'api') {
+        const endpoint = String(args[1] || '');
+        if (endpoint.startsWith('user/starred/')) {
+          ghWriteCalls += 1;
+          return '';
+        }
+        if (upstreamFail) {
+          throw new Error('GitHub 503 Upstream Error');
+        }
+        if (endpoint.startsWith('user/repos')) {
+          return JSON.stringify([
+            {
+              name: 'demo',
+              description: 'Demo',
+              private: false,
+              language: 'TypeScript',
+              stargazers_count: 1,
+              updated_at: '2026-12-17T08:00:00.000Z',
+              html_url: 'https://github.com/owner/demo',
+            },
+          ]);
+        }
+        if (endpoint.startsWith('users/owner/starred') || endpoint.startsWith('users/owner/events')) {
+          return JSON.stringify([]);
+        }
+        if (endpoint.startsWith('search/issues')) {
+          if (!endpoint.includes('is%3Apr')) {
+            return JSON.stringify({ total_count: 0, incomplete_results: false, items: [] });
+          }
+          fetchCount += 1;
+          const callNum = fetchCount;
+          if (slowMode && callNum === 1) {
+            await new Promise((resolve) => {
+              releaseSlowFetch = resolve;
+            });
+            return JSON.stringify({
+              total_count: 8,
+              incomplete_results: false,
+              items: Array.from({ length: 8 }, (_, i) => makeItem(i + 1)),
+            });
+          }
+          return JSON.stringify({
+            total_count: 9,
+            incomplete_results: false,
+            items: Array.from({ length: 9 }, (_, i) => makeItem(i + 1)),
+          });
+        }
+      }
+      return '{}';
+    },
+  });
+
+  // 1. Slow stale request (8 items) resolving AFTER newer forceRefresh (9 items) MUST NOT overwrite 9-item cache
+  slowMode = true;
+  const slowInboxPromise = bridge.loadInbox();
+  await new Promise((r) => setTimeout(r, 20));
+  const fastInbox = await bridge.loadInbox({ forceRefresh: true });
+  assert.equal(fastInbox.items.length, 9);
+  assert.equal(bridge.cache.get('inbox').data.items.length, 9);
+
+  releaseSlowFetch();
+  await slowInboxPromise;
+  const afterSlow = await bridge.loadInbox();
+  assert.equal(afterSlow.items.length, 9, 'Late 8-item response must never overwrite newer 9-item cache');
+  assert.equal(bridge.cache.get('inbox').data.items.length, 9);
+  slowMode = false;
+
+  // 2. HTTP server checks: /api/refresh failure -> 502 + ok:false, write routes -> unified 403 guards
+  const server = startBridgeServer(bridge, {
+    host: '127.0.0.1',
+    port: 0,
+    writeToken: 'secret-token-123',
+    requireWriteToken: true,
+    autoWarmup: false,
+  });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Warm up all caches, then fail upstream and call /api/refresh
+    const warmRes = await fetch(`${baseUrl}/api/refresh`);
+    assert.equal(warmRes.status, 200);
+    const warmJson = await warmRes.json();
+    assert.equal(warmJson.ok, true);
+
+    upstreamFail = true;
+    const failRefreshRes = await fetch(`${baseUrl}/api/refresh`);
+    assert.equal(failRefreshRes.status, 502, 'Failed /api/refresh with warm cache must return HTTP 502');
+    const failRefreshJson = await failRefreshRes.json();
+    assert.equal(failRefreshJson.ok, false);
+    assert.equal(failRefreshJson.stale, true);
+    assert.ok(failRefreshJson.errors.length > 0);
+    upstreamFail = false;
+
+    // All 4 HTTP write routes without token -> 403 and 0 gh write calls
+    const writeRoutes = [
+      ['/api/inbox/approve', { repo: 'demo', number: 9, kind: 'pr', expectedHeadSha: 'sha_ok_9' }],
+      ['/api/inbox/reject', { repo: 'demo', number: 9, kind: 'pr', reason: 'no' }],
+      ['/api/issues/create', { repo: 'demo', title: 'Test' }],
+      ['/api/parts/star', { fullName: 'owner/demo', star: true }],
+    ];
+    for (const [route, body] of writeRoutes) {
+      const res = await fetch(`${baseUrl}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 403, `${route} without token must return 403`);
+    }
+
+    // Cross-origin Origin header -> 403
+    const corsRes = await fetch(`${baseUrl}/api/issues/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+        'X-Workbench-Write-Token': 'secret-token-123',
+      },
+      body: JSON.stringify({ repo: 'demo', title: 'Evil' }),
+    });
+    assert.equal(corsRes.status, 403, 'Cross-origin POST to bridge write route must be rejected');
+
+    // Valid token + unapproved/drifted PR -> 403 by shared DualGateEngine
+    const driftedRes = await fetch(`${baseUrl}/api/inbox/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workbench-Write-Token': 'secret-token-123',
+      },
+      body: JSON.stringify({ repo: 'demo', number: 9, kind: 'pr', expectedHeadSha: 'sha_drifted' }),
+    });
+    assert.equal(driftedRes.status, 403, 'Drifted SHA must be blocked at bridge HTTP write route');
+    assert.equal(ghWriteCalls, 0, 'Blocked requests must execute 0 gh write commands');
+
+    // Valid token + approved PR + matching SHA -> 200
+    const okRes = await fetch(`${baseUrl}/api/inbox/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workbench-Write-Token': 'secret-token-123',
+      },
+      body: JSON.stringify({ repo: 'demo', number: 9, kind: 'pr', expectedHeadSha: 'sha_ok_9' }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(ghWriteCalls, 1);
+
+    // Read-only bridge (allowWrites: false) blocks all 4 write routes even with valid token
+    const roBridge = createBridge({
+      initialOwner: 'owner',
+      dualGateEngine: gateEngine,
+      auditLog: audit,
+      allowWrites: false,
+      writeToken: 'secret-token-123',
+      requireToken: true,
+      runGhRaw: async () => {
+        ghWriteCalls += 99;
+        return '';
+      },
+    });
+    const roServer = startBridgeServer(roBridge, {
+      host: '127.0.0.1',
+      port: 0,
+      writeToken: 'secret-token-123',
+      requireWriteToken: true,
+      autoWarmup: false,
+    });
+    await new Promise((resolve) => roServer.once('listening', resolve));
+    const roPort = roServer.address().port;
+    try {
+      for (const [route, body] of writeRoutes) {
+        const res = await fetch(`http://127.0.0.1:${roPort}${route}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Workbench-Write-Token': 'secret-token-123',
+          },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 403, `Read-only bridge must block ${route}`);
+      }
+      assert.equal(ghWriteCalls, 1);
+    } finally {
+      await new Promise((resolve) => roServer.close(resolve));
+    }
+
+    // App.tsx checks /api/refresh status before showing success toast
+    const appSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, '..', 'renderer', 'src', 'App.tsx'),
+      'utf8',
+    );
+    assert.match(appSrc, /refreshJson\?\.ok === false \|\| refreshJson\?\.stale === true/);
+    assert.match(appSrc, /刷新未完全成功/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    setup.cleanup();
+  }
 });

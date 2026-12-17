@@ -2,6 +2,7 @@ const { app, BrowserWindow, Menu, WebContentsView, dialog, ipcMain, nativeTheme,
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
 const { DualGateEngine } = require('./dual-gate-engine');
@@ -10,6 +11,7 @@ const { WriteGateway } = require('./write-guard');
 
 const BRIDGE_BASE = 'http://127.0.0.1:4782';
 const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
+const BRIDGE_WRITE_TOKEN = crypto.randomBytes(24).toString('hex');
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
@@ -192,6 +194,11 @@ async function ensureBridgeService() {
     const bridgeScript = path.join(GLANCE_DIR, 'github-bridge.mjs');
     const child = spawn(process.execPath.endsWith('node.exe') ? process.execPath : 'node', [bridgeScript], {
       cwd: GLANCE_DIR,
+      env: {
+        ...process.env,
+        WORKBENCH_USER_DATA: app.getPath('userData'),
+        WORKBENCH_WRITE_TOKEN: BRIDGE_WRITE_TOKEN,
+      },
       windowsHide: true,
       stdio: 'ignore',
       detached: false,
@@ -655,9 +662,16 @@ function registerIpc() {
 
   // V1.1 Agent Workbench IPC Handlers
   async function bridgeJson(pathname, method = 'GET', body = undefined) {
+    const headers = {};
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (method !== 'GET') {
+      headers['X-Workbench-Write-Token'] = BRIDGE_WRITE_TOKEN;
+    }
     const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const json = await res.json();
@@ -715,7 +729,12 @@ function registerIpc() {
       (auth) =>
         bridgeJson('/api/inbox/approve', 'POST', {
           ...params,
-          ...(isPr ? { expectedHeadSha: auth.headSha || params?.expectedHeadSha } : {}),
+          ...(isPr
+            ? {
+                expectedHeadSha: auth.headSha || params?.expectedHeadSha,
+                gateRecordId: auth.gateRecordId || params?.gateRecordId,
+              }
+            : {}),
         }),
     );
   });

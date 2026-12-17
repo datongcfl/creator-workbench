@@ -1,3 +1,5 @@
+const crypto = require('crypto');
+
 const ALLOWED_WRITE_ACTIONS = [
   'pr_merge',
   'issue_close',
@@ -8,20 +10,61 @@ const ALLOWED_WRITE_ACTIONS = [
   'repo_unstar',
 ];
 
+class WriteAuthorizationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'WriteAuthorizationError';
+    this.statusCode = 403;
+    this.code = 'WRITE_FORBIDDEN';
+  }
+}
+
 function isPositiveInt(val) {
   const n = Number(val);
   return Number.isInteger(n) && n > 0;
 }
 
+function timingSafeMatch(expected, actual) {
+  const a = Buffer.from(String(expected || ''), 'utf8');
+  const b = Buffer.from(String(actual || ''), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 class WriteGateway {
-  constructor({ dualGateEngine, auditLog, getOwner = () => '', allowWrites = true } = {}) {
+  constructor({
+    dualGateEngine,
+    auditLog,
+    getOwner = () => '',
+    allowWrites = true,
+    writeToken = null,
+    requireToken = false,
+  } = {}) {
     this.dualGateEngine = dualGateEngine;
     this.auditLog = auditLog;
     this.getOwner = typeof getOwner === 'function' ? getOwner : () => String(getOwner || '');
     this.allowWrites = allowWrites !== false;
+    this.writeToken = writeToken ? String(writeToken).trim() : null;
+    this.requireToken = Boolean(requireToken);
   }
 
   authorize(request) {
+    if (this.requireToken) {
+      if (!this.writeToken) {
+        return {
+          allowed: false,
+          reason: '本地桥未配置写入授权令牌，所有 HTTP 写入口处于只读锁定状态',
+        };
+      }
+      const provided = String(request?.writeToken || '').trim();
+      if (!timingSafeMatch(this.writeToken, provided)) {
+        return {
+          allowed: false,
+          reason: '缺少或无效的写入授权令牌（X-Workbench-Write-Token）',
+        };
+      }
+    }
+
     const action = String(request?.action || '').trim();
     if (!this.allowWrites) {
       return {
@@ -124,7 +167,7 @@ class WriteGateway {
         error: auth.reason,
         detail: detail || '统一写入网关拦截',
       });
-      throw new Error(auth.reason);
+      throw new WriteAuthorizationError(auth.reason);
     }
 
     const gateRecordId = String(auth.gateRecordId || request?.gateRecordId || '');
@@ -177,5 +220,6 @@ class WriteGateway {
 
 module.exports = {
   WriteGateway,
+  WriteAuthorizationError,
   ALLOWED_WRITE_ACTIONS,
 };

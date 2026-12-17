@@ -1,58 +1,44 @@
 :root {
   color-scheme: light;
 
-  /* toolbox 实测色卡：Silver Gelatin + Nordic Winter */
-  --bg: #f4f3ee;
-  --surface: #ffffff;
-  --surface-2: #eff4f6;
-  --ink: #0d171c;
-  --muted: #47555c;
-  --line: rgba(13, 23, 28, 0.10);
-  --line-strong: rgba(13, 23, 28, 0.22);
+  /* 严格映射 design-systems/apple/DESIGN.md */
+  --primary: #0066cc;
+  --primary-focus: #0071e3;
+  --primary-on-dark: #2997ff;
+  --on-primary: #ffffff;
 
-  /* 单一主品牌色：北欧松石青 */
-  --accent: #335b5e;
-  --accent-hover: #26474a;
-  --accent-ink: #ffffff;
-  --accent-soft: #9cb8c6;
+  --ink: #1d1d1f;
+  --muted: #6e6e73;
+  --body-on-dark: #ffffff;
+  --muted-on-dark: #a1a1a6;
 
-  /* 语义状态色 */
-  --ok: #1d6448;
-  --ok-bg: #e6f2ec;
-  --warn: #8c5214;
-  --warn-bg: #f6ede0;
-  --danger: #9e2a2b;
-  --danger-bg: #f8e8e8;
+  --canvas: #ffffff;
+  --canvas-parchment: #f5f5f7;
+  --surface-black: #000000;
+  --surface-tile-dark: #1d1d1f;
+  --hairline: #e0e0e0;
+  --divider-soft: #f0f0f0;
 
-  /* 艺术画布适配变量 */
-  --art-bg: #eff4f6;
-  --art-ink: #0d171c;
-  --art-muted: #47555c;
-  --art-line: rgba(13, 23, 28, 0.16);
-  --art-secondary: #335b5e;
+  --ok: #1d7a46;
+  --ok-bg: #e7f5ed;
+  --warn: #9c5700;
+  --warn-bg: #fdf2e3;
+  --danger: #c9342c;
+  --danger-bg: #fdeceb;
 
-  /* 字体 */
-  --font-display: "Noto Serif SC", "Songti SC", Georgia, serif;
-  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  --accent: #0066cc;
+  --art-bg: #111113;
+  --art-ink: #ffffff;
+  --art-muted: #a1a1a6;
+  --art-line: rgba(255, 255, 255, 0.14);
+  --art-secondary: #2997ff;
 
-  /* 字号阶梯 */
-  --text-sm: 14px;
-  --text-base: 16px;
-  --text-lg: 20px;
-  --text-xl: 28px;
-  --text-2xl: 44px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Consolas, monospace;
 
-  /* 4px 间距阶梯 */
-  --s-1: 4px;
-  --s-2: 8px;
-  --s-3: 12px;
-  --s-4: 16px;
-  --s-6: 24px;
-  --s-8: 32px;
-  --s-12: 48px;
-
-  --r-sm: 6px;
-  --r-md: 10px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 18px;
   --r-pill: 999px;
 }

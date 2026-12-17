@@ -12,6 +12,10 @@
 4. **第 4 步**：24h 云上 Agent 审片台 + 跨 AI 接力棒。
 5. **第 5 步**：多 AI 统一收件台（手机 PWA + AI 自动解析归类）。
 
+## 已引入的 Google Labs `DESIGN.md` 设计系统底座
+- **Linear 设计系统**（`VoltAgent/awesome-design-md`）：[design-systems/linear/DESIGN.md](file:///D:/creator-workbench/design-systems/linear/DESIGN.md)
+- **Apple 设计系统**（`VoltAgent/awesome-design-md`）：[design-systems/apple/DESIGN.md](file:///D:/creator-workbench/design-systems/apple/DESIGN.md)
+
 ## 不可突破的视觉与交互红线（继承 `dev-ui-visual` & `dev-ui-check`）
 - **样式令牌先行**：所有颜色、字号、间距、圆角必须通过 `tokens.css` 的 CSS 变量引用，禁止散写硬编码色值或非 4px 阶梯像素。
 - **色彩克制**：全站 1 套中性灰阶 + 1 个主品牌色 + 3 个语义状态色；正文对比度 ≥ 4.5:1；暗色模式声明 `color-scheme: dark` 并显式设置表单控件配色。

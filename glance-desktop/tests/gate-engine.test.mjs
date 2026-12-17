@@ -941,14 +941,18 @@ test('V1.2.3 refresh honesty, cache anti-regression, and bridge unified write au
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // Warm up all caches, then fail upstream and call /api/refresh
-    const warmRes = await fetch(`${baseUrl}/api/refresh`);
+    // Warm up all caches, then fail upstream and call /api/refresh (with session token)
+    const warmRes = await fetch(`${baseUrl}/api/refresh`, {
+      headers: { 'X-Workbench-Session-Token': 'secret-token-123' },
+    });
     assert.equal(warmRes.status, 200);
     const warmJson = await warmRes.json();
     assert.equal(warmJson.ok, true);
 
     upstreamFail = true;
-    const failRefreshRes = await fetch(`${baseUrl}/api/refresh`);
+    const failRefreshRes = await fetch(`${baseUrl}/api/refresh`, {
+      headers: { 'X-Workbench-Session-Token': 'secret-token-123' },
+    });
     assert.equal(failRefreshRes.status, 502, 'Failed /api/refresh with warm cache must return HTTP 502');
     const failRefreshJson = await failRefreshRes.json();
     assert.equal(failRefreshJson.ok, false);
@@ -1047,13 +1051,216 @@ test('V1.2.3 refresh honesty, cache anti-regression, and bridge unified write au
       await new Promise((resolve) => roServer.close(resolve));
     }
 
-    // App.tsx checks /api/refresh status before showing success toast
+    // App.tsx routes dashboard reads via IPC, surfaces inboxError, and never falls back to 0
     const appSrc = fs.readFileSync(
       path.resolve(import.meta.dirname, '..', 'renderer', 'src', 'App.tsx'),
       'utf8',
     );
-    assert.match(appSrc, /refreshJson\?\.ok === false \|\| refreshJson\?\.stale === true/);
+    assert.doesNotMatch(appSrc, /http:\/\/127\.0\.0\.1:4782/);
+    assert.match(appSrc, /loadDashboardData/);
+    assert.match(appSrc, /inboxError/);
     assert.match(appSrc, /刷新未完全成功/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    setup.cleanup();
+  }
+});
+
+test('V1.2.4 bridge read session auth, full write audit coverage, and App inbox error honesty', async () => {
+  const setup = createTempSetup();
+  let commentFail = false;
+  let issueCreateFail = false;
+
+  const agentEngine = new AgentEngine(setup.dir);
+  const gateEngine = new DualGateEngine(setup.dir, agentEngine);
+  const audit = new AuditLog(setup.dir);
+  gateEngine.writeHistory([
+    {
+      id: 'gate_ok_10',
+      gate: 'post',
+      status: 'complete',
+      verdict: 'pass',
+      canAuthorizeMerge: true,
+      targetRepo: 'demo',
+      targetInboxItem: { repo: 'demo', number: 10, kind: 'pr', headRefOid: 'sha_ok_10' },
+      targetHeadSha: 'sha_ok_10',
+    },
+  ]);
+
+  const bridge = createBridge({
+    initialOwner: 'owner',
+    dualGateEngine: gateEngine,
+    auditLog: audit,
+    sessionToken: 'sess-secret-v124',
+    requireSessionToken: true,
+    runGhRaw: async (args) => {
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return JSON.stringify({ headRefOid: 'sha_ok_10', state: 'OPEN', url: 'https://github.com/owner/demo/pull/10' });
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        return 'Merged';
+      }
+      if (args[0] === 'pr' && args[1] === 'comment') {
+        if (commentFail) throw new Error('Comment rate limit 403');
+        return 'Commented';
+      }
+      if (args[0] === 'issue' && args[1] === 'create') {
+        if (issueCreateFail) throw new Error('GitHub 500 Issue Create Error');
+        return 'https://github.com/owner/demo/issues/101';
+      }
+      if (args[0] === 'api') {
+        const endpoint = String(args[1] || '');
+        if (endpoint.startsWith('user/repos')) return JSON.stringify([]);
+        if (endpoint.startsWith('users/owner/starred') || endpoint.startsWith('users/owner/events')) {
+          return JSON.stringify([]);
+        }
+        if (endpoint.startsWith('search/issues')) {
+          return JSON.stringify({ total_count: 0, incomplete_results: false, items: [] });
+        }
+      }
+      return '{}';
+    },
+  });
+
+  const server = startBridgeServer(bridge, {
+    host: '127.0.0.1',
+    port: 0,
+    sessionToken: 'sess-secret-v124',
+    requireSessionToken: true,
+    autoWarmup: false,
+  });
+  await new Promise((resolve) => server.once('listening', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. All read routes require session token and omit Access-Control-Allow-Origin
+    const readPaths = [
+      '/api/whoami',
+      '/api/summary',
+      '/api/repos',
+      '/api/stars',
+      '/api/activity',
+      '/api/inbox',
+      '/api/patrol',
+      '/api/refresh',
+    ];
+    for (const p of readPaths) {
+      const noTokenRes = await fetch(`${baseUrl}${p}`);
+      assert.equal(noTokenRes.status, 403, `${p} without session token must return 403`);
+      assert.equal(noTokenRes.headers.get('access-control-allow-origin'), null);
+    }
+
+    // 2. Cross-origin GET & OPTIONS blocked even with valid token
+    const crossGetRes = await fetch(`${baseUrl}/api/repos`, {
+      headers: {
+        Origin: 'https://evil.example',
+        'X-Workbench-Session-Token': 'sess-secret-v124',
+      },
+    });
+    assert.equal(crossGetRes.status, 403);
+    const optRes = await fetch(`${baseUrl}/api/repos`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(optRes.status, 403);
+
+    // 3. Valid session token without Origin succeeds on read routes
+    for (const p of ['/api/summary', '/api/repos', '/api/inbox']) {
+      const okReadRes = await fetch(`${baseUrl}${p}`, {
+        headers: { 'X-Workbench-Session-Token': 'sess-secret-v124' },
+      });
+      assert.equal(okReadRes.status, 200, `${p} with valid session token must succeed`);
+    }
+
+    // 4. Full write audit coverage across 5 outcomes
+    // (a) Missing token on POST /api/issues/create -> 403 + blocked audit
+    const aRes = await fetch(`${baseUrl}/api/issues/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo: 'demo', title: 'No token issue' }),
+    });
+    assert.equal(aRes.status, 403);
+
+    // (b) Cross-origin POST /api/parts/star -> 403 + blocked audit
+    const bRes = await fetch(`${baseUrl}/api/parts/star`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+        'X-Workbench-Session-Token': 'sess-secret-v124',
+      },
+      body: JSON.stringify({ fullName: 'owner/demo', star: true }),
+    });
+    assert.equal(bRes.status, 403);
+
+    // (c) Drifted SHA on POST /api/inbox/approve -> 403 + blocked audit
+    const cRes = await fetch(`${baseUrl}/api/inbox/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workbench-Session-Token': 'sess-secret-v124',
+      },
+      body: JSON.stringify({ repo: 'demo', number: 10, kind: 'pr', expectedHeadSha: 'sha_bad' }),
+    });
+    assert.equal(cRes.status, 403);
+
+    // (d) Merge success + commentWarning -> 200 + auditedByBridge + comment failure recorded in audit detail
+    commentFail = true;
+    const dRes = await fetch(`${baseUrl}/api/inbox/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workbench-Session-Token': 'sess-secret-v124',
+      },
+      body: JSON.stringify({
+        repo: 'demo',
+        number: 10,
+        kind: 'pr',
+        comment: 'Merge it',
+        expectedHeadSha: 'sha_ok_10',
+      }),
+    });
+    assert.equal(dRes.status, 200);
+    const dJson = await dRes.json();
+    assert.equal(dJson.auditedByBridge, true);
+    assert.match(dJson.commentWarning, /附带评论发送失败/);
+    commentFail = false;
+
+    // (e) Remote issue create failure -> 500 + auditedByBridge + failed audit entry
+    issueCreateFail = true;
+    const eRes = await fetch(`${baseUrl}/api/issues/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workbench-Session-Token': 'sess-secret-v124',
+      },
+      body: JSON.stringify({ repo: 'demo', title: 'Remote fail issue' }),
+    });
+    assert.equal(eRes.status, 500);
+    const eJson = await eRes.json();
+    assert.equal(eJson.auditedByBridge, true);
+    issueCreateFail = false;
+
+    const auditRead = audit.read(20);
+    assert.equal(auditRead.items.length, 5, 'All 5 write outcomes must be recorded in audit log');
+    assert.equal(auditRead.items[0].action, 'issue_create');
+    assert.equal(auditRead.items[0].ok, false);
+    assert.equal(auditRead.items[0].blocked, false);
+    assert.match(auditRead.items[0].error, /500/);
+
+    assert.equal(auditRead.items[1].action, 'pr_merge');
+    assert.equal(auditRead.items[1].ok, true);
+    assert.match(auditRead.items[1].detail, /附带评论失败/);
+
+    assert.equal(auditRead.items[2].action, 'pr_merge');
+    assert.equal(auditRead.items[2].blocked, true);
+
+    assert.equal(auditRead.items[3].action, 'repo_star');
+    assert.equal(auditRead.items[3].blocked, true);
+
+    assert.equal(auditRead.items[4].action, 'issue_create');
+    assert.equal(auditRead.items[4].blocked, true);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     setup.cleanup();

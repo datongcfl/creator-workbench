@@ -146,9 +146,14 @@ function extractJsonBlock(text) {
 }
 
 class AgentEngine {
-  constructor(userDataDir, bridgeBase = 'http://127.0.0.1:4782') {
+  constructor(
+    userDataDir,
+    bridgeBase = 'http://127.0.0.1:4782',
+    bridgeSessionToken = process.env.WORKBENCH_SESSION_TOKEN || '',
+  ) {
     this.userDataDir = userDataDir;
     this.bridgeBase = bridgeBase;
+    this.bridgeSessionToken = String(bridgeSessionToken || '').trim();
     this.modelsPath = path.join(userDataDir, 'ai-models.json');
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
     this.mcpPath = path.join(userDataDir, 'mcp-servers.json');
@@ -831,7 +836,12 @@ class AgentEngine {
 
     const res = await fetch(`${this.bridgeBase}/api/parts/search`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(this.bridgeSessionToken
+          ? { 'X-Workbench-Session-Token': this.bridgeSessionToken }
+          : {}),
+      },
       body: JSON.stringify({
         query,
         searchTerms,
@@ -1001,7 +1011,11 @@ class AgentEngine {
     return mcpClient.probeMcpServer({
       command: 'node',
       args: [scriptPath],
-      env: { WORKBENCH_USER_DATA: this.userDataDir, WORKBENCH_BRIDGE_URL: this.bridgeBase },
+      env: {
+        WORKBENCH_USER_DATA: this.userDataDir,
+        WORKBENCH_BRIDGE_URL: this.bridgeBase,
+        ...(this.bridgeSessionToken ? { WORKBENCH_SESSION_TOKEN: this.bridgeSessionToken } : {}),
+      },
     });
   }
 }

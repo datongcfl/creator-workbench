@@ -37,6 +37,8 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   openInVSCode: (folderPath) => ipcRenderer.invoke('workbench:open-vscode', folderPath),
 
   // V1.1 Agent Workbench APIs
+  loadDashboardData: (forceRefresh) =>
+    ipcRenderer.invoke('workbench:load-dashboard-data', Boolean(forceRefresh)),
   getInbox: () => ipcRenderer.invoke('workbench:get-inbox'),
   getInboxDetail: (params) => ipcRenderer.invoke('workbench:get-inbox-detail', params),
   reviewInboxItem: (params) => ipcRenderer.invoke('workbench:review-inbox-item', params),

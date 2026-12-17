@@ -448,7 +448,19 @@ export interface AuditLogResponse {
   logPath: string;
 }
 
+export interface DashboardDataResponse {
+  refreshFailed: boolean;
+  refreshError: string | null;
+  summary: SummaryData & { stale?: boolean; staleError?: string | null };
+  repos: { items: RepoItem[]; stale?: boolean; staleError?: string | null };
+  stars: { items: StarItem[]; stale?: boolean; staleError?: string | null };
+  activity: { featured: RepoItem[]; events: ActivityEvent[]; stale?: boolean; staleError?: string | null };
+  inbox: { totalCount: number; stale?: boolean; staleError?: string | null } | null;
+  inboxError: string | null;
+}
+
 export interface WorkbenchAPI {
+  loadDashboardData: (forceRefresh?: boolean) => Promise<DashboardDataResponse>;
   setMode: (mode: ViewMode) => void;
   setRightHost: (host: 'github' | 'panel') => void;
   setSplitWidth: (width: number) => void;

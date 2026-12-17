@@ -27,8 +27,6 @@ import type {
   WorkbenchState,
 } from './types';
 
-const BRIDGE_BASE = 'http://127.0.0.1:4782';
-
 interface ToastItem {
   id: number;
   body: string;
@@ -69,7 +67,8 @@ export const App: React.FC = () => {
   const [featured, setFeatured] = useState<RepoItem[]>([]);
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [repoMeta, setRepoMeta] = useState<RepoMetaMap>({});
-  const [inboxCount, setInboxCount] = useState<number>(0);
+  const [inboxCount, setInboxCount] = useState<number | null>(null);
+  const [inboxError, setInboxError] = useState<string | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfigPublic | null>(null);
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
@@ -101,45 +100,39 @@ export const App: React.FC = () => {
     setDataError(null);
 
     try {
-      let refreshFailed = false;
-      let refreshErrText = '';
-      if (forceRefresh) {
-        const refreshRes = await fetch(`${BRIDGE_BASE}/api/refresh`);
-        const refreshJson = await refreshRes.json().catch(() => null);
-        if (!refreshRes.ok || refreshJson?.ok === false || refreshJson?.stale === true) {
-          refreshFailed = true;
-          refreshErrText = refreshJson?.error || '刷新失败，当前保留历史缓存';
-        }
-      }
-      const [sumRes, reposRes, starsRes, actRes, inboxRes] = await Promise.all([
-        fetch(`${BRIDGE_BASE}/api/summary`),
-        fetch(`${BRIDGE_BASE}/api/repos?scope=all`),
-        fetch(`${BRIDGE_BASE}/api/stars`),
-        fetch(`${BRIDGE_BASE}/api/activity`),
-        fetch(`${BRIDGE_BASE}/api/inbox`),
-      ]);
-      if (!sumRes.ok || !reposRes.ok || !starsRes.ok || !actRes.ok) {
-        throw new Error('本地 GitHub 桥接服务返回异常');
-      }
-      const [sumJson, reposJson, starsJson, actJson, inboxJson] = await Promise.all([
-        sumRes.json(),
-        reposRes.json(),
-        starsRes.json(),
-        actRes.json(),
-        inboxRes.ok ? inboxRes.json() : Promise.resolve({ totalCount: 0 }),
-      ]);
+      const data = await window.workbenchAPI.loadDashboardData(forceRefresh);
+      const sumJson = data.summary;
+      const reposJson = data.repos;
+      const starsJson = data.stars;
+      const actJson = data.activity;
+      const inboxJson = data.inbox;
+
       setSummary(sumJson);
       setRepos(reposJson.items || []);
       setStars(starsJson.items || []);
       setFeatured(actJson.featured || []);
       setEvents(actJson.events || []);
-      setInboxCount(Number(inboxJson?.totalCount) || 0);
+
+      if (data.inboxError || !inboxJson) {
+        const inboxErrMsg = data.inboxError || '待审收件箱读取失败';
+        setInboxCount(null);
+        setInboxError(inboxErrMsg);
+        setDataError(inboxErrMsg);
+        if (!forceRefresh) {
+          showToast(`待审收件箱读取失败：${inboxErrMsg}`, 'error');
+        }
+      } else {
+        setInboxError(null);
+        setInboxCount(Number(inboxJson.totalCount) || 0);
+      }
+
       const anyStale = Boolean(
         sumJson?.stale || reposJson?.stale || starsJson?.stale || actJson?.stale || inboxJson?.stale,
       );
       if (forceRefresh) {
-        if (refreshFailed || anyStale) {
-          const msg = refreshErrText || '部分数据源回源失败，当前保留历史缓存';
+        if (data.refreshFailed || anyStale || Boolean(data.inboxError)) {
+          const msg =
+            data.refreshError || data.inboxError || '部分数据源回源失败，当前保留历史缓存';
           setDataError(msg);
           showToast(`刷新未完全成功（保留历史缓存）：${msg}`, 'error');
         } else {
@@ -283,7 +276,7 @@ export const App: React.FC = () => {
         <SegmentedControlItem
           value="inbox"
           label="审片"
-          data-badge={inboxCount > 0 ? String(inboxCount) : undefined}
+          data-badge={inboxError ? '!' : inboxCount && inboxCount > 0 ? String(inboxCount) : undefined}
         />
         <SegmentedControlItem value="patrol" label="巡检" />
         <SegmentedControlItem value="gate" label="把关" />
@@ -303,7 +296,10 @@ export const App: React.FC = () => {
       return (
         <InboxPane
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-          onCountChange={setInboxCount}
+          onCountChange={(count) => {
+            setInboxError(null);
+            setInboxCount(count);
+          }}
           onSendToGate={handleSendToGate}
           onNotify={showToast}
         />

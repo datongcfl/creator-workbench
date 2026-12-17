@@ -11,7 +11,7 @@ const { WriteGateway } = require('./write-guard');
 
 const BRIDGE_BASE = 'http://127.0.0.1:4782';
 const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
-const BRIDGE_WRITE_TOKEN = crypto.randomBytes(24).toString('hex');
+const BRIDGE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
@@ -172,10 +172,17 @@ function saveRepoMetaMap(map) {
 
 function checkHttpOk(urlString, timeoutMs = 1200) {
   return new Promise((resolve) => {
-    const req = http.get(urlString, { timeout: timeoutMs }, (res) => {
-      res.resume();
-      resolve(res.statusCode >= 200 && res.statusCode < 500);
-    });
+    const req = http.get(
+      urlString,
+      {
+        timeout: timeoutMs,
+        headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode >= 200 && res.statusCode < 400);
+      },
+    );
     req.on('error', () => resolve(false));
     req.on('timeout', () => {
       req.destroy();
@@ -197,7 +204,8 @@ async function ensureBridgeService() {
       env: {
         ...process.env,
         WORKBENCH_USER_DATA: app.getPath('userData'),
-        WORKBENCH_WRITE_TOKEN: BRIDGE_WRITE_TOKEN,
+        WORKBENCH_SESSION_TOKEN: BRIDGE_SESSION_TOKEN,
+        WORKBENCH_WRITE_TOKEN: BRIDGE_SESSION_TOKEN,
       },
       windowsHide: true,
       stdio: 'ignore',
@@ -210,7 +218,9 @@ async function ensureBridgeService() {
   while (Date.now() < deadline) {
     if (await checkHttpOk(BRIDGE_URL)) {
       try {
-        const res = await fetch(`${BRIDGE_BASE}/api/whoami`);
+        const res = await fetch(`${BRIDGE_BASE}/api/whoami`, {
+          headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
+        });
         if (res.ok) {
           const info = await res.json();
           if (info?.owner) {
@@ -661,25 +671,74 @@ function registerIpc() {
   });
 
   // V1.1 Agent Workbench IPC Handlers
-  async function bridgeJson(pathname, method = 'GET', body = undefined) {
-    const headers = {};
+  async function bridgeJsonRaw(pathname, method = 'GET', body = undefined) {
+    const headers = {
+      'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN,
+    };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    if (method !== 'GET') {
-      headers['X-Workbench-Write-Token'] = BRIDGE_WRITE_TOKEN;
-    }
     const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
       method,
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const json = await res.json();
-    if (!res.ok) {
-      throw new Error(json?.error || `Bridge HTTP ${res.status}`);
+    const json = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, json };
+  }
+
+  async function bridgeJson(pathname, method = 'GET', body = undefined) {
+    const { ok, status, json } = await bridgeJsonRaw(pathname, method, body);
+    if (!ok) {
+      throw new Error(json?.error || `Bridge HTTP ${status}`);
     }
     return json;
   }
+
+  ipcMain.handle('workbench:load-dashboard-data', async (_ev, forceRefresh) => {
+    let refreshFailed = false;
+    let refreshError = null;
+    if (forceRefresh) {
+      const r = await bridgeJsonRaw('/api/refresh');
+      if (!r.ok || r.json?.ok === false || r.json?.stale === true) {
+        refreshFailed = true;
+        refreshError = r.json?.error || `刷新失败（HTTP ${r.status}），当前保留历史缓存`;
+      }
+    }
+
+    const [sumRes, reposRes, starsRes, actRes, inboxRes] = await Promise.all([
+      bridgeJsonRaw('/api/summary'),
+      bridgeJsonRaw('/api/repos?scope=all'),
+      bridgeJsonRaw('/api/stars'),
+      bridgeJsonRaw('/api/activity'),
+      bridgeJsonRaw('/api/inbox'),
+    ]);
+
+    if (!sumRes.ok || !reposRes.ok || !starsRes.ok || !actRes.ok) {
+      const errMsg =
+        sumRes.json?.error ||
+        reposRes.json?.error ||
+        starsRes.json?.error ||
+        actRes.json?.error ||
+        '本地 GitHub 桥接服务返回异常';
+      throw new Error(errMsg);
+    }
+
+    const inboxError = inboxRes.ok
+      ? null
+      : inboxRes.json?.error || `待审收件箱接口返回 HTTP ${inboxRes.status}`;
+
+    return {
+      refreshFailed,
+      refreshError,
+      summary: sumRes.json,
+      repos: reposRes.json,
+      stars: starsRes.json,
+      activity: actRes.json,
+      inbox: inboxRes.ok ? inboxRes.json : null,
+      inboxError,
+    };
+  });
 
   ipcMain.handle('workbench:get-inbox', () => bridgeJson('/api/inbox'));
 
@@ -714,9 +773,97 @@ function registerIpc() {
     return writeGateway;
   };
 
+  async function executeMainBridgeWrite(request, pathname, buildPayload) {
+    const gw = getWriteGateway();
+    const auth = gw.authorize(request);
+    if (!auth.allowed) {
+      gw.safeAppendAudit({
+        action: request.action,
+        owner: currentOwner,
+        repo: String(request.repo || request.fullName || ''),
+        number: request.number ?? null,
+        kind: request.kind || null,
+        headSha: String(request.expectedHeadSha || ''),
+        gateRecordId: String(request.gateRecordId || ''),
+        ok: false,
+        blocked: true,
+        error: auth.reason,
+        detail: request.detail || '主进程写入网关拦截',
+      });
+      throw new Error(auth.reason);
+    }
+
+    const gateRecordId = String(auth.gateRecordId || request.gateRecordId || '');
+    const payload = buildPayload(auth);
+    let raw;
+    try {
+      raw = await bridgeJsonRaw(pathname, 'POST', payload);
+    } catch (err) {
+      gw.safeAppendAudit({
+        action: request.action,
+        owner: currentOwner,
+        repo: String(request.repo || request.fullName || ''),
+        number: request.number ?? null,
+        kind: request.kind || null,
+        headSha: String(request.expectedHeadSha || ''),
+        gateRecordId,
+        ok: false,
+        blocked: false,
+        error: err?.message || '本地桥连接失败',
+        detail: request.detail || '',
+      });
+      throw err;
+    }
+
+    if (!raw.ok) {
+      const msg = raw.json?.error || `Bridge HTTP ${raw.status}`;
+      if (!raw.json?.auditedByBridge) {
+        gw.safeAppendAudit({
+          action: request.action,
+          owner: currentOwner,
+          repo: String(request.repo || request.fullName || ''),
+          number: request.number ?? null,
+          kind: request.kind || null,
+          headSha: String(request.expectedHeadSha || ''),
+          gateRecordId,
+          ok: false,
+          blocked: raw.status === 403,
+          error: msg,
+          detail: request.detail || '',
+        });
+      }
+      throw new Error(msg);
+    }
+
+    if (!raw.json?.auditedByBridge) {
+      const auditErr = gw.safeAppendAudit({
+        action: request.action,
+        owner: raw.json?.owner || currentOwner,
+        repo: String(request.repo || request.fullName || ''),
+        number: request.number ?? null,
+        kind: request.kind || null,
+        headSha: raw.json?.headSha || String(request.expectedHeadSha || ''),
+        gateRecordId,
+        ok: true,
+        blocked: false,
+        url: raw.json?.url || '',
+        detail: raw.json?.auditDetail || request.detail || '',
+      });
+      return {
+        ...raw.json,
+        auditRecorded: !auditErr,
+        ...(auditErr
+          ? { auditWarning: `远端写入已成功，但本地审计日志写入失败（请勿重复点击）：${auditErr}` }
+          : {}),
+      };
+    }
+
+    return raw.json;
+  }
+
   ipcMain.handle('workbench:approve-inbox-item', (_ev, params) => {
     const isPr = params?.kind === 'pr';
-    return getWriteGateway().executeWrite(
+    return executeMainBridgeWrite(
       {
         action: isPr ? 'pr_merge' : 'issue_close',
         repo: params?.repo,
@@ -726,22 +873,22 @@ function registerIpc() {
         gateRecordId: params?.gateRecordId,
         detail: params?.comment ? String(params.comment).slice(0, 160) : '',
       },
-      (auth) =>
-        bridgeJson('/api/inbox/approve', 'POST', {
-          ...params,
-          ...(isPr
-            ? {
-                expectedHeadSha: auth.headSha || params?.expectedHeadSha,
-                gateRecordId: auth.gateRecordId || params?.gateRecordId,
-              }
-            : {}),
-        }),
+      '/api/inbox/approve',
+      (auth) => ({
+        ...params,
+        ...(isPr
+          ? {
+              expectedHeadSha: auth.headSha || params?.expectedHeadSha,
+              gateRecordId: auth.gateRecordId || params?.gateRecordId,
+            }
+          : {}),
+      }),
     );
   });
 
   ipcMain.handle('workbench:reject-inbox-item', (_ev, params) => {
     const isPr = params?.kind === 'pr';
-    return getWriteGateway().executeWrite(
+    return executeMainBridgeWrite(
       {
         action: isPr ? 'pr_reject' : 'issue_reject',
         repo: params?.repo,
@@ -749,7 +896,8 @@ function registerIpc() {
         kind: params?.kind || 'pr',
         detail: `${params?.closeItem ? '[已关闭] ' : ''}${String(params?.reason || '').slice(0, 160)}`,
       },
-      () => bridgeJson('/api/inbox/reject', 'POST', params),
+      '/api/inbox/reject',
+      () => params,
     );
   });
 
@@ -759,7 +907,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('workbench:create-github-issue', (_ev, params) =>
-    getWriteGateway().executeWrite(
+    executeMainBridgeWrite(
       {
         action: 'issue_create',
         repo: params?.repo,
@@ -767,7 +915,8 @@ function registerIpc() {
         title: params?.title,
         detail: String(params?.title || '').slice(0, 160),
       },
-      () => bridgeJson('/api/issues/create', 'POST', params),
+      '/api/issues/create',
+      () => params,
     ),
   );
 
@@ -777,14 +926,15 @@ function registerIpc() {
 
   ipcMain.handle('workbench:toggle-star-part', (_ev, params) => {
     const action = params?.star ? 'repo_star' : 'repo_unstar';
-    return getWriteGateway().executeWrite(
+    return executeMainBridgeWrite(
       {
         action,
         fullName: params?.fullName,
         repo: String(params?.fullName || ''),
         detail: params?.star ? 'Star 收藏开源配件' : '取消 Star',
       },
-      () => bridgeJson('/api/parts/star', 'POST', params),
+      '/api/parts/star',
+      () => params,
     );
   });
 
@@ -1121,7 +1271,9 @@ function startAutoPatrolScheduler() {
       const usage = agentEngine.readUsage();
       const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;
       if (elapsedMs >= cfg.autoPatrolHours * 3600 * 1000) {
-        await fetch(`${BRIDGE_BASE}/api/patrol`);
+        await fetch(`${BRIDGE_BASE}/api/patrol`, {
+          headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
+        });
         agentEngine.recordPatrolTime();
       }
     } catch {
@@ -1132,9 +1284,16 @@ function startAutoPatrolScheduler() {
 
 app.whenReady().then(async () => {
   isSmokeMode = process.argv.includes('--smoke-test');
-  agentEngine = new AgentEngine(app.getPath('userData'), BRIDGE_BASE);
-  dualGateEngine = new DualGateEngine(app.getPath('userData'), agentEngine, BRIDGE_BASE);
-  auditLog = new AuditLog(app.getPath('userData'));
+  const userDataDir = app.getPath('userData');
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.writeFileSync(path.join(userDataDir, '.bridge-session-token'), BRIDGE_SESSION_TOKEN, 'utf8');
+  } catch {
+    // Ignore session token file write error
+  }
+  agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
+  dualGateEngine = new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
+  auditLog = new AuditLog(userDataDir);
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
@@ -1160,6 +1319,11 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  try {
+    fs.rmSync(path.join(app.getPath('userData'), '.bridge-session-token'), { force: true });
+  } catch {
+    // Ignore token cleanup errors
+  }
   try {
     dualGateEngine?.abortRun();
   } catch {

@@ -199,10 +199,16 @@ function enforceVerdictInvariant({
 }
 
 class DualGateEngine {
-  constructor(userDataDir, agentEngine, bridgeBase = 'http://127.0.0.1:4782') {
+  constructor(
+    userDataDir,
+    agentEngine,
+    bridgeBase = 'http://127.0.0.1:4782',
+    bridgeSessionToken = process.env.WORKBENCH_SESSION_TOKEN || '',
+  ) {
     this.userDataDir = userDataDir;
     this.agentEngine = agentEngine;
     this.bridgeBase = bridgeBase;
+    this.bridgeSessionToken = String(bridgeSessionToken || '').trim();
     this.historyPath = path.join(userDataDir, 'gate-history.json');
     this.activeRun = null;
     this.lastHistoryReadError = null;

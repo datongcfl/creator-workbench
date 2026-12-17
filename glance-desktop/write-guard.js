@@ -38,13 +38,15 @@ class WriteGateway {
     getOwner = () => '',
     allowWrites = true,
     writeToken = null,
+    sessionToken = null,
     requireToken = false,
   } = {}) {
     this.dualGateEngine = dualGateEngine;
     this.auditLog = auditLog;
     this.getOwner = typeof getOwner === 'function' ? getOwner : () => String(getOwner || '');
     this.allowWrites = allowWrites !== false;
-    this.writeToken = writeToken ? String(writeToken).trim() : null;
+    const rawToken = writeToken || sessionToken;
+    this.writeToken = rawToken ? String(rawToken).trim() : null;
     this.requireToken = Boolean(requireToken);
   }
 
@@ -188,6 +190,9 @@ class WriteGateway {
         error: err?.message || '远端操作失败',
         detail,
       });
+      if (err && typeof err === 'object') {
+        err.audited = true;
+      }
       throw err;
     }
 
@@ -202,7 +207,7 @@ class WriteGateway {
       ok: true,
       blocked: false,
       url: res?.url || '',
-      detail,
+      detail: res?.auditDetail || detail,
     });
 
     return {

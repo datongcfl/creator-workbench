@@ -69,10 +69,30 @@ function writeRepoMeta(map) {
   fs.writeFileSync(REPO_META_PATH, JSON.stringify(map, null, 2), 'utf8');
 }
 
+function readBridgeSessionToken() {
+  const fromEnv = String(
+    process.env.WORKBENCH_SESSION_TOKEN || process.env.WORKBENCH_WRITE_TOKEN || '',
+  ).trim();
+  if (fromEnv) return fromEnv;
+  try {
+    return fs.readFileSync(path.join(USER_DATA_DIR, '.bridge-session-token'), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
 async function bridgeJson(pathname, method = 'GET', body = undefined) {
+  const headers = {};
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const token = readBridgeSessionToken();
+  if (token) {
+    headers['X-Workbench-Session-Token'] = token;
+  }
   const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(10000),
   });

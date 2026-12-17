@@ -1,0 +1,59 @@
+:root {
+  color-scheme: dark;
+
+  /* 深石墨中性灰阶 */
+  --bg: #0e1012;
+  --surface: #16191d;
+  --surface-2: #1e2228;
+  --ink: #edebe6;
+  --muted: #a19d94;
+  --line: #2a2e35;
+  --line-strong: #3e444f;
+
+  /* 单一主品牌色：暖琥珀金 */
+  --accent: #d6a354;
+  --accent-hover: #e3b368;
+  --accent-ink: #0e1012;
+  --accent-tint: #2a2318;
+
+  /* 语义状态色 */
+  --ok: #5ec28a;
+  --ok-bg: #16291f;
+  --warn: #e2a94f;
+  --warn-bg: #2b2214;
+  --danger: #eb7373;
+  --danger-bg: #2e1818;
+
+  /* 预览图适配变量 */
+  --preview-bg: #121518;
+  --preview-line: #2d323a;
+  --preview-ink: #edebe6;
+  --preview-muted: #a19d94;
+  --preview-accent: #d6a354;
+
+  /* 字体（全站最多 2 套） */
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* 5 档字号阶梯 */
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 20px;
+  --text-xl: 28px;
+  --text-2xl: 40px;
+
+  /* 4px 基准间距阶梯 */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-12: 48px;
+
+  /* 圆角体系 */
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-pill: 999px;
+}

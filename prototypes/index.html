@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>第 1 步视觉定版 · 双方案对比 | datongcfl</title>
+  <style>
+    :root {
+      --bg: #f4f2ed;
+      --surface: #ffffff;
+      --ink: #1a1917;
+      --muted: #5a564e;
+      --line: #ddd8ce;
+      --a-accent: #9e3b2b;
+      --b-bg: #111316;
+      --b-ink: #edebe6;
+      --b-muted: #a19d94;
+      --b-accent: #d6a354;
+      --font-sans: "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.55;
+    }
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 48px 24px;
+    }
+    .eyebrow {
+      margin: 0 0 12px 0;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      color: var(--a-accent);
+    }
+    h1 {
+      margin: 0 0 16px 0;
+      font-size: 36px;
+      line-height: 1.25;
+      max-width: 24ch;
+    }
+    .lead {
+      margin: 0 0 32px 0;
+      color: var(--muted);
+      max-width: 60ch;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 24px;
+    }
+    .card {
+      border-radius: 14px;
+      padding: 28px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 24px;
+      border: 1px solid var(--line);
+    }
+    .card-a {
+      background-color: var(--surface);
+      color: var(--ink);
+    }
+    .card-b {
+      background-color: var(--b-bg);
+      color: var(--b-ink);
+      border-color: #2a2e35;
+    }
+    .tag {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      margin-bottom: 8px;
+    }
+    .card-a .tag { color: var(--a-accent); }
+    .card-b .tag { color: var(--b-accent); }
+    h2 {
+      margin: 0 0 12px 0;
+      font-size: 24px;
+    }
+    .card p {
+      margin: 0 0 16px 0;
+      font-size: 15px;
+    }
+    .card-a p { color: var(--muted); }
+    .card-b p { color: var(--b-muted); }
+    ul {
+      margin: 0;
+      padding-left: 20px;
+      font-size: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 10px 20px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 700;
+      text-decoration: none;
+      width: fit-content;
+    }
+    .cta-a {
+      background-color: var(--a-accent);
+      color: #ffffff;
+    }
+    .cta-b {
+      background-color: var(--b-accent);
+      color: #0e1012;
+    }
+    .cta:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 3px;
+    }
+    @media (max-width: 760px) {
+      .wrap { padding: 32px 16px; }
+      h1 { font-size: 28px; }
+      .grid { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <p class="eyebrow">STEP 1 · VISUAL PROTOTYPE COMPARISON</p>
+    <h1>挑一套你第一眼看着舒服、愿意天天打开的调子</h1>
+    <p class="lead">
+      两套样板都内置了你 GitHub 的真实代表作，且都能直接点开体验「正面公开展厅 ↔ 背面私人 AI 工坊」、双模程序员评论区、24h Agent 审片与跨 AI 接力棒。
+    </p>
+    <div class="grid">
+      <section class="card card-a">
+        <div>
+          <span class="tag">OPTION A · EDITORIAL STUDIO</span>
+          <h2>温纸书房</h2>
+          <p>暖白宣纸底 + 炭黑墨字 + 朱砂印章红。发丝线编排画廊，像一本可以持续写下去的个人作品集与编辑部桌面。</p>
+          <ul>
+            <li>正面展厅：单栏序号列表，留白充足，适合讲思路与踩坑</li>
+            <li>背面工坊：左 8 右 4 双栏总控，审片与收件台同屏对照</li>
+            <li>适合：长时间阅读、写技术笔记、温润耐看的纸感体验</li>
+          </ul>
+        </div>
+        <a class="cta cta-a" href="./a-editorial/">进入方案 A（温纸书房） →</a>
+      </section>
+
+      <section class="card card-b">
+        <div>
+          <span class="tag">OPTION B · OBSIDIAN ATELIER</span>
+          <h2>墨夜实验室</h2>
+          <p>深石墨底 + 月光象牙白 + 暖琥珀金。无紫蓝渐变与霓虹光斑，沉静克制，像进入自己的私人创作暗房。</p>
+          <ul>
+            <li>正面展厅：旗舰作品大舞台聚焦 + 双列作品展板</li>
+            <li>背面工坊：左侧聚焦导航 + 单焦点主舞台，一次只盯一件事</li>
+            <li>适合：看可视化、钢琴视频、WebGL 作品与专注审片</li>
+          </ul>
+        </div>
+        <a class="cta cta-b" href="./b-atelier/">进入方案 B（墨夜实验室） →</a>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

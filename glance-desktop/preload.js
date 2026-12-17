@@ -34,4 +34,21 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   pickFolder: (defaultPath) => ipcRenderer.invoke('workbench:pick-folder', defaultPath),
   openFolder: (folderPath) => ipcRenderer.invoke('workbench:open-folder', folderPath),
   openInVSCode: (folderPath) => ipcRenderer.invoke('workbench:open-vscode', folderPath),
+
+  // V1.1 Agent Workbench APIs
+  getInbox: () => ipcRenderer.invoke('workbench:get-inbox'),
+  getInboxDetail: (params) => ipcRenderer.invoke('workbench:get-inbox-detail', params),
+  reviewInboxItem: (params) => ipcRenderer.invoke('workbench:review-inbox-item', params),
+  approveInboxItem: (params) => ipcRenderer.invoke('workbench:approve-inbox-item', params),
+  rejectInboxItem: (params) => ipcRenderer.invoke('workbench:reject-inbox-item', params),
+  runPatrol: (deep) => ipcRenderer.invoke('workbench:run-patrol', deep),
+  createGitHubIssue: (params) => ipcRenderer.invoke('workbench:create-github-issue', params),
+  huntParts: (params) => ipcRenderer.invoke('workbench:hunt-parts', params),
+  toggleStarPart: (fullName, star) => ipcRenderer.invoke('workbench:toggle-star-part', { fullName, star }),
+  getModelConfig: () => ipcRenderer.invoke('workbench:get-model-config'),
+  saveModelProvider: (provider) => ipcRenderer.invoke('workbench:save-model-provider', provider),
+  deleteModelProvider: (id) => ipcRenderer.invoke('workbench:delete-model-provider', id),
+  setActiveModel: (id) => ipcRenderer.invoke('workbench:set-active-model', id),
+  testModelProvider: (id) => ipcRenderer.invoke('workbench:test-model-provider', id),
+  updateAgentSettings: (patch) => ipcRenderer.invoke('workbench:update-agent-settings', patch),
 });

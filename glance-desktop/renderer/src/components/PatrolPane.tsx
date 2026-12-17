@@ -1,0 +1,207 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
+import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Heading } from '@astryxdesign/core/Heading';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Skeleton } from '@astryxdesign/core/Skeleton';
+import { ExternalLink, FilePlus2, RefreshCw, Sparkles } from 'lucide-react';
+import type { PatrolFinding, PatrolReport } from '../types';
+
+interface PatrolPaneProps {
+  autoPatrolHours: number;
+  hasActiveModel: boolean;
+  onOpenUrl: (url: string) => void;
+  onUpdateAutoPatrol: (hours: number) => void;
+  onNotify: (msg: string, type?: 'info' | 'error') => void;
+}
+
+const PRIORITY_VARIANT: Record<PatrolFinding['priority'], 'error' | 'warning' | 'info'> = {
+  P0: 'error',
+  P1: 'warning',
+  P2: 'info',
+};
+
+export const PatrolPane: React.FC<PatrolPaneProps> = ({
+  autoPatrolHours,
+  hasActiveModel,
+  onOpenUrl,
+  onUpdateAutoPatrol,
+  onNotify,
+}) => {
+  const [report, setReport] = useState<PatrolReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [deepLoading, setDeepLoading] = useState(false);
+  const [creatingId, setCreatingId] = useState<string | null>(null);
+
+  const runPatrol = useCallback(async (deep = false) => {
+    if (deep) setDeepLoading(true);
+    else setLoading(true);
+    try {
+      const res = await window.workbenchAPI.runPatrol(deep);
+      setReport(res);
+      if (deep && res.aiSummary) {
+        onNotify(`已完成 AI 深度巡检（${res.providerName || '默认模型'}）`);
+      } else if (deep && res.aiError) {
+        onNotify(res.aiError, 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '仓库巡检失败', 'error');
+    } finally {
+      setLoading(false);
+      setDeepLoading(false);
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    runPatrol(false);
+  }, [runPatrol]);
+
+  const handleCreateIssue = async (finding: PatrolFinding) => {
+    setCreatingId(finding.id);
+    try {
+      const res = await window.workbenchAPI.createGitHubIssue({
+        repo: finding.repo,
+        title: `[巡检建议] ${finding.title}`,
+        body: `**问题原因**：${finding.reason}\n\n**建议动作**：${finding.suggestion}\n\n*由工作台定期巡检自动生成*`,
+      });
+      onNotify(`已在 ${finding.repo} 创建 Issue`);
+      if (res.url) {
+        onOpenUrl(res.url);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '创建 Issue 失败', 'error');
+    } finally {
+      setCreatingId(null);
+    }
+  };
+
+  return (
+    <div className="wb-pane">
+      <div className="wb-pane-head">
+        <div>
+          <Heading level={5}>仓库定期巡检</Heading>
+          <span className="wb-meta">
+            {report
+              ? `上次扫描：${new Date(report.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+              : '正在扫描全库...'}
+          </span>
+        </div>
+        <div className="wb-card-actions">
+          <Button
+            label="立即巡检"
+            variant="secondary"
+            size="sm"
+            icon={<RefreshCw size={13} />}
+            isLoading={loading}
+            onClick={() => runPatrol(false)}
+          />
+          <Button
+            label="AI 参谋"
+            variant="primary"
+            size="sm"
+            icon={<Sparkles size={13} />}
+            isLoading={deepLoading}
+            isDisabled={!hasActiveModel}
+            onClick={() => runPatrol(true)}
+          />
+        </div>
+      </div>
+
+      <SegmentedControl
+        value={String(autoPatrolHours)}
+        onChange={(v) => onUpdateAutoPatrol(Number(v))}
+        label="定时自动巡检频率"
+        size="sm"
+        layout="fill"
+      >
+        <SegmentedControlItem value="0" label="仅手动" />
+        <SegmentedControlItem value="24" label="每天自动" />
+        <SegmentedControlItem value="168" label="每周自动" />
+      </SegmentedControl>
+
+      {report && (
+        <div className="wb-kpi-grid">
+          <div className="wb-kpi-btn">
+            <span className="wb-kpi-num">{report.totalRepos}</span>
+            <span className="wb-kpi-label">仓库</span>
+          </div>
+          <div className="wb-kpi-btn">
+            <span className="wb-kpi-num">{report.openPrs}</span>
+            <span className="wb-kpi-label">待审 PR</span>
+          </div>
+          <div className="wb-kpi-btn">
+            <span className="wb-kpi-num">{report.openIssues}</span>
+            <span className="wb-kpi-label">Issue</span>
+          </div>
+          <div className="wb-kpi-btn">
+            <span className="wb-kpi-num">{report.urgentCount}</span>
+            <span className="wb-kpi-label">P0 紧急</span>
+          </div>
+        </div>
+      )}
+
+      {report?.aiSummary && (
+        <Banner
+          status="info"
+          title={`AI 巡检参谋建议（${report.providerName || '默认模型'}）`}
+          description={report.aiSummary}
+          collapsible={false}
+        />
+      )}
+
+      {loading && !report ? (
+        <div className="wb-scroll-list">
+          <Skeleton height={86} radius={3} />
+          <Skeleton height={86} radius={3} />
+          <Skeleton height={86} radius={3} />
+        </div>
+      ) : !report || report.findings.length === 0 ? (
+        <EmptyState
+          title="全库状态良好"
+          description="没有发现停滞、缺简介或长期未合的隐患。"
+          isCompact
+        />
+      ) : (
+        <div className="wb-scroll-list">
+          {report.findings.map((f) => (
+            <div key={f.id} className="wb-patrol-card">
+              <Card padding={3} variant="default">
+                <div className="wb-repo-card-inner">
+                  <div className="wb-repo-head">
+                    <span className="wb-meta">{f.repo}</span>
+                    <Badge label={f.priority} variant={PRIORITY_VARIANT[f.priority]} />
+                  </div>
+                  <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
+                    {f.title}
+                  </div>
+                  <div className="wb-repo-desc">{f.reason}</div>
+                  <div className="wb-repo-memo">{f.suggestion}</div>
+                  <div className="wb-editor-row">
+                    <Button
+                      label="打开仓库"
+                      variant="ghost"
+                      size="sm"
+                      icon={<ExternalLink size={13} />}
+                      onClick={() => onOpenUrl(f.targetUrl || f.repoUrl)}
+                    />
+                    <Button
+                      label="一键建 Issue"
+                      variant="secondary"
+                      size="sm"
+                      icon={<FilePlus2 size={13} />}
+                      isLoading={creatingId === f.id}
+                      onClick={() => handleCreateIssue(f)}
+                    />
+                  </div>
+                </div>
+              </Card>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};

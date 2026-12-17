@@ -1,0 +1,394 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
+import { Divider } from '@astryxdesign/core/Divider';
+import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Heading } from '@astryxdesign/core/Heading';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Skeleton } from '@astryxdesign/core/Skeleton';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Check, RefreshCw, Sparkles, X } from 'lucide-react';
+import type { InboxDetail, InboxItem, ReviewCard } from '../types';
+
+interface InboxPaneProps {
+  onOpenUrl: (url: string) => void;
+  onCountChange: (count: number) => void;
+  onNotify: (msg: string, type?: 'info' | 'error') => void;
+}
+
+const VERDICT_LABEL: Record<ReviewCard['verdict'], string> = {
+  approve: '建议同意',
+  changes: '建议核对/修改',
+  reject: '建议打回',
+};
+
+const VERDICT_VARIANT: Record<ReviewCard['verdict'], 'success' | 'warning' | 'error'> = {
+  approve: 'success',
+  changes: 'warning',
+  reject: 'error',
+};
+
+export const InboxPane: React.FC<InboxPaneProps> = ({
+  onOpenUrl,
+  onCountChange,
+  onNotify,
+}) => {
+  const [items, setItems] = useState<InboxItem[]>([]);
+  const [prCount, setPrCount] = useState(0);
+  const [issueCount, setIssueCount] = useState(0);
+  const [filterKind, setFilterKind] = useState<'all' | 'pr' | 'issue'>('all');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [detail, setDetail] = useState<InboxDetail | null>(null);
+  const [review, setReview] = useState<ReviewCard | null>(null);
+
+  const [confirmApprove, setConfirmApprove] = useState(false);
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadInbox = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await window.workbenchAPI.getInbox();
+      setItems(res.items || []);
+      setPrCount(res.prCount || 0);
+      setIssueCount(res.issueCount || 0);
+      onCountChange(res.totalCount || 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法获取待审动态');
+    } finally {
+      setLoading(false);
+    }
+  }, [onCountChange]);
+
+  useEffect(() => {
+    loadInbox();
+  }, [loadInbox]);
+
+  const handleSelectItem = async (item: InboxItem, forceAi = false) => {
+    setSelectedId(item.id);
+    setConfirmApprove(false);
+    setRejectOpen(false);
+    onOpenUrl(item.url);
+
+    setReviewLoading(true);
+    try {
+      const res = await window.workbenchAPI.reviewInboxItem({
+        repo: item.repo,
+        number: item.number,
+        kind: item.kind,
+        forceAi,
+      });
+      setDetail(res.detail);
+      setReview(res.review);
+      setReplyDraft(res.review.draftReply || '');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '读取审片详情失败', 'error');
+    } finally {
+      setReviewLoading(false);
+    }
+  };
+
+  const handleApprove = async (item: InboxItem) => {
+    setSubmitting(true);
+    try {
+      await window.workbenchAPI.approveInboxItem({
+        repo: item.repo,
+        number: item.number,
+        kind: item.kind,
+        comment: replyDraft.trim() || undefined,
+      });
+      onNotify(
+        item.kind === 'pr'
+          ? `已同意并合并 ${item.repo} #${item.number}`
+          : `已同意并关闭 ${item.repo} #${item.number}`,
+      );
+      setSelectedId(null);
+      setDetail(null);
+      setReview(null);
+      setConfirmApprove(false);
+      await loadInbox();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '合并或关闭失败', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReject = async (item: InboxItem, closeItem: boolean) => {
+    setSubmitting(true);
+    try {
+      await window.workbenchAPI.rejectInboxItem({
+        repo: item.repo,
+        number: item.number,
+        kind: item.kind,
+        reason: replyDraft.trim() || '暂不合并，请按意见修改后再提交。',
+        closeItem,
+      });
+      onNotify(closeItem ? `已打回并关闭 #${item.number}` : `已发送审片意见到 #${item.number}`);
+      setRejectOpen(false);
+      if (closeItem) {
+        setSelectedId(null);
+        setDetail(null);
+        setReview(null);
+      }
+      await loadInbox();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '发送回复失败', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const visibleItems = items.filter((item) =>
+    filterKind === 'all' ? true : item.kind === filterKind,
+  );
+
+  return (
+    <div className="wb-pane">
+      <div className="wb-pane-head">
+        <div>
+          <Heading level={5}>审片收件箱</Heading>
+          <span className="wb-meta">
+            待审 PR {prCount} 个 · 待办 Issue {issueCount} 个
+          </span>
+        </div>
+        <IconButton
+          label="刷新审片队列"
+          icon={<RefreshCw size={14} />}
+          variant="secondary"
+          size="sm"
+          isLoading={loading}
+          onClick={loadInbox}
+        />
+      </div>
+
+      <SegmentedControl
+        value={filterKind}
+        onChange={(v) => setFilterKind(v as 'all' | 'pr' | 'issue')}
+        label="审片类型筛选"
+        size="sm"
+        layout="fill"
+      >
+        <SegmentedControlItem value="all" label={`全部 (${items.length})`} />
+        <SegmentedControlItem value="pr" label={`PR (${prCount})`} />
+        <SegmentedControlItem value="issue" label={`Issue (${issueCount})`} />
+      </SegmentedControl>
+
+      {error ? (
+        <EmptyState
+          title="审片收件箱加载失败"
+          description={error}
+          isCompact
+          actions={<Button label="重试" variant="primary" size="sm" onClick={loadInbox} />}
+        />
+      ) : loading && items.length === 0 ? (
+        <div className="wb-scroll-list">
+          <Skeleton height={80} radius={3} />
+          <Skeleton height={80} radius={3} />
+          <Skeleton height={80} radius={3} />
+        </div>
+      ) : visibleItems.length === 0 ? (
+        <EmptyState
+          title="当前没有待审 PR 或 Issue"
+          description="所有仓库都很干净，无需你拍板。"
+          isCompact
+        />
+      ) : (
+        <div className="wb-scroll-list">
+          {visibleItems.map((item) => {
+            const isSelected = selectedId === item.id;
+            return (
+              <div
+                key={item.id}
+                className={`wb-repo-card wb-inbox-item${isSelected ? ' is-current' : ''}`}
+                onClick={() => handleSelectItem(item, false)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSelectItem(item, false);
+                  }
+                }}
+              >
+                <Card padding={3} variant="default">
+                  <div className="wb-repo-card-inner">
+                    <div className="wb-repo-head">
+                      <span className="wb-meta">
+                        {item.repo} · #{item.number}
+                      </span>
+                      <Badge
+                        label={item.kind === 'pr' ? 'PR' : 'Issue'}
+                        variant={item.kind === 'pr' ? 'info' : 'warning'}
+                      />
+                    </div>
+
+                    <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
+                      {item.title}
+                    </div>
+
+                    <div className="wb-meta">
+                      <span>@{item.author}</span>
+                      <span>·</span>
+                      <span>{item.updatedText}</span>
+                      <span>·</span>
+                      <span>{item.commentsCount} 评论</span>
+                    </div>
+
+                    {isSelected && (
+                      <div className="wb-review-card" onClick={(e) => e.stopPropagation()}>
+                        {reviewLoading ? (
+                          <>
+                            <Skeleton height={18} radius={2} />
+                            <Skeleton height={44} radius={2} />
+                          </>
+                        ) : review && detail ? (
+                          <>
+                            <div className="wb-repo-head">
+                              <div className="wb-repo-badges">
+                                <Badge
+                                  label={VERDICT_LABEL[review.verdict]}
+                                  variant={VERDICT_VARIANT[review.verdict]}
+                                />
+                                <Badge
+                                  label={
+                                    review.mode === 'ai'
+                                      ? `AI 审片 · ${review.providerName || '默认模型'}`
+                                      : '规则预审'
+                                  }
+                                  variant="neutral"
+                                />
+                              </div>
+                              <Button
+                                label="AI 重审"
+                                variant="ghost"
+                                size="sm"
+                                icon={<Sparkles size={12} />}
+                                onClick={() => handleSelectItem(item, true)}
+                              />
+                            </div>
+
+                            {review.aiError && (
+                              <div className="wb-meta" style={{ whiteSpace: 'normal' }}>
+                                提示：{review.aiError}
+                              </div>
+                            )}
+
+                            <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>
+                              {review.summary}
+                            </div>
+
+                            {detail.kind === 'pr' && (
+                              <div className="wb-meta">
+                                改动 {detail.changedFiles} 个文件 · +{detail.additions} / -{detail.deletions}
+                              </div>
+                            )}
+
+                            <ul className="wb-risk-list">
+                              {review.risks.map((r, idx) => (
+                                <li key={idx}>{r}</li>
+                              ))}
+                            </ul>
+
+                            <div className="wb-repo-memo">{review.suggestion}</div>
+
+                            <Divider variant="subtle" />
+
+                            {confirmApprove ? (
+                              <div className="wb-editor-row">
+                                <span className="wb-meta">
+                                  {item.kind === 'pr'
+                                    ? '确认在 GitHub 合并此 PR？'
+                                    : '确认关闭此 Issue？'}
+                                </span>
+                                <div className="wb-card-actions">
+                                  <Button
+                                    label="取消"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => setConfirmApprove(false)}
+                                  />
+                                  <Button
+                                    label={item.kind === 'pr' ? '确认合并' : '确认关闭'}
+                                    variant="primary"
+                                    size="sm"
+                                    isLoading={submitting}
+                                    onClick={() => handleApprove(item)}
+                                  />
+                                </div>
+                              </div>
+                            ) : rejectOpen ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                <TextInput
+                                  label="审片回复内容"
+                                  isLabelHidden
+                                  value={replyDraft}
+                                  onChange={setReplyDraft}
+                                  placeholder="写下给作者或 Agent 的修改意见..."
+                                  size="sm"
+                                />
+                                <div className="wb-editor-row">
+                                  <Button
+                                    label="取消"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => setRejectOpen(false)}
+                                  />
+                                  <div className="wb-card-actions">
+                                    <Button
+                                      label="仅发留言"
+                                      variant="secondary"
+                                      size="sm"
+                                      isLoading={submitting}
+                                      onClick={() => handleReject(item, false)}
+                                    />
+                                    <Button
+                                      label="打回并关闭"
+                                      variant="destructive"
+                                      size="sm"
+                                      isLoading={submitting}
+                                      onClick={() => handleReject(item, true)}
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="wb-editor-row">
+                                <Button
+                                  label={item.kind === 'pr' ? '同意合并' : '同意并关闭'}
+                                  variant="primary"
+                                  size="sm"
+                                  icon={<Check size={14} />}
+                                  onClick={() => setConfirmApprove(true)}
+                                />
+                                <Button
+                                  label="打回 / 留言"
+                                  variant="secondary"
+                                  size="sm"
+                                  icon={<X size={14} />}
+                                  onClick={() => setRejectOpen(true)}
+                                />
+                              </div>
+                            )}
+                          </>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};

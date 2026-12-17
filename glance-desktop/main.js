@@ -3,8 +3,10 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { spawn, execFile } = require('child_process');
+const { AgentEngine } = require('./agent-engine');
 
-const BRIDGE_URL = 'http://127.0.0.1:4782/api/summary';
+const BRIDGE_BASE = 'http://127.0.0.1:4782';
+const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
 const GITHUB_HOME = 'https://github.com/datongcfl';
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
@@ -28,6 +30,8 @@ const OAUTH_POPUP_HOSTS = new Set([
 const spawnedChildren = [];
 let mainWindow = null;
 let githubView = null;
+let agentEngine = null;
+let patrolTimer = null;
 
 const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
 const VALID_FONTS = ['sans', 'wenkai', 'serif', 'mono'];
@@ -611,6 +615,89 @@ function registerIpc() {
       return false;
     }
   });
+
+  // V1.1 Agent Workbench IPC Handlers
+  async function bridgeJson(pathname, method = 'GET', body = undefined) {
+    const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(json?.error || `Bridge HTTP ${res.status}`);
+    }
+    return json;
+  }
+
+  ipcMain.handle('workbench:get-inbox', () => bridgeJson('/api/inbox'));
+
+  ipcMain.handle('workbench:get-inbox-detail', (_ev, { repo, number, kind }) => {
+    const qs = new URLSearchParams({
+      repo: String(repo || ''),
+      number: String(number || ''),
+      kind: String(kind || 'pr'),
+    });
+    return bridgeJson(`/api/inbox/detail?${qs.toString()}`);
+  });
+
+  ipcMain.handle('workbench:review-inbox-item', async (_ev, { repo, number, kind, forceAi }) => {
+    const qs = new URLSearchParams({
+      repo: String(repo || ''),
+      number: String(number || ''),
+      kind: String(kind || 'pr'),
+    });
+    const detail = await bridgeJson(`/api/inbox/detail?${qs.toString()}`);
+    const review = await agentEngine.reviewInboxItem(detail, Boolean(forceAi));
+    return { detail, review };
+  });
+
+  ipcMain.handle('workbench:approve-inbox-item', (_ev, params) =>
+    bridgeJson('/api/inbox/approve', 'POST', params),
+  );
+
+  ipcMain.handle('workbench:reject-inbox-item', (_ev, params) =>
+    bridgeJson('/api/inbox/reject', 'POST', params),
+  );
+
+  ipcMain.handle('workbench:run-patrol', async (_ev, deep) => {
+    const patrolData = await bridgeJson('/api/patrol');
+    return agentEngine.runDeepPatrol(patrolData, Boolean(deep));
+  });
+
+  ipcMain.handle('workbench:create-github-issue', (_ev, params) =>
+    bridgeJson('/api/issues/create', 'POST', params),
+  );
+
+  ipcMain.handle('workbench:hunt-parts', (_ev, params) =>
+    agentEngine.huntParts(params?.query || '', params?.repoContext || null),
+  );
+
+  ipcMain.handle('workbench:toggle-star-part', (_ev, params) =>
+    bridgeJson('/api/parts/star', 'POST', params),
+  );
+
+  ipcMain.handle('workbench:get-model-config', () => agentEngine.getPublicModelConfig());
+
+  ipcMain.handle('workbench:save-model-provider', (_ev, provider) =>
+    agentEngine.saveModelProvider(provider),
+  );
+
+  ipcMain.handle('workbench:delete-model-provider', (_ev, id) =>
+    agentEngine.deleteModelProvider(id),
+  );
+
+  ipcMain.handle('workbench:set-active-model', (_ev, id) =>
+    agentEngine.setActiveModel(id),
+  );
+
+  ipcMain.handle('workbench:test-model-provider', (_ev, id) =>
+    agentEngine.testProvider(id),
+  );
+
+  ipcMain.handle('workbench:update-agent-settings', (_ev, patch) =>
+    agentEngine.updateAgentSettings(patch),
+  );
 }
 
 function waitForFinishLoad(wc, timeoutMs = 20000) {
@@ -711,186 +798,146 @@ async function runSmokeTest(shotDirArg) {
     }))();
   `);
 
-  // 1. Default split card view
-  await captureDesktopRegion(bounds, path.join(shotDir, '01-split-card-default.png'));
-
-  // 2. Open live Appearance & Layout Panel
+  // V1.1 Smoke Test: capture & verify all 4 new modules (strictly read-only on GitHub)
   await mainWindow.webContents.executeJavaScript(`
     (() => {
-      const btn = Array.from(document.querySelectorAll('.wb-topbar button')).find(b => b.textContent && b.textContent.includes('外观'));
-      if (btn) btn.click();
+      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
+      const inboxTab = segs.find(el => el.textContent && el.textContent.includes('审片'));
+      if (inboxTab) inboxTab.click();
     })();
   `);
-  await sleep(450);
-  await captureDesktopRegion(bounds, path.join(shotDir, '02-appearance-panel.png'));
-
-  // Close appearance panel
+  await sleep(600);
   await mainWindow.webContents.executeJavaScript(`
     (() => {
-      const btn = Array.from(document.querySelectorAll('.wb-appearance-panel button')).find(b => b.textContent && b.textContent.includes('返回列表'));
-      if (btn) btn.click();
+      const firstItem = document.querySelector('.wb-inbox-item');
+      if (firstItem) firstItem.click();
     })();
   `);
-  await sleep(300);
+  await sleep(2200);
+  const inboxStats = await mainWindow.webContents.executeJavaScript(`
+    (() => ({
+      inboxCount: document.querySelectorAll('.wb-inbox-item').length,
+      reviewCardVisible: Boolean(document.querySelector('.wb-review-card')),
+    }))();
+  `);
+  await captureDesktopRegion(bounds, path.join(shotDir, '01-inbox-review.png'));
 
-  // 3. Chocolate dark + LXGW WenKai + compact list + compact density + pin first repo
-  Object.assign(prefs, {
-    themeSlug: 'chocolate',
-    colorMode: 'dark',
-    fontPreset: 'wenkai',
-    fontScale: 'md',
-    listLayout: 'compact',
-    density: 'compact',
-    surfaceStyle: 'card',
-  });
-  applyColorMode();
-  pushState();
-  await sleep(450);
   await mainWindow.webContents.executeJavaScript(`
     (() => {
-      const firstRow = document.querySelector('.wb-compact-row');
-      const pinBtn = firstRow ? Array.from(firstRow.querySelectorAll('button')).find(b => b.title && b.title.includes('置顶')) : null;
-      if (pinBtn) pinBtn.click();
+      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('巡检'));
+      if (tab) tab.click();
     })();
   `);
-  await sleep(450);
-  await captureDesktopRegion(bounds, path.join(shotDir, '03-compact-wenkai-chocolate.png'));
+  await sleep(1600);
+  const patrolCount = await mainWindow.webContents.executeJavaScript(
+    `document.querySelectorAll('.wb-patrol-card').length`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '02-patrol-report.png'));
 
-  // Unpin so user repo-meta.json stays untouched
   await mainWindow.webContents.executeJavaScript(`
     (() => {
-      const firstRow = document.querySelector('.wb-compact-row');
-      const pinBtn = firstRow ? Array.from(firstRow.querySelectorAll('button')).find(b => b.title && b.title.includes('置顶')) : null;
-      if (pinBtn) pinBtn.click();
-    })();
-  `);
-  await sleep(250);
-
-  // 4. Stone light + Serif SC + flat hairline dividers + lg font scale + search radar & click
-  Object.assign(prefs, {
-    themeSlug: 'stone',
-    colorMode: 'light',
-    fontPreset: 'serif',
-    fontScale: 'lg',
-    listLayout: 'card',
-    density: 'default',
-    surfaceStyle: 'flat',
-  });
-  applyColorMode();
-  pushState();
-  await sleep(900);
-  await captureDesktopRegion(bounds, path.join(shotDir, '04-flat-serif-stone-light.png'));
-
-  // Test search "radar" + click in split mode
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const input = document.querySelector('.wb-sidebar input');
-      if (!input) return false;
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, 'radar');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
+      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('找配件'));
+      if (tab) tab.click();
     })();
   `);
   await sleep(400);
-
-  const clickedRadar = await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const cards = Array.from(document.querySelectorAll('.wb-repo-card, .wb-compact-row, .wb-flat-item'));
-      const target = cards.find(c => {
-        const title = c.querySelector('.wb-repo-title');
-        return title && title.textContent && title.textContent.trim() === 'radar';
-      });
-      if (!target) return false;
-      target.click();
-      return true;
-    })();
-  `);
-
-  await waitForStopLoading(githubView.webContents, 20000);
-  await sleep(1000);
-  const navigatedUrl = githubView.webContents.getURL();
-
-  // Clear search
   await mainWindow.webContents.executeJavaScript(`
     (() => {
-      const input = document.querySelector('.wb-sidebar input');
+      const input = document.querySelector('.wb-parts-search input');
       if (!input) return;
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, '');
+      setter.call(input, 'markdown 编辑器');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })();
   `);
-  await sleep(250);
+  await sleep(200);
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const btn = Array.from(document.querySelectorAll('.wb-parts-search button')).find(b => b.textContent && b.textContent.includes('找配件'));
+      if (btn) btn.click();
+    })();
+  `);
+  await sleep(2800);
+  const partsCount = await mainWindow.webContents.executeJavaScript(
+    `document.querySelectorAll('.wb-part-card').length`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '03-parts-hunter.png'));
 
-  // 5. Overview 2-column dashboard (neutral dark)
-  Object.assign(prefs, {
-    mode: 'overview',
-    themeSlug: 'neutral',
-    colorMode: 'dark',
-    fontPreset: 'sans',
-    fontScale: 'md',
-    listLayout: 'card',
-    density: 'default',
-    surfaceStyle: 'card',
-    overviewCols: 2,
-  });
-  layoutViews();
-  applyColorMode();
-  pushState();
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
+      const tab = segs.find(el => el.textContent && el.textContent.includes('模型'));
+      if (tab) tab.click();
+    })();
+  `);
   await sleep(600);
-  await captureDesktopRegion(bounds, path.join(shotDir, '05-overview-2col-dashboard.png'));
-
-  // Test official Meta Astryx theme switching + dark/light sync
-  prefs.mode = 'split';
-  prefs.splitWidth = 460;
-  prefs.themeSlug = 'chocolate';
-  prefs.colorMode = 'dark';
-  layoutViews();
-  applyColorMode();
-  pushState();
-  await sleep(450);
-  await captureDesktopRegion(bounds, path.join(shotDir, '06-theme-chocolate.png'));
-
-  prefs.themeSlug = 'gothic';
-  prefs.colorMode = 'dark';
-  applyColorMode();
-  pushState();
-  await sleep(450);
-  await captureDesktopRegion(bounds, path.join(shotDir, '07-theme-gothic.png'));
-
-  prefs.themeSlug = 'stone';
-  prefs.colorMode = 'light';
-  applyColorMode();
-  pushState();
-  await sleep(900);
-  await captureDesktopRegion(bounds, path.join(shotDir, '08-theme-stone-light.png'));
+  const modelsVisible = await mainWindow.webContents.executeJavaScript(
+    `Boolean(document.querySelector('.wb-models-pane'))`,
+  );
+  await captureDesktopRegion(bounds, path.join(shotDir, '04-models-vault.png'));
 
   const report = {
     astryxRendered: initialStats.repoCount > 0,
     repoCount: initialStats.repoCount,
     kpis: initialStats.kpis,
-    githubLoaded: navigatedUrl.startsWith('https://github.com/'),
-    searchAndClickWorked: Boolean(clickedRadar && navigatedUrl.includes('/datongcfl/radar')),
-    navigatedUrl,
+    inboxCount: inboxStats.inboxCount,
+    reviewCardVisible: inboxStats.reviewCardVisible,
+    patrolCount,
+    partsCount,
+    modelsVisible,
+    githubLoaded: githubView.webContents.getURL().startsWith('https://github.com/'),
     rendererConsoleErrors: rendererConsoleErrors.length,
     errors: rendererConsoleErrors,
   };
 
   console.log(JSON.stringify(report, null, 2));
-  if (!report.astryxRendered || !report.githubLoaded || !report.searchAndClickWorked || report.rendererConsoleErrors > 0) {
+  if (
+    !report.astryxRendered ||
+    !report.githubLoaded ||
+    report.inboxCount === 0 ||
+    !report.reviewCardVisible ||
+    report.patrolCount === 0 ||
+    report.partsCount === 0 ||
+    !report.modelsVisible ||
+    report.rendererConsoleErrors > 0
+  ) {
     process.exitCode = 1;
   }
 }
 
+function startAutoPatrolScheduler() {
+  if (patrolTimer) clearInterval(patrolTimer);
+  patrolTimer = setInterval(async () => {
+    try {
+      if (!agentEngine) return;
+      const cfg = agentEngine.readModelsConfig();
+      if (!cfg.autoPatrolHours || cfg.autoPatrolHours <= 0) return;
+      const usage = agentEngine.readUsage();
+      const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;
+      if (elapsedMs >= cfg.autoPatrolHours * 3600 * 1000) {
+        await fetch(`${BRIDGE_BASE}/api/patrol`);
+        agentEngine.recordPatrolTime();
+      }
+    } catch {
+      // Ignore background patrol errors
+    }
+  }, 30 * 60 * 1000);
+}
+
 app.whenReady().then(async () => {
   isSmokeMode = process.argv.includes('--smoke-test');
+  agentEngine = new AgentEngine(app.getPath('userData'), BRIDGE_BASE);
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
   await ensureBridgeService();
   createWindow();
   applyColorMode();
+  if (!isSmokeMode) {
+    startAutoPatrolScheduler();
+  }
 
   if (isSmokeMode) {
     const shotArg = process.argv.find((a) => a.startsWith('--shot-dir='));

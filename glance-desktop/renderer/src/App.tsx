@@ -1,14 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Theme } from '@astryxdesign/core/theme';
 import { Toast } from '@astryxdesign/core/Toast';
 import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
+import { InboxPane } from './components/InboxPane';
+import { ModelsPane } from './components/ModelsPane';
+import { PartsHunterPane } from './components/PartsHunterPane';
+import { PatrolPane } from './components/PatrolPane';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
   ActivityEvent,
   ColorMode,
   FilterTab,
+  LeftSection,
+  ModelConfigPublic,
   RepoItem,
   RepoLocalMeta,
   RepoMetaMap,
@@ -46,6 +53,7 @@ export const App: React.FC = () => {
     loading: false,
   });
 
+  const [leftSection, setLeftSection] = useState<LeftSection>('repos');
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -55,6 +63,8 @@ export const App: React.FC = () => {
   const [featured, setFeatured] = useState<RepoItem[]>([]);
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [repoMeta, setRepoMeta] = useState<RepoMetaMap>({});
+  const [inboxCount, setInboxCount] = useState<number>(0);
+  const [modelConfig, setModelConfig] = useState<ModelConfigPublic | null>(null);
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -88,28 +98,31 @@ export const App: React.FC = () => {
       if (forceRefresh) {
         await fetch(`${BRIDGE_BASE}/api/refresh`);
       }
-      const [sumRes, reposRes, starsRes, actRes] = await Promise.all([
+      const [sumRes, reposRes, starsRes, actRes, inboxRes] = await Promise.all([
         fetch(`${BRIDGE_BASE}/api/summary`),
         fetch(`${BRIDGE_BASE}/api/repos?scope=all`),
         fetch(`${BRIDGE_BASE}/api/stars`),
         fetch(`${BRIDGE_BASE}/api/activity`),
+        fetch(`${BRIDGE_BASE}/api/inbox`),
       ]);
       if (!sumRes.ok || !reposRes.ok || !starsRes.ok || !actRes.ok) {
         throw new Error('本地 GitHub 桥接服务返回异常');
       }
-      const [sumJson, reposJson, starsJson, actJson] = await Promise.all([
+      const [sumJson, reposJson, starsJson, actJson, inboxJson] = await Promise.all([
         sumRes.json(),
         reposRes.json(),
         starsRes.json(),
         actRes.json(),
+        inboxRes.ok ? inboxRes.json() : Promise.resolve({ totalCount: 0 }),
       ]);
       setSummary(sumJson);
       setRepos(reposJson.items || []);
       setStars(starsJson.items || []);
       setFeatured(actJson.featured || []);
       setEvents(actJson.events || []);
+      setInboxCount(Number(inboxJson?.totalCount) || 0);
       if (forceRefresh) {
-        showToast('已同步最新 GitHub 仓库与星标');
+        showToast('已同步最新 GitHub 仓库、审片与星标');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '无法连接本地 GitHub 桥接服务';
@@ -126,12 +139,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     fetchBridgeData(false);
     window.workbenchAPI.getRepoMeta().then(setRepoMeta).catch(() => {});
+    window.workbenchAPI.getModelConfig().then(setModelConfig).catch(() => {});
 
     const unsubState = window.workbenchAPI.onState((next) => {
       setWbState(next);
     });
     const unsubSearch = window.workbenchAPI.onFocusSearch(() => {
       setAppearanceOpen(false);
+      setLeftSection('repos');
       setTimeout(() => {
         const input = searchContainerRef.current?.querySelector('input');
         input?.focus();
@@ -173,6 +188,12 @@ export const App: React.FC = () => {
     }
   }, [wbState.mode]);
 
+  const handleUpdateAutoPatrol = useCallback(async (hours: number) => {
+    const next = await window.workbenchAPI.updateAgentSettings({ autoPatrolHours: hours });
+    setModelConfig(next);
+    showToast(hours === 0 ? '已设为仅手动巡检' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
+  }, [showToast]);
+
   const handleSplitterDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setIsDragging(true);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -206,6 +227,7 @@ export const App: React.FC = () => {
   }, [effectiveColorMode]);
 
   const activeTheme = ASTRYX_THEMES[wbState.themeSlug]?.theme || ASTRYX_THEMES.neutral.theme;
+  const hasActiveModel = Boolean(modelConfig?.providers?.length);
 
   const uiPrefs: UiPrefs = {
     themeSlug: wbState.themeSlug,
@@ -217,6 +239,98 @@ export const App: React.FC = () => {
     surfaceStyle: wbState.surfaceStyle,
     sortBy: wbState.sortBy,
     overviewCols: wbState.overviewCols,
+  };
+
+  const renderSectionNav = (extraClass = '') => (
+    <div className={`wb-section-nav ${extraClass}`.trim()}>
+      <SegmentedControl
+        value={leftSection}
+        onChange={(v) => setLeftSection(v as LeftSection)}
+        label="工作台功能区"
+        size="sm"
+        layout="fill"
+      >
+        <SegmentedControlItem value="repos" label="仓库" />
+        <SegmentedControlItem
+          value="inbox"
+          label={inboxCount > 0 ? `审片 (${inboxCount})` : '审片'}
+        />
+        <SegmentedControlItem value="patrol" label="巡检" />
+        <SegmentedControlItem value="parts" label="找配件" />
+        <SegmentedControlItem value="models" label="模型" />
+      </SegmentedControl>
+    </div>
+  );
+
+  const renderActiveSection = () => {
+    if (leftSection === 'inbox') {
+      return (
+        <InboxPane
+          onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onCountChange={setInboxCount}
+          onNotify={showToast}
+        />
+      );
+    }
+    if (leftSection === 'patrol') {
+      return (
+        <PatrolPane
+          autoPatrolHours={modelConfig?.autoPatrolHours ?? 0}
+          hasActiveModel={hasActiveModel}
+          onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onUpdateAutoPatrol={handleUpdateAutoPatrol}
+          onNotify={showToast}
+        />
+      );
+    }
+    if (leftSection === 'parts') {
+      return (
+        <PartsHunterPane
+          repos={repos}
+          hasActiveModel={hasActiveModel}
+          onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onNotify={showToast}
+        />
+      );
+    }
+    if (leftSection === 'models') {
+      return (
+        <ModelsPane
+          config={modelConfig}
+          onConfigChange={setModelConfig}
+          onNotify={showToast}
+        />
+      );
+    }
+    return (
+      <WorkspacePane
+        mode={wbState.mode}
+        listLayout={wbState.listLayout}
+        density={wbState.density}
+        surfaceStyle={wbState.surfaceStyle}
+        sortBy={wbState.sortBy}
+        overviewCols={wbState.overviewCols}
+        summary={summary}
+        repos={repos}
+        stars={stars}
+        featured={featured}
+        events={events}
+        repoMeta={repoMeta}
+        activeTab={activeTab}
+        searchQuery={searchQuery}
+        currentUrl={wbState.url}
+        dataLoading={dataLoading}
+        dataError={dataError}
+        searchInputRef={searchContainerRef}
+        onTabChange={setActiveTab}
+        onSearchChange={setSearchQuery}
+        onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+        onSaveMeta={handleSaveMeta}
+        onUpdatePrefs={handleUpdatePrefs}
+        onNotify={showToast}
+        onRetry={() => fetchBridgeData(true)}
+      />
+    );
   };
 
   return (
@@ -265,34 +379,16 @@ export const App: React.FC = () => {
               onResetPrefs={handleResetPrefs}
               onClose={() => setAppearanceOpen(false)}
             />
+          ) : wbState.mode === 'overview' ? (
+            <div className="wb-overview-shell">
+              {renderSectionNav('wb-overview-nav')}
+              <div className="wb-section-body">{renderActiveSection()}</div>
+            </div>
           ) : (
-            <WorkspacePane
-              mode={wbState.mode}
-              listLayout={wbState.listLayout}
-              density={wbState.density}
-              surfaceStyle={wbState.surfaceStyle}
-              sortBy={wbState.sortBy}
-              overviewCols={wbState.overviewCols}
-              summary={summary}
-              repos={repos}
-              stars={stars}
-              featured={featured}
-              events={events}
-              repoMeta={repoMeta}
-              activeTab={activeTab}
-              searchQuery={searchQuery}
-              currentUrl={wbState.url}
-              dataLoading={dataLoading}
-              dataError={dataError}
-              searchInputRef={searchContainerRef}
-              onTabChange={setActiveTab}
-              onSearchChange={setSearchQuery}
-              onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-              onSaveMeta={handleSaveMeta}
-              onUpdatePrefs={handleUpdatePrefs}
-              onNotify={showToast}
-              onRetry={() => fetchBridgeData(true)}
-            />
+            <div className="wb-section-shell">
+              {renderSectionNav()}
+              <div className="wb-section-body">{renderActiveSection()}</div>
+            </div>
           )}
 
           {toasts.length > 0 && (

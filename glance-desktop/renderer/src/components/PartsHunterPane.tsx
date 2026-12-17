@@ -1,0 +1,220 @@
+import React, { useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
+import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Heading } from '@astryxdesign/core/Heading';
+import { Skeleton } from '@astryxdesign/core/Skeleton';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { ExternalLink, Search, Sparkles, Star } from 'lucide-react';
+import type { PartCandidate, PartsHuntResult, RepoItem } from '../types';
+
+interface PartsHunterPaneProps {
+  repos: RepoItem[];
+  hasActiveModel: boolean;
+  onOpenUrl: (url: string) => void;
+  onNotify: (msg: string, type?: 'info' | 'error') => void;
+}
+
+const QUICK_NEEDS = [
+  'Markdown 编辑器',
+  '图表可视化',
+  'React 组件库',
+  'AI Agent 框架',
+  '视频音频剪辑',
+  'ESP32 界面',
+];
+
+export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
+  repos,
+  hasActiveModel,
+  onOpenUrl,
+  onNotify,
+}) => {
+  const [targetRepoName, setTargetRepoName] = useState<string>('');
+  const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<PartsHuntResult | null>(null);
+  const [starringName, setStarringName] = useState<string | null>(null);
+
+  const handleHunt = async (customQuery?: string) => {
+    const q = (customQuery ?? query).trim();
+    if (!q) return;
+    if (customQuery !== undefined) setQuery(customQuery);
+    setLoading(true);
+    try {
+      const targetRepo = repos.find((r) => r.name === targetRepoName);
+      const res = await window.workbenchAPI.huntParts({
+        query: q,
+        repoContext: targetRepo
+          ? {
+              name: targetRepo.name,
+              language: targetRepo.language,
+              description: targetRepo.description,
+            }
+          : null,
+      });
+      setResult(res);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '搜索开源配件失败', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleStar = async (item: PartCandidate) => {
+    setStarringName(item.fullName);
+    const nextStar = !item.alreadyStarred;
+    try {
+      await window.workbenchAPI.toggleStarPart(item.fullName, nextStar);
+      setResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((p) =>
+                p.fullName === item.fullName ? { ...p, alreadyStarred: nextStar } : p,
+              ),
+            }
+          : prev,
+      );
+      onNotify(nextStar ? `已收藏 ${item.fullName}` : `已取消收藏 ${item.fullName}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '收藏操作失败', 'error');
+    } finally {
+      setStarringName(null);
+    }
+  };
+
+  return (
+    <div className="wb-pane">
+      <div className="wb-pane-head">
+        <div>
+          <Heading level={5}>开源配件猎手</Heading>
+          <span className="wb-meta">
+            {hasActiveModel
+              ? 'AI 将自动提炼英文关键词并评估适配度'
+              : '直连 GitHub 筛选高星活跃 MIT/Apache 配件'}
+          </span>
+        </div>
+        {hasActiveModel && <Badge label="AI 选型增强" icon={<Sparkles size={11} />} variant="info" />}
+      </div>
+
+      <select
+        className="wb-select"
+        aria-label="选择需要找配件的目标仓库"
+        value={targetRepoName}
+        onChange={(e) => setTargetRepoName(e.target.value)}
+      >
+        <option value="">不限仓库（自由搜 GitHub 开源配件）</option>
+        {repos.map((r) => (
+          <option key={r.name} value={r.name}>
+            给 {r.name} 找配件（{r.language}）
+          </option>
+        ))}
+      </select>
+
+      <div className="wb-parts-search">
+        <TextInput
+          label="搜索开源配件"
+          isLabelHidden
+          value={query}
+          onChange={setQuery}
+          onEnter={() => handleHunt()}
+          placeholder="输入需求，如：暗色 Markdown 编辑器"
+          startIcon={<Search size={15} />}
+          hasClear
+          size="sm"
+        />
+        <Button
+          label="找配件"
+          variant="primary"
+          size="sm"
+          isLoading={loading}
+          onClick={() => handleHunt()}
+        />
+      </div>
+
+      <div className="wb-chip-row">
+        {QUICK_NEEDS.map((tag) => (
+          <button
+            key={tag}
+            type="button"
+            className="wb-sort-chip is-active"
+            onClick={() => handleHunt(tag)}
+          >
+            {tag}
+          </button>
+        ))}
+      </div>
+
+      {loading ? (
+        <div className="wb-scroll-list">
+          <Skeleton height={96} radius={3} />
+          <Skeleton height={96} radius={3} />
+          <Skeleton height={96} radius={3} />
+        </div>
+      ) : !result ? (
+        <EmptyState
+          title="让 AI 助理帮你出去找现成零件"
+          description="选好你的仓库或点上方常用需求，自动避开僵尸库与风险协议。"
+          isCompact
+        />
+      ) : result.items.length === 0 ? (
+        <EmptyState
+          title="没找到匹配的开源配件"
+          description={`关键词「${result.effectiveQuery}」没有返回结果，换个说法试试。`}
+          isCompact
+        />
+      ) : (
+        <div className="wb-scroll-list">
+          <div className="wb-meta">
+            检索词：{result.effectiveQuery} · 共 {result.items.length} 个候选
+          </div>
+          {result.items.map((item) => (
+            <div key={item.fullName} className="wb-part-card">
+              <Card padding={3} variant="default">
+                <div className="wb-repo-card-inner">
+                  <div className="wb-repo-head">
+                    <span className="wb-repo-title" title={item.fullName}>
+                      {item.fullName}
+                    </span>
+                    <div className="wb-repo-badges">
+                      <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
+                      {item.safeLicense && <Badge label="商用安全" variant="success" />}
+                    </div>
+                  </div>
+                  <div className="wb-repo-desc">{item.description}</div>
+                  <div className="wb-repo-memo">
+                    适配度（难度 {item.difficulty}）：{item.fitReason}
+                  </div>
+                  <div className="wb-repo-foot">
+                    <span className="wb-meta">
+                      {item.language} · {item.updatedText}更新
+                    </span>
+                    <div className="wb-card-actions">
+                      <Button
+                        label="看源码"
+                        variant="ghost"
+                        size="sm"
+                        icon={<ExternalLink size={13} />}
+                        onClick={() => onOpenUrl(item.url)}
+                      />
+                      <Button
+                        label={item.alreadyStarred ? '已收藏' : '收藏'}
+                        variant={item.alreadyStarred ? 'secondary' : 'primary'}
+                        size="sm"
+                        icon={<Star size={13} />}
+                        isLoading={starringName === item.fullName}
+                        onClick={() => handleToggleStar(item)}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </Card>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};

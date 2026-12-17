@@ -1,5 +1,7 @@
 export type ViewMode = 'overview' | 'split' | 'github';
 
+export type LeftSection = 'repos' | 'inbox' | 'patrol' | 'parts' | 'models';
+
 export type ThemeSlug = 'neutral' | 'stone' | 'chocolate' | 'gothic' | 'matcha';
 
 export type ColorMode = 'dark' | 'light';
@@ -90,6 +92,135 @@ export interface WorkbenchState extends UiPrefs {
   loading: boolean;
 }
 
+export interface InboxItem {
+  id: string;
+  kind: 'pr' | 'issue';
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  createdAt: string;
+  updatedAt: string;
+  updatedText: string;
+  commentsCount: number;
+}
+
+export interface InboxDetail {
+  kind: 'pr' | 'issue';
+  repo: string;
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  mergeable: string | null;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  files: Array<{ path: string; additions: number; deletions: number }>;
+  comments: Array<{ author: string; body: string; createdAt: string }>;
+  labels: string[];
+  headRefName: string;
+  baseRefName: string;
+  author: string;
+  updatedAt: string;
+  url: string;
+  readmeSnippet: string;
+}
+
+export interface ReviewCard {
+  mode: 'rule' | 'ai';
+  providerName?: string;
+  verdict: 'approve' | 'changes' | 'reject';
+  summary: string;
+  risks: string[];
+  suggestion: string;
+  draftReply: string;
+  aiError?: string;
+}
+
+export interface PatrolFinding {
+  id: string;
+  priority: 'P0' | 'P1' | 'P2';
+  repo: string;
+  repoUrl: string;
+  targetUrl: string;
+  title: string;
+  reason: string;
+  suggestion: string;
+}
+
+export interface PatrolReport {
+  checkedAt: string;
+  totalRepos: number;
+  openPrs: number;
+  openIssues: number;
+  urgentCount: number;
+  findings: PatrolFinding[];
+  aiSummary?: string | null;
+  providerName?: string;
+  aiError?: string;
+}
+
+export interface PartCandidate {
+  fullName: string;
+  description: string;
+  language: string;
+  stars: number;
+  starsText: string;
+  updatedText: string;
+  activeRecently: boolean;
+  licenseName: string;
+  safeLicense: boolean;
+  alreadyStarred: boolean;
+  url: string;
+  difficulty: '低' | '中' | '高';
+  fitReason: string;
+}
+
+export interface PartsHuntResult {
+  mode: 'rule' | 'ai';
+  providerName?: string;
+  effectiveQuery: string;
+  items: PartCandidate[];
+}
+
+export interface ProviderPreset {
+  label: string;
+  baseUrl: string;
+  model: string;
+}
+
+export interface ModelProviderPublic {
+  id: string;
+  name: string;
+  preset: string;
+  baseUrl: string;
+  model: string;
+  hasKey: boolean;
+  apiKeyMasked: string;
+}
+
+export interface ModelConfigPublic {
+  activeId: string | null;
+  dailyLimit: number;
+  autoPatrolHours: number;
+  callsToday: number;
+  lastPatrolAt: string | null;
+  storagePath: string;
+  presets: Record<string, ProviderPreset>;
+  providers: ModelProviderPublic[];
+}
+
+export interface ModelProviderInput {
+  id?: string;
+  name: string;
+  preset: string;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+}
+
 export interface WorkbenchAPI {
   setMode: (mode: ViewMode) => void;
   setSplitWidth: (width: number) => void;
@@ -112,6 +243,21 @@ export interface WorkbenchAPI {
   pickFolder: (defaultPath?: string) => Promise<string | null>;
   openFolder: (folderPath: string) => Promise<string>;
   openInVSCode: (folderPath: string) => Promise<boolean>;
+  getInbox: () => Promise<{ prCount: number; issueCount: number; totalCount: number; items: InboxItem[] }>;
+  getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
+  reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
+  approveInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; comment?: string }) => Promise<{ ok: boolean }>;
+  rejectInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; reason: string; closeItem?: boolean }) => Promise<{ ok: boolean }>;
+  runPatrol: (deep?: boolean) => Promise<PatrolReport>;
+  createGitHubIssue: (params: { repo: string; title: string; body: string }) => Promise<{ ok: boolean; url: string }>;
+  huntParts: (params: { query: string; repoContext?: { name: string; language: string; description: string } | null }) => Promise<PartsHuntResult>;
+  toggleStarPart: (fullName: string, star: boolean) => Promise<{ ok: boolean; starred: boolean }>;
+  getModelConfig: () => Promise<ModelConfigPublic>;
+  saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
+  deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;
+  setActiveModel: (id: string) => Promise<ModelConfigPublic>;
+  testModelProvider: (id: string) => Promise<{ ok: boolean; latencyMs?: number; reply?: string; error?: string }>;
+  updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number }) => Promise<ModelConfigPublic>;
 }
 
 declare global {

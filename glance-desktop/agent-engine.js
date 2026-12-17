@@ -1,0 +1,534 @@
+const fs = require('fs');
+const path = require('path');
+
+const PROVIDER_PRESETS = {
+  deepseek: {
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+  },
+  zhipu: {
+    label: '智谱 GLM',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-4-flash',
+  },
+  qwen: {
+    label: '通义千问',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-plus',
+  },
+  kimi: {
+    label: 'Kimi (Moonshot)',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    model: 'moonshot-v1-8k',
+  },
+  doubao: {
+    label: '豆包 (火山方舟)',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    model: 'doubao-pro-32k',
+  },
+  gemini: {
+    label: 'Google Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.5-flash',
+  },
+  custom: {
+    label: '自定义 OpenAI 兼容',
+    baseUrl: '',
+    model: '',
+  },
+};
+
+function todayStr() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function maskKey(key) {
+  const s = String(key || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '****';
+  return `${s.slice(0, 4)}****${s.slice(-4)}`;
+}
+
+function extractJsonBlock(text) {
+  const raw = String(text || '').trim();
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : raw;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  }
+  throw new Error('模型未返回有效 JSON 格式');
+}
+
+class AgentEngine {
+  constructor(userDataDir, bridgeBase = 'http://127.0.0.1:4782') {
+    this.userDataDir = userDataDir;
+    this.bridgeBase = bridgeBase;
+    this.modelsPath = path.join(userDataDir, 'ai-models.json');
+    this.usagePath = path.join(userDataDir, 'agent-usage.json');
+  }
+
+  readModelsConfig() {
+    try {
+      const raw = fs.readFileSync(this.modelsPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      return {
+        activeId: parsed.activeId || null,
+        dailyLimit: Number(parsed.dailyLimit) > 0 ? Number(parsed.dailyLimit) : 40,
+        autoPatrolHours: Number(parsed.autoPatrolHours) >= 0 ? Number(parsed.autoPatrolHours) : 0,
+        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+      };
+    } catch {
+      return {
+        activeId: null,
+        dailyLimit: 40,
+        autoPatrolHours: 0,
+        providers: [],
+      };
+    }
+  }
+
+  writeModelsConfig(cfg) {
+    fs.mkdirSync(this.userDataDir, { recursive: true });
+    fs.writeFileSync(this.modelsPath, JSON.stringify(cfg, null, 2), 'utf8');
+  }
+
+  readUsage() {
+    const today = todayStr();
+    try {
+      const raw = fs.readFileSync(this.usagePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed.date === today) {
+        return {
+          date: today,
+          calls: Number(parsed.calls) || 0,
+          lastPatrolAt: parsed.lastPatrolAt || null,
+        };
+      }
+      return { date: today, calls: 0, lastPatrolAt: parsed.lastPatrolAt || null };
+    } catch {
+      return { date: today, calls: 0, lastPatrolAt: null };
+    }
+  }
+
+  writeUsage(usage) {
+    fs.mkdirSync(this.userDataDir, { recursive: true });
+    fs.writeFileSync(this.usagePath, JSON.stringify(usage, null, 2), 'utf8');
+  }
+
+  recordPatrolTime() {
+    const usage = this.readUsage();
+    usage.lastPatrolAt = new Date().toISOString();
+    this.writeUsage(usage);
+    return usage.lastPatrolAt;
+  }
+
+  getPublicModelConfig() {
+    const cfg = this.readModelsConfig();
+    const usage = this.readUsage();
+    return {
+      activeId: cfg.activeId,
+      dailyLimit: cfg.dailyLimit,
+      autoPatrolHours: cfg.autoPatrolHours,
+      callsToday: usage.calls,
+      lastPatrolAt: usage.lastPatrolAt,
+      storagePath: this.modelsPath,
+      presets: PROVIDER_PRESETS,
+      providers: cfg.providers.map((p) => ({
+        id: p.id,
+        name: p.name,
+        preset: p.preset,
+        baseUrl: p.baseUrl,
+        model: p.model,
+        hasKey: Boolean(p.apiKey && String(p.apiKey).trim()),
+        apiKeyMasked: maskKey(p.apiKey),
+      })),
+    };
+  }
+
+  saveModelProvider(input) {
+    const cfg = this.readModelsConfig();
+    const id = input.id && String(input.id).trim() ? String(input.id).trim() : `p_${Date.now()}`;
+    const existingIdx = cfg.providers.findIndex((p) => p.id === id);
+    const nextProvider = {
+      id,
+      name: String(input.name || '未命名模型').trim(),
+      preset: String(input.preset || 'custom'),
+      baseUrl: String(input.baseUrl || '').trim().replace(/\/+$/, ''),
+      model: String(input.model || '').trim(),
+      apiKey:
+        input.apiKey && String(input.apiKey).trim()
+          ? String(input.apiKey).trim()
+          : existingIdx >= 0
+            ? cfg.providers[existingIdx].apiKey
+            : '',
+    };
+
+    if (!nextProvider.baseUrl || !nextProvider.model || !nextProvider.apiKey) {
+      throw new Error('Base URL、模型名称和 API Key 均不能为空');
+    }
+
+    if (existingIdx >= 0) {
+      cfg.providers[existingIdx] = nextProvider;
+    } else {
+      cfg.providers.push(nextProvider);
+    }
+    if (!cfg.activeId) {
+      cfg.activeId = nextProvider.id;
+    }
+    this.writeModelsConfig(cfg);
+    return this.getPublicModelConfig();
+  }
+
+  deleteModelProvider(id) {
+    const cfg = this.readModelsConfig();
+    cfg.providers = cfg.providers.filter((p) => p.id !== id);
+    if (cfg.activeId === id) {
+      cfg.activeId = cfg.providers[0]?.id || null;
+    }
+    this.writeModelsConfig(cfg);
+    return this.getPublicModelConfig();
+  }
+
+  setActiveModel(id) {
+    const cfg = this.readModelsConfig();
+    if (cfg.providers.some((p) => p.id === id)) {
+      cfg.activeId = id;
+      this.writeModelsConfig(cfg);
+    }
+    return this.getPublicModelConfig();
+  }
+
+  updateAgentSettings(patch) {
+    const cfg = this.readModelsConfig();
+    if (patch && Number(patch.dailyLimit) > 0) {
+      cfg.dailyLimit = Math.min(500, Math.max(5, Number(patch.dailyLimit)));
+    }
+    if (patch && Number(patch.autoPatrolHours) >= 0) {
+      cfg.autoPatrolHours = Number(patch.autoPatrolHours);
+    }
+    this.writeModelsConfig(cfg);
+    return this.getPublicModelConfig();
+  }
+
+  getActiveProvider() {
+    const cfg = this.readModelsConfig();
+    if (!cfg.activeId) return cfg.providers[0] || null;
+    return cfg.providers.find((p) => p.id === cfg.activeId) || cfg.providers[0] || null;
+  }
+
+  async callProvider(provider, systemPrompt, userPrompt, maxTokens = 900) {
+    const cfg = this.readModelsConfig();
+    const usage = this.readUsage();
+    if (usage.calls >= cfg.dailyLimit) {
+      throw new Error(`今日 AI 调用已达上限（${cfg.dailyLimit} 次），可在模型中心调高额度或明日重置`);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    const endpoint = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${provider.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: provider.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.3,
+          max_tokens: maxTokens,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`模型接口返回 ${res.status}: ${text.slice(0, 180)}`);
+      }
+
+      const json = await res.json();
+      const content = json?.choices?.[0]?.message?.content;
+      if (!content) {
+        throw new Error('模型返回内容为空');
+      }
+
+      usage.calls += 1;
+      this.writeUsage(usage);
+      return String(content).trim();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async testProvider(id) {
+    const cfg = this.readModelsConfig();
+    const provider = cfg.providers.find((p) => p.id === id);
+    if (!provider) {
+      return { ok: false, error: '未找到该模型配置' };
+    }
+    const start = Date.now();
+    try {
+      const reply = await this.callProvider(
+        provider,
+        '你是一个连通性测试助手，只用中文简短回复“连通正常”。',
+        '请回复 OK',
+        32,
+      );
+      return { ok: true, latencyMs: Date.now() - start, reply };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - start, error: err?.message || '连接失败' };
+    }
+  }
+
+  buildRuleReview(detail) {
+    const risks = [];
+    let verdict = 'approve';
+
+    if (detail.kind === 'pr') {
+      if (detail.mergeable === 'CONFLICTING') {
+        verdict = 'changes';
+        risks.push('当前 PR 与目标分支存在代码冲突，需先解决冲突再合并。');
+      }
+      if (detail.changedFiles >= 15 || detail.additions + detail.deletions >= 600) {
+        if (verdict === 'approve') verdict = 'changes';
+        risks.push(`本次改动较大（${detail.changedFiles} 个文件，+${detail.additions} / -${detail.deletions} 行），建议在右侧代码页抽查核心文件。`);
+      }
+      const sensitive = (detail.files || []).filter((f) =>
+        /(\.env|secret|token|package\.json|\.github\/workflows)/i.test(f.path),
+      );
+      if (sensitive.length > 0) {
+        risks.push(`涉及配置/依赖或敏感路径：${sensitive.map((s) => s.path).slice(0, 3).join('、')}`);
+      }
+      if (detail.deletions > detail.additions * 2 && detail.deletions > 80) {
+        risks.push('删除行数明显高于新增行数，注意核对是否误删原有逻辑。');
+      }
+      if (risks.length === 0) {
+        risks.push('未发现明显冲突或高风险配置路径修改。');
+      }
+
+      const summary = `PR #${detail.number}「${detail.title}」由 @${detail.author} 提交，共改动 ${detail.changedFiles} 个文件（+${detail.additions} / -${detail.deletions}）。`;
+      const suggestion =
+        verdict === 'approve'
+          ? '改动范围清晰可控，建议确认右侧变更无误后直接点「同意合并」。'
+          : '建议先在右侧官方 GitHub 页面核对冲突或大改动文件，再决定合并或打回。';
+      const draftReply =
+        verdict === 'approve'
+          ? '已审阅，改动清晰，同意合并。'
+          : '已初步审阅，请先核对大范围改动/冲突点后更新 PR。';
+
+      return {
+        mode: 'rule',
+        verdict,
+        summary,
+        risks,
+        suggestion,
+        draftReply,
+      };
+    }
+
+    const isP0 = /p0|安全|漏洞|崩溃|报错|紧急/i.test(`${detail.title} ${detail.body}`);
+    if (isP0) {
+      risks.push('标题或正文包含高优先级/安全类关键词，建议尽快安排修复或派给 Agent 出 PR。');
+    } else {
+      risks.push(`当前已有 ${detail.comments?.length || 0} 条讨论记录，待最终拍板关闭或转成 PR。`);
+    }
+
+    return {
+      mode: 'rule',
+      verdict: isP0 ? 'changes' : 'approve',
+      summary: `Issue #${detail.number}「${detail.title}」由 @${detail.author} 发起。`,
+      risks,
+      suggestion: isP0 ? '建议先保留打开状态并派 Agent 修复，暂不直接关闭。' : '如已确认完成或无需继续跟进，可直接回复并关闭。',
+      draftReply: isP0 ? '收到，已标记为高优先级，请先按问题清单提交修复 PR。' : '已确认，本次关闭该 Issue。',
+    };
+  }
+
+  async reviewInboxItem(detail, forceAi = false) {
+    const ruleResult = this.buildRuleReview(detail);
+    const provider = this.getActiveProvider();
+    if (!provider) {
+      return ruleResult;
+    }
+
+    const systemPrompt = [
+      '你是用户的 GitHub 首席代码审片助理。',
+      '请根据真实 PR/Issue 信息与仓库 README 摘要，给出简洁、直接、人话的中文审片意见。',
+      '必须严格只输出 JSON 对象，格式为：',
+      '{"verdict":"approve|changes|reject","summary":"1-2句总结","risks":["风险点1","风险点2"],"suggestion":"给用户的明确决策建议","draftReply":"可直接发到 GitHub 评论区的简短中文回复"}',
+    ].join('\n');
+
+    const filesText = (detail.files || [])
+      .slice(0, 12)
+      .map((f) => `- ${f.path} (+${f.additions}/-${f.deletions})`)
+      .join('\n');
+
+    const userPrompt = [
+      `仓库：datongcfl/${detail.repo}`,
+      `类型：${detail.kind.toUpperCase()} #${detail.number}`,
+      `标题：${detail.title}`,
+      `作者：@${detail.author}`,
+      `统计：改动 ${detail.changedFiles} 文件，+${detail.additions} / -${detail.deletions}，可合并状态=${detail.mergeable || '未知'}`,
+      `正文：\n${detail.body || '（无正文）'}`,
+      filesText ? `变更文件：\n${filesText}` : '',
+      detail.readmeSnippet ? `仓库 README 节选：\n${detail.readmeSnippet.slice(0, 800)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const raw = await this.callProvider(provider, systemPrompt, userPrompt, 700);
+      const parsed = extractJsonBlock(raw);
+      return {
+        mode: 'ai',
+        providerName: provider.name,
+        verdict: ['approve', 'changes', 'reject'].includes(parsed.verdict)
+          ? parsed.verdict
+          : ruleResult.verdict,
+        summary: String(parsed.summary || ruleResult.summary),
+        risks: Array.isArray(parsed.risks) && parsed.risks.length > 0
+          ? parsed.risks.map(String).slice(0, 4)
+          : ruleResult.risks,
+        suggestion: String(parsed.suggestion || ruleResult.suggestion),
+        draftReply: String(parsed.draftReply || ruleResult.draftReply),
+      };
+    } catch (err) {
+      return {
+        ...ruleResult,
+        aiError: forceAi ? err?.message || 'AI 审片失败，已降级为规则预审' : undefined,
+      };
+    }
+  }
+
+  async runDeepPatrol(patrolData, deep = false) {
+    this.recordPatrolTime();
+    if (!deep) {
+      return { ...patrolData, aiSummary: null };
+    }
+    const provider = this.getActiveProvider();
+    if (!provider) {
+      return { ...patrolData, aiSummary: null, aiError: '未配置默认模型，已展示规则巡检结果' };
+    }
+
+    const systemPrompt = [
+      '你是用户的 GitHub 仓库管家，擅长用几句话帮非程序员老板抓住重点。',
+      '根据巡检数据输出 3~5 条可直接落地的中文重点建议，指出最值得先处理哪个仓库以及原因，不超过 260 字。',
+    ].join('\n');
+
+    const topFindings = (patrolData.findings || [])
+      .slice(0, 12)
+      .map((f) => `[${f.priority}] ${f.repo}: ${f.title} (${f.reason})`)
+      .join('\n');
+
+    const userPrompt = [
+      `总仓库：${patrolData.totalRepos}，待审 PR：${patrolData.openPrs}，待办 Issue：${patrolData.openIssues}，P0 紧急：${patrolData.urgentCount}`,
+      `巡检条目：\n${topFindings}`,
+    ].join('\n\n');
+
+    try {
+      const aiSummary = await this.callProvider(provider, systemPrompt, userPrompt, 500);
+      return { ...patrolData, aiSummary, providerName: provider.name };
+    } catch (err) {
+      return { ...patrolData, aiSummary: null, aiError: err?.message || 'AI 巡检总结失败' };
+    }
+  }
+
+  async huntParts(query, repoContext = null) {
+    const provider = this.getActiveProvider();
+    let searchTerms = '';
+
+    if (provider) {
+      try {
+        const kwRaw = await this.callProvider(
+          provider,
+          '把用户的中文开源组件需求提炼成 2~3 个精准的英文 GitHub 仓库搜索关键词，只输出英文关键词本身，不要解释。',
+          `需求：${query}\n${repoContext ? `目标仓库：${repoContext.name} (${repoContext.language}) - ${repoContext.description}` : ''}`,
+          40,
+        );
+        const cleaned = kwRaw.replace(/[`"'\n]/g, ' ').trim();
+        if (cleaned && /^[a-zA-Z0-9\s._+-]+$/.test(cleaned)) {
+          searchTerms = cleaned;
+        }
+      } catch {
+        // Fallback to bridge keyword translator
+      }
+    }
+
+    const res = await fetch(`${this.bridgeBase}/api/parts/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        searchTerms,
+        language: repoContext?.language && !['文档', '通用'].includes(repoContext.language) ? repoContext.language : undefined,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error('GitHub 配件检索接口失败');
+    }
+    const searchResult = await res.json();
+    const rawItems = searchResult.items || [];
+
+    const enrichRule = (item) => ({
+      ...item,
+      difficulty: item.safeLicense && item.activeRecently ? '低' : '中',
+      fitReason: `${item.starsText} 星 · ${item.licenseName}${item.activeRecently ? ' · 近一年持续维护' : ' · 更新较早'}。`,
+    });
+
+    if (!provider || rawItems.length === 0) {
+      return {
+        mode: 'rule',
+        effectiveQuery: searchResult.effectiveQuery,
+        items: rawItems.map(enrichRule),
+      };
+    }
+
+    try {
+      const topSlice = rawItems.slice(0, 6);
+      const listText = topSlice
+        .map((r, i) => `${i + 1}. ${r.fullName} | ${r.starsText}★ | ${r.language} | ${r.licenseName} | ${r.description}`)
+        .join('\n');
+
+      const aiRaw = await this.callProvider(
+        provider,
+        '你是开源选型顾问。严格输出 JSON：{"notes":[{"fullName":"owner/repo","difficulty":"低|中|高","fitReason":"一句话中文说明为什么适合以及能替用户省掉什么"}]}',
+        `用户需求：${query}\n${repoContext ? `目标仓库：${repoContext.name} (${repoContext.description})` : ''}\n候选项目：\n${listText}`,
+        700,
+      );
+      const parsed = extractJsonBlock(aiRaw);
+      const noteMap = new Map(
+        (parsed.notes || []).map((n) => [String(n.fullName || '').toLowerCase(), n]),
+      );
+
+      return {
+        mode: 'ai',
+        providerName: provider.name,
+        effectiveQuery: searchResult.effectiveQuery,
+        items: rawItems.map((item) => {
+          const hit = noteMap.get(item.fullName.toLowerCase());
+          const rule = enrichRule(item);
+          return {
+            ...rule,
+            difficulty: hit?.difficulty && ['低', '中', '高'].includes(hit.difficulty) ? hit.difficulty : rule.difficulty,
+            fitReason: hit?.fitReason ? String(hit.fitReason) : rule.fitReason,
+          };
+        }),
+      };
+    } catch {
+      return {
+        mode: 'rule',
+        effectiveQuery: searchResult.effectiveQuery,
+        items: rawItems.map(enrichRule),
+      };
+    }
+  }
+}
+
+module.exports = { AgentEngine, PROVIDER_PRESETS };

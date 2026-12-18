@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -34,6 +34,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [targetRepoName, setTargetRepoName] = useState<string>('');
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
   const [result, setResult] = useState<PartsHuntResult | null>(null);
   const [starringName, setStarringName] = useState<string | null>(null);
 
@@ -41,7 +43,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     const q = (customQuery ?? query).trim();
     if (!q) return;
     if (customQuery !== undefined) setQuery(customQuery);
+    const requestId = ++requestSeq.current;
     setLoading(true);
+    setSearchError(null);
     try {
       const targetRepo = repos.find((r) => r.name === targetRepoName);
       const res = await window.workbenchAPI.huntParts({
@@ -54,11 +58,15 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             }
           : null,
       });
-      setResult(res);
+      if (requestId === requestSeq.current) setResult(res);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '搜索开源配件失败', 'error');
+      if (requestId === requestSeq.current) {
+        const message = err instanceof Error ? err.message : '搜索开源配件失败';
+        setSearchError(message);
+        onNotify(message, 'error');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === requestSeq.current) setLoading(false);
     }
   };
 
@@ -97,7 +105,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
           <span className="wb-meta">
             {hasActiveModel
               ? 'AI 将自动提炼英文关键词并评估适配度'
-              : '直连 GitHub 筛选高星活跃 MIT/Apache 配件'}
+              : '仅搜索公开仓库；检索词发给 GitHub，不发给 AI 模型'}
           </span>
         </div>
         {hasActiveModel && <Badge label="AI 选型增强" icon={<Sparkles size={11} />} variant="info" />}
@@ -157,10 +165,12 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
           <Skeleton height={96} radius={3} />
           <Skeleton height={96} radius={3} />
         </div>
+      ) : searchError ? (
+        <EmptyState title="配件搜索未完成" description={searchError} isCompact />
       ) : !result ? (
         <EmptyState
-          title="让 AI 助理帮你出去找现成零件"
-          description="选好你的仓库或点上方常用需求，自动避开僵尸库与风险协议。"
+          title="搜索现成的开源配件"
+          description="输入关键词，或点上方的常用需求。按 GitHub 返回结果展示近期活跃度和许可信息。"
           isCompact
         />
       ) : result.items.length === 0 ? (
@@ -184,7 +194,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                     </span>
                     <div className="wb-repo-badges">
                       <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
-                      {item.safeLicense && <Badge label="商用安全" variant="success" />}
+                      {item.safeLicense && <Badge label="许可初筛" variant="success" />}
                     </div>
                   </div>
                   <div className="wb-repo-desc">{item.description}</div>
@@ -204,7 +214,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                         onClick={() => onOpenUrl(item.url)}
                       />
                       <Button
-                        label={item.alreadyStarred ? '已收藏' : '收藏'}
+                        label="只读 Beta：收藏未启用"
+                        isDisabled={true}
                         variant={item.alreadyStarred ? 'secondary' : 'primary'}
                         size="sm"
                         icon={<Star size={13} />}

@@ -41,11 +41,12 @@ export interface SummaryData {
   totalRepos: number;
   publicCount: number;
   privateCount: number;
-  recentStarsCount: number;
+  recentStarsCount: number | null;
   latestUpdate: string;
 }
 
 export interface RepoItem {
+  id: string;
   name: string;
   description: string;
   isPrivate: boolean;
@@ -59,6 +60,7 @@ export interface RepoItem {
 }
 
 export interface StarItem {
+  id: string;
   fullName: string;
   description: string;
   language: string;
@@ -81,11 +83,22 @@ export interface RepoLocalMeta {
 }
 
 export type RepoMetaMap = Record<string, RepoLocalMeta>;
+export type RepoMetaPatch = { [K in keyof RepoLocalMeta]?: RepoLocalMeta[K] | null };
+export type RepoMetaPhase = 'idle' | 'loading' | 'ready' | 'failed';
+export type LegacyRepoClaim = { legacyKey: string; repoKey: string };
+export type LegacyRepoPreview = {
+  owner: string;
+  revision: string;
+  candidates: Array<LegacyRepoClaim & { repoName: string; fields: RepoLocalMeta }>;
+  skipped: Array<{ legacyKey: string; reason: 'invalid' | 'unmatched' | 'ambiguous' | 'conflict' }>;
+};
 
 export interface WorkbenchState extends UiPrefs {
   mode: ViewMode;
   splitWidth: number;
   owner: string;
+  accountNotice?: FirstRunNotice | null;
+  prefsReadError?: string | null;
   githubHome: string;
   rightHost?: 'github' | 'panel';
   url: string;
@@ -448,19 +461,26 @@ export interface AuditLogResponse {
   logPath: string;
 }
 
+export interface SourceMeta {
+  stale?: boolean; staleError?: string | null; fetchedAt?: string;
+  partial?: boolean; partialError?: string | null; truncated?: boolean; truncationWarning?: string | null;
+}
+export interface FirstRunNotice { code: string; title: string; message: string; command?: string; }
 export interface DashboardDataResponse {
-  refreshFailed: boolean;
-  refreshError: string | null;
-  summary: SummaryData & { stale?: boolean; staleError?: string | null };
-  repos: { items: RepoItem[]; stale?: boolean; staleError?: string | null };
-  stars: { items: StarItem[]; stale?: boolean; staleError?: string | null };
-  activity: { featured: RepoItem[]; events: ActivityEvent[]; stale?: boolean; staleError?: string | null };
-  inbox: { totalCount: number; stale?: boolean; staleError?: string | null } | null;
+  refreshFailed: boolean; refreshError: string | null;
+  state: 'complete' | 'partial' | 'stale' | 'failed'; dataError: string | null;
+  connectionNotice: FirstRunNotice | null;
+  summary: (SummaryData & SourceMeta) | null;
+  repos: ({ items: RepoItem[] } & SourceMeta) | null;
+  stars: ({ items: StarItem[] } & SourceMeta) | null;
+  activity: ({ featured: RepoItem[]; events: ActivityEvent[] } & SourceMeta) | null;
+  inbox: ({ totalCount: number } & SourceMeta) | null;
   inboxError: string | null;
 }
 
 export interface WorkbenchAPI {
-  loadDashboardData: (forceRefresh?: boolean) => Promise<DashboardDataResponse>;
+  loadDashboardData: (forceRefresh?: boolean, requestId?: number) => Promise<DashboardDataResponse>;
+  onDashboardRepos: (callback: (update: { requestId: number; data: { items: RepoItem[] } & SourceMeta }) => void) => () => void;
   setMode: (mode: ViewMode) => void;
   setRightHost: (host: 'github' | 'panel') => void;
   setSplitWidth: (width: number) => void;
@@ -479,7 +499,10 @@ export interface WorkbenchAPI {
   onFocusSearch: (callback: () => void) => () => void;
   onToggleAppearance: (callback: () => void) => () => void;
   getRepoMeta: () => Promise<RepoMetaMap>;
-  saveRepoMeta: (repoKey: string, meta: RepoLocalMeta) => Promise<RepoMetaMap>;
+  previewLegacyRepoMeta: () => Promise<LegacyRepoPreview>;
+  confirmLegacyRepoMeta: (revision: string, claim: LegacyRepoClaim) => Promise<RepoMetaMap>;
+  showLocalDataFolder: () => Promise<string>;
+  saveRepoMeta: (repoKey: string, meta: RepoMetaPatch) => Promise<RepoMetaMap>;
   pickFolder: (defaultPath?: string) => Promise<string | null>;
   openFolder: (folderPath: string) => Promise<string>;
   openInVSCode: (folderPath: string) => Promise<boolean>;

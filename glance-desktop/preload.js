@@ -31,14 +31,22 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     return () => ipcRenderer.removeListener('workbench:toggle-appearance', listener);
   },
   getRepoMeta: () => ipcRenderer.invoke('workbench:get-repo-meta'),
+  previewLegacyRepoMeta: () => ipcRenderer.invoke('workbench:preview-legacy-repo-meta'),
+  confirmLegacyRepoMeta: (revision, claim) => ipcRenderer.invoke('workbench:confirm-legacy-repo-meta', revision, claim),
+  showLocalDataFolder: () => ipcRenderer.invoke('workbench:show-local-data-folder'),
   saveRepoMeta: (repoKey, meta) => ipcRenderer.invoke('workbench:save-repo-meta', repoKey, meta),
   pickFolder: (defaultPath) => ipcRenderer.invoke('workbench:pick-folder', defaultPath),
   openFolder: (folderPath) => ipcRenderer.invoke('workbench:open-folder', folderPath),
   openInVSCode: (folderPath) => ipcRenderer.invoke('workbench:open-vscode', folderPath),
 
   // V1.1 Agent Workbench APIs
-  loadDashboardData: (forceRefresh) =>
-    ipcRenderer.invoke('workbench:load-dashboard-data', Boolean(forceRefresh)),
+  loadDashboardData: (forceRefresh, requestId) =>
+    ipcRenderer.invoke('workbench:load-dashboard-data', Boolean(forceRefresh), requestId),
+  onDashboardRepos: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('workbench:dashboard-repos', listener);
+    return () => ipcRenderer.removeListener('workbench:dashboard-repos', listener);
+  },
   getInbox: () => ipcRenderer.invoke('workbench:get-inbox'),
   getInboxDetail: (params) => ipcRenderer.invoke('workbench:get-inbox-detail', params),
   reviewInboxItem: (params) => ipcRenderer.invoke('workbench:review-inbox-item', params),

@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const beta = require('./beta-policy');
 
 const ALLOWED_WRITE_ACTIONS = [
   'pr_merge',
@@ -36,7 +37,7 @@ class WriteGateway {
     dualGateEngine,
     auditLog,
     getOwner = () => '',
-    allowWrites = true,
+    allowWrites = false,
     writeToken = null,
     sessionToken = null,
     requireToken = false,
@@ -44,7 +45,7 @@ class WriteGateway {
     this.dualGateEngine = dualGateEngine;
     this.auditLog = auditLog;
     this.getOwner = typeof getOwner === 'function' ? getOwner : () => String(getOwner || '');
-    this.allowWrites = allowWrites !== false;
+    this.allowWrites = beta.allowGitHubWrites && allowWrites === true;
     const rawToken = writeToken || sessionToken;
     this.writeToken = rawToken ? String(rawToken).trim() : null;
     this.requireToken = Boolean(requireToken);

@@ -1,0 +1,1 @@
+export function firstSyncState(syncState: 'loading' | 'complete' | 'partial' | 'stale' | 'failed', confirmedRepoCount: number | null): 'loading' | 'unavailable' | 'stale' | 'partial' | 'empty' | 'ready';

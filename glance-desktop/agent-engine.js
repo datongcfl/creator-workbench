@@ -3,6 +3,10 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const mcpClient = require('./mcp-client');
+const beta = require('./beta-policy');
+const { readJson, writeJson } = require('./guarded-json');
+const { validModels } = require('./storage-schema');
+const { decodeBridgeResponse, validateBridgePayload, withDeadline } = require('./dashboard-data');
 
 const PROVIDER_PRESETS = {
   deepseek: {
@@ -164,10 +168,10 @@ class AgentEngine {
 
   readModelsConfig() {
     try {
-      const raw = fs.readFileSync(this.modelsPath, 'utf8');
-      const parsed = JSON.parse(raw);
+      const parsed = readJson(this.modelsPath, {}, validModels);
       this.lastModelsReadError = null;
       return {
+        ...parsed,
         activeId: parsed.activeId || null,
         dailyLimit: Number(parsed.dailyLimit) > 0 ? Number(parsed.dailyLimit) : 40,
         autoPatrolHours: Number(parsed.autoPatrolHours) >= 0 ? Number(parsed.autoPatrolHours) : 0,
@@ -189,8 +193,7 @@ class AgentEngine {
   }
 
   writeModelsConfig(cfg) {
-    fs.mkdirSync(this.userDataDir, { recursive: true });
-    fs.writeFileSync(this.modelsPath, JSON.stringify(cfg, null, 2), 'utf8');
+    writeJson(this.modelsPath, cfg, validModels);
   }
 
   readUsage() {
@@ -240,6 +243,7 @@ class AgentEngine {
   }
 
   detectLocalClis() {
+    if (!beta.allowModels) return [];
     const found = [];
     for (const item of KNOWN_CLI_TEMPLATES) {
       const resolvedPath = mcpClient.findExecutable(item.command);
@@ -257,7 +261,7 @@ class AgentEngine {
     const cfg = this.readModelsConfig();
     const usage = this.readUsage();
     return {
-      activeId: cfg.activeId,
+      activeId: beta.allowModels ? cfg.activeId : null,
       dailyLimit: cfg.dailyLimit,
       autoPatrolHours: cfg.autoPatrolHours,
       callsToday: usage.calls,
@@ -328,7 +332,7 @@ class AgentEngine {
     }
 
     if (existingIdx >= 0) {
-      cfg.providers[existingIdx] = nextProvider;
+      cfg.providers[existingIdx] = { ...cfg.providers[existingIdx], ...nextProvider };
     } else {
       cfg.providers.push(nextProvider);
     }
@@ -383,6 +387,7 @@ class AgentEngine {
   }
 
   callCliProvider(provider, systemPrompt, userPrompt, signal = null) {
+    if (!beta.allowModels) return Promise.reject(new Error('只读 Beta 未启用本机 CLI'));
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error('已中止本轮调用'));
@@ -560,6 +565,7 @@ class AgentEngine {
   }
 
   async callProvider(provider, systemPrompt, userPrompt, maxTokens = 1200, signal = null) {
+    if (!beta.allowModels) throw new Error('只读 Beta 未启用模型或本机 CLI 调用');
     if (signal?.aborted) {
       throw new Error('已中止本轮调用');
     }
@@ -781,7 +787,7 @@ class AgentEngine {
   }
 
   async runDeepPatrol(patrolData, deep = false) {
-    this.recordPatrolTime();
+    if (!patrolData.stale && !patrolData.truncated) this.recordPatrolTime();
     if (!deep) {
       return { ...patrolData, aiSummary: null };
     }
@@ -813,46 +819,25 @@ class AgentEngine {
     }
   }
 
-  async huntParts(query, repoContext = null) {
-    const provider = this.getActiveProvider();
-    let searchTerms = '';
-
-    if (provider) {
-      try {
-        const kwRaw = await this.callProvider(
-          provider,
-          '把用户的中文开源组件需求提炼成 2~3 个精准的英文 GitHub 仓库搜索关键词，只输出英文关键词本身，不要解释。',
-          `需求：${query}\n${repoContext ? `目标仓库：${repoContext.name} (${repoContext.language}) - ${repoContext.description}` : ''}`,
-          40,
-        );
-        const cleaned = kwRaw.replace(/[`"'\n]/g, ' ').trim();
-        if (cleaned && /^[a-zA-Z0-9\s._+-]+$/.test(cleaned)) {
-          searchTerms = cleaned;
-        }
-      } catch {
-        // Fallback to bridge keyword translator
-      }
-    }
-
-    const res = await fetch(`${this.bridgeBase}/api/parts/search`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.bridgeSessionToken
-          ? { 'X-Workbench-Session-Token': this.bridgeSessionToken }
-          : {}),
-      },
-      body: JSON.stringify({
-        query,
-        searchTerms,
-        language: repoContext?.language && !['文档', '通用'].includes(repoContext.language) ? repoContext.language : undefined,
-      }),
-    });
-    if (!res.ok) {
-      throw new Error('GitHub 配件检索接口失败');
-    }
-    const searchResult = await res.json();
-    const rawItems = searchResult.items || [];
+  async huntParts(query, repoContext = null, { timeoutMs = 8000 } = {}) {
+    // Ordinary search never sends input or repository context to a model.
+    const searchResult = await withDeadline(async (signal) => {
+      const res = await fetch(`${this.bridgeBase}/api/parts/search`, {
+        method: 'POST', signal, redirect: 'error',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(this.bridgeSessionToken ? { 'X-Workbench-Session-Token': this.bridgeSessionToken } : {}),
+        },
+        body: JSON.stringify({
+          query,
+          searchTerms: '',
+          language: repoContext?.language && !['文档', '通用'].includes(repoContext.language) ? repoContext.language : undefined,
+        }),
+      });
+      const parsed = await decodeBridgeResponse(res, signal);
+      if (!parsed.ok) throw Object.assign(new Error(parsed.json?.error || 'GitHub 配件检索接口失败'), { code: parsed.json?.code });
+      return validateBridgePayload('parts', parsed.json);
+    }, timeoutMs);
 
     const enrichRule = (item) => ({
       ...item,
@@ -860,52 +845,7 @@ class AgentEngine {
       fitReason: `${item.starsText} 星 · ${item.licenseName}${item.activeRecently ? ' · 近一年持续维护' : ' · 更新较早'}。`,
     });
 
-    if (!provider || rawItems.length === 0) {
-      return {
-        mode: 'rule',
-        effectiveQuery: searchResult.effectiveQuery,
-        items: rawItems.map(enrichRule),
-      };
-    }
-
-    try {
-      const topSlice = rawItems.slice(0, 6);
-      const listText = topSlice
-        .map((r, i) => `${i + 1}. ${r.fullName} | ${r.starsText}★ | ${r.language} | ${r.licenseName} | ${r.description}`)
-        .join('\n');
-
-      const aiRaw = await this.callProvider(
-        provider,
-        '你是开源选型顾问。严格输出 JSON：{"notes":[{"fullName":"owner/repo","difficulty":"低|中|高","fitReason":"一句话中文说明为什么适合以及能替用户省掉什么"}]}',
-        `用户需求：${query}\n${repoContext ? `目标仓库：${repoContext.name} (${repoContext.description})` : ''}\n候选项目：\n${listText}`,
-        700,
-      );
-      const parsed = extractJsonBlock(aiRaw);
-      const noteMap = new Map(
-        (parsed.notes || []).map((n) => [String(n.fullName || '').toLowerCase(), n]),
-      );
-
-      return {
-        mode: 'ai',
-        providerName: provider.name,
-        effectiveQuery: searchResult.effectiveQuery,
-        items: rawItems.map((item) => {
-          const hit = noteMap.get(item.fullName.toLowerCase());
-          const rule = enrichRule(item);
-          return {
-            ...rule,
-            difficulty: hit?.difficulty && ['低', '中', '高'].includes(hit.difficulty) ? hit.difficulty : rule.difficulty,
-            fitReason: hit?.fitReason ? String(hit.fitReason) : rule.fitReason,
-          };
-        }),
-      };
-    } catch {
-      return {
-        mode: 'rule',
-        effectiveQuery: searchResult.effectiveQuery,
-        items: rawItems.map(enrichRule),
-      };
-    }
+    return { mode: 'rule', effectiveQuery: searchResult.effectiveQuery, items: searchResult.items.map(enrichRule) };
   }
 
   // MCP Server Vault & Two-Way Bridge
@@ -950,6 +890,7 @@ class AgentEngine {
   }
 
   getMcpConfig() {
+    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
     return {
       servers: this.readMcpServers(),
       readError: this.lastMcpReadError,
@@ -959,6 +900,7 @@ class AgentEngine {
   }
 
   saveMcpServer(input) {
+    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
     const list = this.readMcpServers();
     const id = input.id && String(input.id).trim() ? String(input.id).trim() : `mcp_${Date.now()}`;
     const command = String(input.command || '').trim();
@@ -987,12 +929,14 @@ class AgentEngine {
   }
 
   deleteMcpServer(id) {
+    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
     const list = this.readMcpServers().filter((s) => s.id !== id);
     this.writeMcpServers(list);
     return this.getMcpConfig();
   }
 
   async probeMcpServer(id) {
+    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
     const server = this.readMcpServers().find((s) => s.id === id);
     if (!server) {
       return { ok: false, toolCount: 0, tools: [], error: '未找到该 MCP 服务' };
@@ -1001,12 +945,14 @@ class AgentEngine {
   }
 
   async callMcpTool(id, toolName, toolArgs) {
+    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
     const server = this.readMcpServers().find((s) => s.id === id);
     if (!server) throw new Error('未找到该 MCP 服务');
     return mcpClient.callMcpTool(server, toolName, toolArgs);
   }
 
   async probeWorkbenchMcp() {
+    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
     const scriptPath = path.join(__dirname, 'workbench-mcp.mjs');
     return mcpClient.probeMcpServer({
       command: 'node',

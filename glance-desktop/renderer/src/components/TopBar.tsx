@@ -7,7 +7,6 @@ import {
   ArrowRight,
   ExternalLink,
   Moon,
-  Plus,
   RefreshCw,
   RotateCw,
   SlidersHorizontal,
@@ -28,6 +27,7 @@ interface TopBarProps {
   canGoForward: boolean;
   loading: boolean;
   refreshingData: boolean;
+  syncStopped: boolean;
   onModeChange: (mode: ViewMode) => void;
   onToggleAppearance: () => void;
   onToggleColorMode: () => void;
@@ -35,7 +35,6 @@ interface TopBarProps {
   onForward: () => void;
   onReload: () => void;
   onGoHome: () => void;
-  onNewRepo: () => void;
   onOpenExternal: () => void;
   onRefreshData: () => void;
 }
@@ -63,6 +62,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   canGoForward,
   loading,
   refreshingData,
+  syncStopped,
   onModeChange,
   onToggleAppearance,
   onToggleColorMode,
@@ -70,7 +70,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   onForward,
   onReload,
   onGoHome,
-  onNewRepo,
   onOpenExternal,
   onRefreshData,
 }) => {
@@ -166,23 +165,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onToggleColorMode}
           />
         </span>
-        <span title="立即刷新仓库、星标与动态缓存" style={{ display: 'inline-flex' }}>
+        <span title={syncStopped ? '账号已变更，请重开工作台' : '立即同步仓库、星标与动态'} style={{ display: 'inline-flex' }}>
           <IconButton
             label="同步 GitHub 数据"
             icon={<RefreshCw size={15} />}
             variant="ghost"
             size="sm"
             isLoading={refreshingData}
+            isDisabled={syncStopped}
             onClick={onRefreshData}
           />
         </span>
-        <Button
-          label="新建仓库"
-          variant="primary"
-          size="sm"
-          icon={<Plus size={14} />}
-          onClick={onNewRepo}
-        />
         <span title="在系统默认浏览器中打开当前页面" style={{ display: 'inline-flex' }}>
           <Button
             label="浏览器"

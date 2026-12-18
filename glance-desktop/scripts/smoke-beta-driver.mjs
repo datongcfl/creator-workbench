@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo } from './smoke-beta-fixture.mjs';
+
+const condition = (state, text) => `(() => {
+  const pane = document.querySelector('[data-testid="beta-first-sync"]');
+  return pane?.dataset.state === ${JSON.stringify(state)} && (!${JSON.stringify(text)} || pane.textContent.includes(${JSON.stringify(text)}));
+})()`;
+const activate = label => `(() => {
+  const item = [...document.querySelectorAll('button,[role="radio"]')]
+    .find(el => (el.textContent.trim() === ${JSON.stringify(label)} || el.getAttribute('aria-label') === ${JSON.stringify(label)} || el.querySelector('.wb-kpi-label')?.textContent === ${JSON.stringify(label)}) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && el.getClientRects().length > 0);
+  if (!item) return false;
+  item.click();
+  return true;
+})()`;
+
+export async function runBetaSmoke(mainWindow, dir) {
+  const { webContents } = mainWindow;
+  async function waitFor(script, label) {
+    const deadline = Date.now() + 14_000;
+    while (Date.now() < deadline) {
+      if (webContents.isDestroyed()) break;
+      if (!webContents.isLoadingMainFrame() && await webContents.executeJavaScript(script)) return;
+      await sleep(100);
+    }
+    throw new Error(`Beta smoke: ${label} not observed`);
+  }
+
+  await waitFor(condition('unavailable', 'GitHub 数据暂不可用'), 'first-use offline status and actionable message');
+  assert.equal(await webContents.executeJavaScript(condition('empty', 'CLI 账号个人名下没有仓库')), false);
+  writeFileSync(stateFile(dir), 'not-logged-in');
+  await waitFor(activate('重试同步'), 'retry control');
+  await waitFor(condition('unavailable', 'gh auth login --hostname github.com'), 'CLI login command after an explicit unauthenticated response');
+  await waitFor(condition('unavailable', '网页登录与 CLI 登录分开'), 'separate website and CLI sessions');
+  writeFileSync(stateFile(dir), 'empty');
+  await waitFor(activate('重试同步'), 'retry after synthetic CLI login');
+  await waitFor(condition('empty', 'CLI 账号个人名下没有仓库'), 'successful empty state after reconnect');
+  await waitFor(activate('Beta 边界'), 'Beta policy control');
+  await waitFor(`(() => {
+    const policy = document.querySelector('[data-testid="beta-policy-readonly"]');
+    return Boolean(policy && /只读 Beta/.test(policy.textContent) && /GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭/.test(policy.textContent));
+  })()`, 'read-only Beta policy');
+  await waitFor(`(() => {
+    const policy = document.querySelector('[data-testid="beta-policy-readonly"]');
+    return Boolean(policy && policy.textContent.includes('ai-models.json.bak'));
+  })()`, 'damaged model settings recovery notice');
+  assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(damagedModelMarker)})`), false, 'synthetic file content must not reach the screen');
+  assert.equal(readFileSync(damagedModelFile(dir), 'utf8'), damagedModelContents);
+  await waitFor(activate('仓库'), 'repository view');
+  const noCreate = `!Array.from(document.querySelectorAll('a,button')).some(el => el.textContent.includes('新建仓库') || el.textContent.includes('新建 GitHub 仓库') || (el.getAttribute('aria-label') || '').includes('新建仓库'))`;
+  assert.equal(await webContents.executeJavaScript(noCreate), true, 'split has no repository creation action');
+  await waitFor(activate('概览'), 'overview control');
+  await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.closest('.wb-overview') != null`, 'overview layout');
+  assert.equal(await webContents.executeJavaScript(noCreate), true, 'overview has no repository creation action');
+  writeFileSync(stateFile(dir), 'star-only');
+  await waitFor(activate('星标'), 'stars filter');
+  await waitFor(activate('同步 GitHub 数据'), 'sync only usable stars source');
+  const metaStatus = (phase, controlsDisabled) => `(() => {
+    const heading = document.querySelector('[data-testid="beta-repo-meta"]');
+    const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.textContent.includes(${JSON.stringify(starOnlyRepo)}));
+    const controls = card && [...card.querySelectorAll('button')].filter(el => ['备注与目录','置顶仓库'].includes(el.getAttribute('aria-label')));
+    return Boolean(heading?.dataset.metaState === ${JSON.stringify(phase)} && controls?.length === 2 &&
+      controls.every(el => (el.disabled || el.getAttribute('aria-disabled') === 'true') === ${JSON.stringify(controlsDisabled)}));
+  })()`;
+  await waitFor(metaStatus('loading', true), 'star card visible, metadata pending, edit and pin disabled');
+  await waitFor(metaStatus('failed', true), 'star card still visible, failed metadata keeps edit and pin disabled');
+  assert.equal(readFileSync(scopedMetaFile(dir), 'utf8'), damagedScopedMeta);
+  writeFileSync(scopedMetaFile(dir), JSON.stringify({ [smokeMetaKey]: scopedMetaRow }));
+  await waitFor(activate('重试加载仓库备注'), 'retry scoped metadata without requiring repository source');
+  await waitFor(metaStatus('ready', false), 'successful metadata recovery enables actions');
+  await waitFor(activate('置顶仓库'), 'pin through UI');
+  await waitFor(`document.querySelector('button[aria-label="取消置顶"]') != null`, 'pin result returned');
+  assert.deepEqual(JSON.parse(readFileSync(scopedMetaFile(dir), 'utf8'))[smokeMetaKey], { ...scopedMetaRow, pinned: true });
+
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('全部'), 'owned repositories filter');
+  await waitFor(activate('同步 GitHub 数据'), 'sync populated first account');
+  await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(alphaRepo)})`, 'first CLI account repository');
+  assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(legacyNoteMarker)})`), false);
+  await waitFor(activate('Beta 边界'), 'legacy recovery entry');
+  await waitFor(`document.querySelector('[aria-labelledby="beta-audit-title"]')?.textContent.includes('打开本地数据目录')`, 'separate audit archive entry');
+  const confirmReady = `(() => { const button = document.querySelector('[data-testid="beta-legacy-confirm"]'); return Boolean(button && !button.disabled && button.getAttribute('aria-disabled') !== 'true'); })()`;
+  const previewPanel = `document.querySelector('[data-testid="beta-legacy-preview"]')`;
+  const readAccount = () => JSON.parse(readFileSync(scopedMetaFile(dir), 'utf8'));
+  const priorScopedBytes = readFileSync(scopedMetaFile(dir), 'utf8');
+  const priorScopedBackup = readFileSync(scopedMetaFile(dir) + '.bak', 'utf8');
+  const selectAlpha = activate('选择恢复 alpha-only-repo');
+  await waitFor(activate('预览旧备注'), 'preview control');
+  await waitFor(`${previewPanel}?.textContent.includes(${JSON.stringify(legacyNoteMarker)})`, 'explicit preview shows an eligible note');
+  assert.equal(await webContents.executeJavaScript(confirmReady), false, 'preview does not select or confirm anything');
+  assert.equal(readFileSync(scopedMetaFile(dir), 'utf8'), priorScopedBytes, 'preview changes no local records');
+  await waitFor(selectAlpha, 'select a specific preview row');
+  await waitFor(confirmReady, 'only explicit selection enables confirm');
+  writeFileSync(stateFile(dir), 'recreated');
+  await waitFor(activate('确认恢复选中的一条'), 'confirm after a repository was recreated at the same name');
+  await waitFor(`document.querySelector('[data-testid="beta-legacy-result"]')?.textContent.includes('恢复预览已变化')`, 'changed stable ID is refused');
+  assert.equal(readFileSync(scopedMetaFile(dir), 'utf8'), priorScopedBytes, 'revalidation refusal writes nothing');
+
+  writeFileSync(stateFile(dir), 'duplicate-repo-name');
+  await waitFor(activate('预览旧备注'), 'preview with a non-target duplicate folded repo name');
+  const unstableNotice = `document.querySelector('[data-testid="beta-legacy-result"]')?.textContent.includes('清单不稳定')`;
+  await waitFor(unstableNotice, 'unrelated duplicate name invalidates the entire preview');
+  assert.equal(await webContents.executeJavaScript(`${previewPanel} == null`), true);
+
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('预览旧备注'), 'valid list after unstable preview');
+  await waitFor(selectAlpha, 'select a different row before list instability');
+  writeFileSync(stateFile(dir), 'duplicate-repo-id');
+  await waitFor(activate('确认恢复选中的一条'), 'confirm with a non-target repeated repo ID');
+  await waitFor(unstableNotice, 'unrelated duplicate ID at confirm blocks write');
+  assert.equal(readFileSync(scopedMetaFile(dir), 'utf8'), priorScopedBytes, 'inconsistent fresh list writes nothing');
+  assert.equal(readFileSync(scopedMetaFile(dir) + '.bak', 'utf8'), priorScopedBackup);
+
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('预览旧备注'), 'new preview after refusal');
+  await waitFor(selectAlpha, 'explicitly select only the first eligible row');
+  await waitFor(activate('确认恢复选中的一条'), 'confirm selected row and current account');
+  await waitFor(`document.querySelector('[data-testid="beta-legacy-result"]')?.textContent.includes('已恢复一条')`, 'restore confirmation');
+  assert.deepEqual(readAccount()['repo:1010'], { note: legacyNoteMarker, localPath: '/synthetic/legacy-dir', status: 'active', pinned: true });
+  assert.equal(readAccount()['repo:1011'], undefined, 'unselected eligible row is not claimed');
+  assert.equal(readFileSync(scopedMetaFile(dir) + '.bak', 'utf8'), priorScopedBackup);
+  await waitFor(activate('仓库'), 'return to repository cards');
+  await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(legacyNoteMarker)})`, 'restored note shown on its repository card');
+
+  // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
+  await waitFor(activate('Beta 边界'), 'preview section before late old-account read');
+  writeFileSync(stateFile(dir), 'slow-owned');
+  await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
+  await sleep(220);
+  writeFileSync(stateFile(dir), 'switched');
+  await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
+  await sleep(1500);
+  for (const hidden of [alphaRepo, betaRepo, secondaryRepo, scopedMetaRow.note, legacyNoteMarker, unselectedLegacyMarker])
+    assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(hidden)})`), false);
+  assert.equal(readFileSync(legacyNoteFile(dir), 'utf8'), legacyNoteContents);
+  assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
+  assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);
+  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview');
+}

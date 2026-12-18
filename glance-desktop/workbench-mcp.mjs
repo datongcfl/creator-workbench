@@ -1,3 +1,9 @@
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+if (!require('./beta-policy.js').allowMcp) {
+  process.stderr.write('只读 Beta 首发未启用 MCP；未读取本地工作台数据。\n');
+  process.exit(1);
+}
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

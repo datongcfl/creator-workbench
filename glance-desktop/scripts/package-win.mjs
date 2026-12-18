@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+assert(process.platform === 'win32' && process.arch === 'x64', 'Run this build on Windows x64.');
+assert(process.argv.length === 3, 'Usage: npm run package:win -- <new-output-directory>');
+const desktop = dirname(dirname(fileURLToPath(import.meta.url)));
+const root = dirname(desktop);
+const destination = resolve(process.argv[2]);
+assert(!existsSync(destination), 'Use a new output directory.');
+const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+assert(!git('status', '--porcelain'), 'Package only from a clean, committed checkout.');
+const commit = git('rev-parse', 'HEAD');
+const pkg = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'));
+const lock = JSON.parse(readFileSync(join(desktop, 'package-lock.json'), 'utf8'));
+const require = createRequire(import.meta.url);
+const electron = require('electron');
+const electronVersion = require('electron/package.json').version;
+assert.equal(electronVersion, lock.packages['node_modules/electron'].version);
+assert.equal(basename(electron), 'electron.exe');
+const label = `CreatorWorkbench-${pkg.version}-${commit.slice(0, 12)}-win-x64`;
+const scratch = mkdtempSync(join(tmpdir(), 'workbench-package-'));
+const stage = join(scratch, label);
+try {
+  execFileSync(process.execPath, [join(desktop, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'], {
+    cwd: desktop, stdio: 'inherit',
+  });
+  cpSync(dirname(electron), stage, { recursive: true });
+  const resources = join(stage, 'resources');
+  rmSync(join(resources, 'default_app.asar'), { force: true });
+  const app = join(resources, 'app');
+  const appDesktop = join(resources, 'glance-desktop');
+  const appBridge = join(resources, 'glance-github');
+  for (const dir of [app, appDesktop, appBridge]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(app, 'package.json'), JSON.stringify({ name: pkg.name, version: pkg.version, main: 'boot.cjs' }));
+  writeFileSync(join(app, 'boot.cjs'), "require('../glance-desktop/main.js');\n");
+  for (const filename of readdirSync(desktop)) {
+    if (/\.(js|cjs)$/.test(filename)) cpSync(join(desktop, filename), join(appDesktop, filename));
+  }
+  cpSync(join(desktop, 'dist-renderer'), join(appDesktop, 'dist-renderer'), { recursive: true });
+  cpSync(join(root, 'glance-github', 'github-bridge.mjs'), join(appBridge, 'github-bridge.mjs'));
+  cpSync(join(root, 'docs', 'BETA-WINDOWS.md'), join(stage, 'BETA-WINDOWS.md'));
+  const manifest = { version: pkg.version, commit, electronVersion, platform: 'win32-x64' };
+  writeFileSync(join(stage, 'build-info.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+  const archive = join(scratch, label + '.zip');
+  execFileSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    'Compress-Archive -LiteralPath $env:WORKBENCH_STAGE -DestinationPath $env:WORKBENCH_ZIP -ErrorAction Stop',
+  ], {
+    env: { ...process.env, WORKBENCH_STAGE: stage, WORKBENCH_ZIP: archive },
+    stdio: 'inherit',
+  });
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(archive)) hash.update(chunk);
+  const sha256 = hash.digest('hex');
+  mkdirSync(destination, { recursive: true });
+  cpSync(archive, join(destination, basename(archive)), { errorOnExist: true, force: false });
+  writeFileSync(join(destination, 'manifest.json'), JSON.stringify({
+    ...manifest, archive: basename(archive), sha256,
+  }, null, 2) + '\n');
+  console.log(`${basename(archive)}  SHA256 ${sha256}`);
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}

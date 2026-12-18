@@ -105,7 +105,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
           <span className="wb-meta">
             {hasActiveModel
               ? 'AI 将自动提炼英文关键词并评估适配度'
-              : '直连 GitHub 筛选高星活跃 MIT/Apache 配件'}
+              : '仅搜索公开仓库；检索词发给 GitHub，不发给 AI 模型'}
           </span>
         </div>
         {hasActiveModel && <Badge label="AI 选型增强" icon={<Sparkles size={11} />} variant="info" />}

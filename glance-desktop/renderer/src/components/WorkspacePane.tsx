@@ -28,6 +28,9 @@ import type {
   ViewMode,
 } from '../types';
 
+import type { FirstRunNotice, RepoMetaPatch, RepoMetaPhase } from '../types';
+import type { firstSyncState } from '../first-sync-state.mjs';
+
 interface WorkspacePaneProps {
   mode: ViewMode;
   listLayout: ListLayout;
@@ -41,16 +44,21 @@ interface WorkspacePaneProps {
   featured: RepoItem[];
   events: ActivityEvent[];
   repoMeta: RepoMetaMap;
+  repoMetaPhase: RepoMetaPhase;
+  repoMetaError: string | null;
+  onRetryRepoMeta: () => void;
   activeTab: FilterTab;
   searchQuery: string;
   currentUrl: string;
   dataLoading: boolean;
   dataError: string | null;
+  syncState: ReturnType<typeof firstSyncState>;
+  connectionNotice: FirstRunNotice | null;
   searchInputRef: React.RefObject<HTMLDivElement | null>;
   onTabChange: (tab: FilterTab) => void;
   onSearchChange: (q: string) => void;
   onOpenUrl: (url: string) => void;
-  onSaveMeta: (repoKey: string, nextMeta: RepoLocalMeta) => Promise<void>;
+  onSaveMeta: (repoKey: string, nextMeta: RepoMetaPatch) => Promise<void>;
   onUpdatePrefs: (patch: Partial<UiPrefs>) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
   onRetry: () => void;
@@ -63,7 +71,6 @@ function buildQuickLinks(owner?: string) {
     { title: '我的全部仓库', url: `${base}?tab=repositories` },
     { title: '我收藏的开源零件 (Stars)', url: `${base}?tab=stars` },
     { title: '我的 Pull Requests', url: 'https://github.com/pulls' },
-    { title: '新建 GitHub 仓库', url: 'https://github.com/new' },
   ];
 }
 
@@ -80,11 +87,16 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   featured,
   events,
   repoMeta,
+  repoMetaPhase,
+  repoMetaError,
+  onRetryRepoMeta,
   activeTab,
   searchQuery,
   currentUrl,
   dataLoading,
   dataError,
+  syncState,
+  connectionNotice,
   searchInputRef,
   onTabChange,
   onSearchChange,
@@ -99,7 +111,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   const query = searchQuery.trim().toLowerCase();
 
   const repoToCard = (r: RepoItem): UnifiedCardItem => ({
-    key: `repo:${r.name}`,
+    key: `repo:${r.id}`,
     title: r.name,
     description: r.description,
     url: r.url,
@@ -114,7 +126,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   });
 
   const starToCard = (s: StarItem): UnifiedCardItem => ({
-    key: `star:${s.fullName}`,
+    key: `repo:${s.id}`,
     title: s.fullName,
     description: s.description,
     url: s.url,
@@ -323,12 +335,20 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     </>
   );
 
+  const renderRepoMetaStatus = () => (repos.length > 0 || stars.length > 0) && (
+    <div data-testid="beta-repo-meta" data-meta-state={repoMetaPhase} className="wb-meta" role="status">
+      {repoMetaPhase === 'failed' ? <>
+        <span>备注未加载，暂不能编辑或置顶。{repoMetaError}</span>
+        <Button label="重试加载仓库备注" variant="secondary" size="sm" onClick={onRetryRepoMeta} />
+      </> : repoMetaPhase !== 'ready' ? '正在加载仓库备注，暂不能编辑或置顶。' : null}
+    </div>
+  );
   const renderMainList = (showActivity: boolean, useGridInOverview = false) => {
-    if (dataError && allSortedCards.length === 0) {
+    if (syncState === 'unavailable' || (dataError && allSortedCards.length === 0)) {
       return (
         <EmptyState
-          title="GitHub 数据读取失败"
-          description={dataError}
+          title={connectionNotice?.title || 'GitHub 数据读取失败'}
+          description={connectionNotice ? [connectionNotice.message, connectionNotice.command].filter(Boolean).join(' ') : dataError || '同步未完成，请重试。'}
           isCompact
           actions={<Button label="重试同步" variant="primary" size="sm" onClick={onRetry} />}
         />
@@ -382,7 +402,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     if (allSortedCards.length === 0) {
       return (
         <EmptyState
-          title="没有匹配的仓库或零件"
+          title={syncState === 'empty' && !query && activeTab === 'all' ? 'CLI 账号个人名下没有仓库' : '没有匹配的仓库或零件'}
           description="换个关键词试试，或点击下方按钮重置筛选。"
           isCompact
           actions={
@@ -416,6 +436,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             key={item.key}
             item={item}
             meta={repoMeta[item.key]}
+            metaReady={repoMetaPhase === 'ready'}
             isActiveUrl={isUrlActive(item.url)}
             isKbdFocused={kbdIndex === idx}
             kbdIndex={idx}
@@ -439,6 +460,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
               key={item.key}
               item={item}
               meta={repoMeta[item.key]}
+              metaReady={repoMetaPhase === 'ready'}
               isActiveUrl={isUrlActive(item.url)}
               isKbdFocused={kbdIndex === globalIdx}
               kbdIndex={globalIdx}
@@ -457,7 +479,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
   if (mode === 'overview') {
     const quickLinks = buildQuickLinks(summary?.owner);
-    const pinnedRepos = repos.filter((r) => repoMeta[`repo:${r.name}`]?.pinned);
+    const pinnedRepos = repos.filter((r) => repoMeta[`repo:${r.id}`]?.pinned);
     const rightHighlightRepos = [
       ...pinnedRepos,
       ...featured.filter((f) => !pinnedRepos.some((p) => p.name === f.name)),
@@ -467,7 +489,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       <div className={`wb-overview ${overviewCols === 2 ? 'cols-2' : 'cols-3'}`}>
         <div className="wb-col">
           <Card padding={3} variant="default">
-            <Heading level={5}>账号概览</Heading>
+            <Heading level={5}>CLI 账号概览</Heading>
             <div style={{ marginTop: 10 }}>{renderKpiGrid()}</div>
             <div style={{ marginTop: 10 }}>
               <Text type="supporting" size="sm" color="secondary">
@@ -495,9 +517,11 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         </div>
 
         <div className="wb-col">
+          <div className="wb-meta">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
           {renderSearchAndTabs(false)}
-          {dataError && <div role="status">数据未完全更新：{dataError}</div>}
-          {renderMainList(false, overviewCols === 2 && listLayout === 'card')}
+          {renderRepoMetaStatus()}
+          {dataError && syncState !== 'unavailable' && <div role="status">数据未完全更新：{dataError}</div>}
+          <div data-testid="beta-first-sync" data-state={syncState} style={{ display: 'contents' }}>{renderMainList(false, overviewCols === 2 && listLayout === 'card')}</div>
         </div>
 
         {overviewCols === 3 && (
@@ -555,10 +579,12 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
   return (
     <aside className="wb-sidebar">
+      <div className="wb-meta">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
       {renderKpiGrid()}
       {renderSearchAndTabs(true)}
-      {dataError && <div role="status">数据未完全更新：{dataError}</div>}
-      {renderMainList(true, false)}
+      {renderRepoMetaStatus()}
+      {dataError && syncState !== 'unavailable' && <div role="status">数据未完全更新：{dataError}</div>}
+      <div data-testid="beta-first-sync" data-state={syncState} style={{ display: 'contents' }}>{renderMainList(true, false)}</div>
       <footer className="wb-kbd-footer">
         <span className="wb-kbd-pair">
           <Kbd keys="Ctrl+K" /> 搜索

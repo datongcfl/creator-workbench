@@ -13,9 +13,21 @@ function isBridgeReady(message, token) {
     typeof message.proof === 'string' && /^[a-f0-9]{64}$/.test(message.proof) &&
     timingSafeEqual(Buffer.from(message.proof, 'hex'), proof(token)));
 }
+const stopProof = (token) => createHmac('sha256', token).update(`${BRIDGE_PROTOCOL}\naccount-stopped`).digest();
+function accountStoppedMessage(token) {
+  if (!token) return null;
+  return { type: 'workbench-bridge-account-stopped', protocol: BRIDGE_PROTOCOL, proof: stopProof(token).toString('hex') };
+}
+function isAccountStoppedMessage(message, token) {
+  return Boolean(token && message?.type === 'workbench-bridge-account-stopped' && message.protocol === BRIDGE_PROTOCOL &&
+    typeof message.proof === 'string' && /^[a-f0-9]{64}$/.test(message.proof) &&
+    timingSafeEqual(Buffer.from(message.proof, 'hex'), stopProof(token)));
+}
 function startupError(code) {
   if (code === 'EADDRINUSE') return new Error(`工作台端口 ${BRIDGE_PORT} 已被占用。请退出旧版工作台或关闭占用该端口的程序后重试。未连接该程序。`);
-  return new Error(`未能确认当前会话的只读 Beta 桥接服务（${code}）。请退出旧版工作台、检查 Node.js 24 是否在 PATH 中，然后重试。`);
+  if (code === 'ENOENT') return new Error('未找到 Node.js 24。请安装 Node.js 24，在新开的 PowerShell 中运行 node --version 确认 PATH 可用，再重新启动工作台。');
+  const diagnostic = ['PROTOCOL_MISMATCH', 'BRIDGE_START_TIMEOUT', 'BRIDGE_EXITED'].includes(code) ? code : 'BRIDGE_START_FAILED';
+  return Object.assign(new Error('未能启动当前会话的只读 Beta 桥接服务。请退出旧版工作台、在 PowerShell 中运行 node --version 检查 Node.js 24 后重试。'), { code: diagnostic });
 }
 function waitForBridgeReady(child, token, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
@@ -27,6 +39,7 @@ function waitForBridgeReady(child, token, timeoutMs = 5000) {
       error ? reject(error) : resolve();
     }
     function onMessage(message) {
+      if (isAccountStoppedMessage(message, token)) return;
       if (message?.type === 'workbench-bridge-start-error') return finish(startupError(message.code || 'BIND_FAILED'));
       finish(isBridgeReady(message, token) ? null : startupError('PROTOCOL_MISMATCH'));
     }
@@ -36,4 +49,4 @@ function waitForBridgeReady(child, token, timeoutMs = 5000) {
     child.on('message', onMessage).once('exit', onExit).once('error', onError);
   });
 }
-module.exports = { BRIDGE_PROTOCOL, BRIDGE_HOST, BRIDGE_PORT, BRIDGE_BASE, readyMessage, isBridgeReady, waitForBridgeReady };
+module.exports = { accountStoppedMessage, isAccountStoppedMessage, startupError, BRIDGE_PROTOCOL, BRIDGE_HOST, BRIDGE_PORT, BRIDGE_BASE, readyMessage, isBridgeReady, waitForBridgeReady };

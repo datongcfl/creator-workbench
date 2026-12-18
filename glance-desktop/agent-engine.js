@@ -835,7 +835,7 @@ class AgentEngine {
         }),
       });
       const parsed = await decodeBridgeResponse(res, signal);
-      if (!parsed.ok) throw new Error(parsed.json?.error || 'GitHub 配件检索接口失败');
+      if (!parsed.ok) throw Object.assign(new Error(parsed.json?.error || 'GitHub 配件检索接口失败'), { code: parsed.json?.code });
       return validateBridgePayload('parts', parsed.json);
     }, timeoutMs);
 

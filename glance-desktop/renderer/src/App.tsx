@@ -8,16 +8,19 @@ import { AppearancePanel } from './components/AppearancePanel';
 import { InboxPane } from './components/InboxPane';
 import { PartsHunterPane } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
+import { firstSyncState } from './first-sync-state.mjs';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
   ActivityEvent,
   ColorMode,
   FilterTab,
+  FirstRunNotice,
   LeftSection,
   ModelConfigPublic,
   RepoItem,
-  RepoLocalMeta,
+  RepoMetaPatch,
+  RepoMetaPhase,
   RepoMetaMap,
   StarItem,
   SummaryData,
@@ -64,6 +67,8 @@ export const App: React.FC = () => {
   const [featured, setFeatured] = useState<RepoItem[]>([]);
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [repoMeta, setRepoMeta] = useState<RepoMetaMap>({});
+  const [repoMetaPhase, setRepoMetaPhase] = useState<RepoMetaPhase>('idle');
+  const [repoMetaError, setRepoMetaError] = useState<string | null>(null);
   const [inboxCount, setInboxCount] = useState<number | null>(null);
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfigPublic | null>(null);
@@ -73,15 +78,22 @@ export const App: React.FC = () => {
   const [dataLoading, setDataLoading] = useState(true);
   const [refreshingData, setRefreshingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [syncState, setSyncState] = useState<'loading' | 'complete' | 'partial' | 'stale' | 'failed'>('loading');
+  const [confirmedRepoCount, setConfirmedRepoCount] = useState<number | null>(null);
+  const [connectionNotice, setConnectionNotice] = useState<FirstRunNotice | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const splitterRef = useRef<HTMLDivElement | null>(null);
   const toastSeq = useRef(1);
   const dashboardSeq = useRef(0);
+  const accountStopped = useRef(false);
+  const repoMetaPhaseRef = useRef<RepoMetaPhase>('idle');
+  const repoMetaSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const warnedPrefs = useRef<string | null>(null);
 
   const showToast = useCallback((body: string, type: 'info' | 'error' = 'info') => {
+    if (accountStopped.current) return;
     const id = toastSeq.current++;
     setToasts((prev) => [...prev.slice(-1), { id, body, type }]);
   }, []);
@@ -90,18 +102,30 @@ export const App: React.FC = () => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const stopForAccountChange = useCallback((notice: FirstRunNotice) => {
+    if (accountStopped.current) return;
+    accountStopped.current = true;
+    dashboardSeq.current++;
+    setSummary(null); setRepos([]); setConfirmedRepoCount(null); setStars([]); setFeatured([]); setEvents([]);
+    repoMetaPhaseRef.current = 'idle';
+    setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setInboxCount(null); setInboxError(null); setSearchQuery(''); setToasts([]);
+    setLeftSection('repos'); setAppearanceOpen(false); setSyncState('failed');
+    setDataError(notice.title); setConnectionNotice(notice); setDataLoading(false); setRefreshingData(false);
+  }, []);
+
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
+    if (accountStopped.current) return;
     const requestId = ++dashboardSeq.current;
     if (forceRefresh) {
       setRefreshingData(true);
     } else {
       setDataLoading(true);
     }
-    setDataError(null);
 
     try {
       const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
       if (requestId !== dashboardSeq.current) return;
+      if (data.connectionNotice?.code === 'GH_ACCOUNT_CHANGED') { stopForAccountChange(data.connectionNotice); return; }
       const sumJson = data.summary;
       const reposJson = data.repos;
       const starsJson = data.stars;
@@ -109,19 +133,19 @@ export const App: React.FC = () => {
       const inboxJson = data.inbox;
 
       if (sumJson) setSummary(sumJson);
-      if (reposJson) setRepos(reposJson.items);
+      if (reposJson) { setRepos(reposJson.items); setConfirmedRepoCount(reposJson.items.length); }
       if (starsJson) setStars(starsJson.items);
       if (actJson) { setFeatured(actJson.featured); setEvents(actJson.events); }
       setDataError(data.dataError);
+      setSyncState(data.state);
+      setConnectionNotice(data.connectionNotice);
 
       if (data.inboxError || !inboxJson) {
         const inboxErrMsg = data.inboxError || '待审收件箱读取失败';
         setInboxCount(null);
         setInboxError(inboxErrMsg);
         setDataError(data.dataError || inboxErrMsg);
-        if (!forceRefresh) {
-          showToast(`待审收件箱读取失败：${inboxErrMsg}`, 'error');
-        }
+
       } else {
         setInboxError(inboxJson.stale || inboxJson.truncated ? '收件箱为历史缓存或未完整返回' : null);
         setInboxCount(inboxJson.totalCount);
@@ -135,15 +159,17 @@ export const App: React.FC = () => {
           const msg =
             data.dataError || data.refreshError || data.inboxError || '部分数据源回源失败，当前保留历史缓存';
           setDataError(msg);
-          showToast(`刷新未完全成功（保留历史缓存）：${msg}`, 'error');
+          showToast(`刷新未完全成功：${msg}`, 'error');
         } else {
           showToast('已同步最新 GitHub 仓库、审片与星标');
         }
       }
-    } catch (err) {
+    } catch {
       if (requestId !== dashboardSeq.current) return;
-      const msg = err instanceof Error ? err.message : '无法连接本地 GitHub 桥接服务';
+      const msg = '无法连接本地工作台服务';
       setDataError(msg);
+      setSyncState('failed');
+      setConnectionNotice({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
       if (forceRefresh) {
         showToast(msg, 'error');
       }
@@ -153,21 +179,23 @@ export const App: React.FC = () => {
         setRefreshingData(false);
       }
     }
-  }, [showToast]);
+  }, [showToast, stopForAccountChange]);
 
   useEffect(() => {
     const unsubRepos = window.workbenchAPI.onDashboardRepos(({ requestId, data }) => {
       if (requestId !== dashboardSeq.current) return;
       setRepos(data.items);
+      setConfirmedRepoCount(data.items.length);
+      setSyncState((prior) => data.stale ? 'stale' : data.truncated ? 'partial' : prior === 'loading' ? 'loading' : prior);
       setDataLoading(false);
       if (data.stale || data.truncated) setDataError(data.staleError || data.truncationWarning || '仓库列表不完整');
     });
     fetchBridgeData(false);
-    window.workbenchAPI.getRepoMeta().then(setRepoMeta).catch((err) => showToast(String(err.message || err), 'error'));
     window.workbenchAPI.getModelConfig().then(setModelConfig).catch(() => {});
 
     const unsubState = window.workbenchAPI.onState((next) => {
       setWbState(next);
+      if (next.accountNotice) stopForAccountChange(next.accountNotice);
       if (next.prefsReadError && next.prefsReadError !== warnedPrefs.current) showToast(next.prefsReadError, 'error');
       warnedPrefs.current = next.prefsReadError || null;
     });
@@ -191,16 +219,50 @@ export const App: React.FC = () => {
       unsubSearch();
       unsubAppearance();
     };
-  }, [fetchBridgeData, showToast]);
+  }, [fetchBridgeData, showToast, stopForAccountChange]);
 
-  const handleSaveMeta = useCallback(async (repoKey: string, nextMeta: RepoLocalMeta) => {
+  const loadRepoMeta = useCallback(async (retry = false) => {
+    const phase = repoMetaPhaseRef.current;
+    if (accountStopped.current || (phase !== 'idle' && !(retry && phase === 'failed'))) return;
+    repoMetaPhaseRef.current = 'loading';
+    setRepoMetaPhase('loading'); setRepoMetaError(null);
     try {
-      const updated = await window.workbenchAPI.saveRepoMeta(repoKey, nextMeta);
-      setRepoMeta(updated);
+      const map = await window.workbenchAPI.getRepoMeta();
+      if (accountStopped.current) return;
+      setRepoMeta(map);
+      repoMetaPhaseRef.current = 'ready';
+      setRepoMetaPhase('ready');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '备注保存失败，原文件未改动', 'error');
-      throw err;
+      if (accountStopped.current) return;
+      repoMetaPhaseRef.current = 'failed';
+      setRepoMetaPhase('failed');
+      setRepoMetaError(err instanceof Error ? err.message : '仓库备注读取失败');
     }
+  }, []);
+
+  useEffect(() => {
+    // Either source may yield a usable card, even if the other is unavailable.
+    if (repos.length > 0 || stars.length > 0) void loadRepoMeta();
+  }, [loadRepoMeta, repos.length, stars.length]);
+
+  const handleSaveMeta = useCallback((repoKey: string, patch: RepoMetaPatch) => {
+    const task = repoMetaSaveQueue.current.then(async () => {
+      if (accountStopped.current || repoMetaPhaseRef.current !== 'ready') throw new Error('仓库备注尚未成功加载，暂不能保存');
+      try {
+        const updated = await window.workbenchAPI.saveRepoMeta(repoKey, patch);
+        if (!accountStopped.current) setRepoMeta(updated);
+      } catch (err) {
+        if (!accountStopped.current) {
+          const message = err instanceof Error ? err.message : '备注保存失败，原文件未改动';
+          repoMetaPhaseRef.current = 'failed';
+          setRepoMetaPhase('failed'); setRepoMetaError(message);
+          showToast(message, 'error');
+        }
+        throw err;
+      }
+    });
+    repoMetaSaveQueue.current = task.catch(() => {});
+    return task;
   }, [showToast]);
 
   const handleUpdatePrefs = useCallback((patch: Partial<UiPrefs>) => {
@@ -312,9 +374,14 @@ export const App: React.FC = () => {
   }, []);
 
   const renderActiveSection = () => {
+    if (accountStopped.current && connectionNotice) return (
+      <div className="wb-pane" data-testid="beta-account-stopped">
+        <Banner status="error" title={connectionNotice.title} description={connectionNotice.message} />
+      </div>
+    );
     if (leftSection === 'models' || leftSection === 'gate') return (
-      <div className="wb-pane">
-        <Banner status="info" title="只读 Beta" description="仅提供仓库、待办、规则巡检、普通配件搜索和本地备注。GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭。右侧 GitHub 官方网页中的手动操作仍由你本人负责。" />
+      <div className="wb-pane" data-testid="beta-policy-readonly">
+        <Banner status="info" title="只读 Beta" description="左侧只读工作台同步 CLI 账号个人名下的仓库，不含组织协作库。GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭。右侧 GitHub 官方网页独立登录，手动网页操作由你本人完成，不是工作台代写。" />
         {modelConfig?.readError && <Banner status="error" title="模型配置读取失败，原文件未改动" description={modelConfig.readError} />}
       </div>
     );
@@ -363,11 +430,16 @@ export const App: React.FC = () => {
         featured={featured}
         events={events}
         repoMeta={repoMeta}
+        repoMetaPhase={repoMetaPhase}
+        repoMetaError={repoMetaError}
+        onRetryRepoMeta={() => { void loadRepoMeta(true); }}
         activeTab={activeTab}
         searchQuery={searchQuery}
         currentUrl={wbState.url}
         dataLoading={dataLoading}
         dataError={dataError}
+        syncState={firstSyncState(syncState, confirmedRepoCount)}
+        connectionNotice={connectionNotice}
         searchInputRef={searchContainerRef}
         onTabChange={setActiveTab}
         onSearchChange={setSearchQuery}
@@ -404,6 +476,7 @@ export const App: React.FC = () => {
           canGoForward={wbState.canGoForward}
           loading={wbState.loading}
           refreshingData={refreshingData}
+          syncStopped={accountStopped.current}
           onModeChange={(m) => window.workbenchAPI.setMode(m)}
           onToggleAppearance={handleToggleAppearance}
           onToggleColorMode={() =>
@@ -413,7 +486,6 @@ export const App: React.FC = () => {
           onForward={() => window.workbenchAPI.navForward()}
           onReload={() => window.workbenchAPI.navReload()}
           onGoHome={() => window.workbenchAPI.openGitHubUrl(wbState.githubHome || 'https://github.com')}
-          onNewRepo={() => window.workbenchAPI.openGitHubUrl('https://github.com/new')}
           onOpenExternal={() => window.workbenchAPI.openExternal()}
           onRefreshData={() => fetchBridgeData(true)}
         />

@@ -8,11 +8,12 @@ const { DualGateEngine } = require('./dual-gate-engine');
 const { AuditLog } = require('./audit-log');
 const { WriteGateway } = require('./write-guard');
 const beta = require('./beta-policy');
-const { readJson } = require('./guarded-json');
-const { validRepoMeta, storeRepoMeta } = require('./storage-schema');
+const { canonicalId } = require('./account-session');
+const { readAccountRepoMeta, saveAccountRepoMeta } = require('./account-repo-meta');
 const { withUserPrefs } = require('./local-preferences');
 const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
-const { BRIDGE_BASE, waitForBridgeReady } = require('./bridge-startup');
+const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./bridge-startup');
+const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
 
 const BRIDGE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
@@ -20,6 +21,8 @@ const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
 let currentOwner = '';
+let accountStopped = false;
+let repoMetaReadyAccountId = null;
 let githubHome = 'https://github.com';
 
 const TOP_BAR_HEIGHT = 48;
@@ -83,6 +86,15 @@ let prefs = {
   ...DEFAULT_UI_PREFS,
 };
 
+const betaSmokeRequested = process.argv.includes('--beta-smoke');
+const suppliedSmokeDir = betaSmokeRequested ? process.env.WORKBENCH_BETA_SMOKE_DIR : undefined;
+const betaSmokeDir = suppliedSmokeDir && path.isAbsolute(suppliedSmokeDir) &&
+  path.basename(suppliedSmokeDir).startsWith('workbench-beta-smoke-') && fs.existsSync(path.join(suppliedSmokeDir, 'fixture-state'))
+  ? suppliedSmokeDir : null;
+if (betaSmokeDir) {
+  app.setPath('userData', betaSmokeDir);
+  app.setPath('sessionData', betaSmokeDir);
+}
 let isSmokeMode = false;
 let githubLoading = false;
 let rightHost = 'github';
@@ -92,9 +104,6 @@ function getPrefsPath() {
   return path.join(app.getPath('userData'), 'workbench-prefs.json');
 }
 
-function getRepoMetaPath() {
-  return path.join(app.getPath('userData'), 'repo-meta.json');
-}
 
 function loadPrefs() {
   try {
@@ -163,10 +172,6 @@ function applyColorMode() {
   }
 }
 
-function loadRepoMeta() {
-  return readJson(getRepoMetaPath(), {}, validRepoMeta);
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -174,7 +179,10 @@ function sleep(ms) {
 async function ensureBridgeService() {
   // Never send a session token to an unknown process on the fixed port.
   const bridgeScript = path.join(GLANCE_DIR, 'github-bridge.mjs');
-  const child = spawn(process.execPath.endsWith('node.exe') ? process.execPath : 'node', [bridgeScript], {
+  if (!fs.existsSync(bridgeScript) || !fs.existsSync(RENDERER_INDEX)) {
+    throw new Error('工作台文件不完整。请重新解压完整的 Beta 包；从源码运行时请先按 README 安装依赖并构建前端。');
+  }
+  const child = spawn(process.execPath.endsWith('node.exe') ? process.execPath : 'node', [bridgeScript, ...(betaSmokeDir ? ['--beta-smoke'] : [])], {
     cwd: GLANCE_DIR,
     env: { ...process.env, WORKBENCH_USER_DATA: app.getPath('userData'), WORKBENCH_SESSION_TOKEN: BRIDGE_SESSION_TOKEN },
     windowsHide: true,
@@ -182,31 +190,71 @@ async function ensureBridgeService() {
   });
   spawnedChildren.push(child);
   child.on('error', () => {}); // Startup listener reports errors; absorb late errors during cleanup.
+  let bridgeReady = false;
+  let stopQueued = false;
+  child.on('message', (message) => {
+    if (!isAccountStoppedMessage(message, BRIDGE_SESSION_TOKEN)) return;
+    if (bridgeReady) stopForAccountChange();
+    else stopQueued = true;
+  });
   await waitForBridgeReady(child, BRIDGE_SESSION_TOKEN);
+  bridgeReady = true;
+  if (stopQueued) stopForAccountChange();
   child.once('exit', () => {
     if (!quitting) {
-      dialog.showErrorBox('只读 Beta 桥接服务已退出', '为避免连接未知服务，工作台将退出。请重启工作台。');
-      app.quit();
+      if (betaSmokeDir) { console.error('BETA_SMOKE_FAILED: synthetic bridge exited'); app.exit(1); }
+      else {
+        dialog.showErrorBox('只读 Beta 桥接服务已退出', '为避免连接未知服务，工作台将退出。请重启工作台。');
+        app.quit();
+      }
     }
   });
 }
 
-async function loadBridgeOwner() {
-  try {
-    const res = await fetch(`${BRIDGE_BASE}/api/whoami`, {
-      headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
-      signal: AbortSignal.timeout(2500), redirect: 'error',
-    });
-    if (!res.ok) return;
-    const info = await res.json();
-    if (/^[A-Za-z0-9-]+$/.test(String(info?.owner || ''))) {
-      currentOwner = info.owner;
-      githubHome = `https://github.com/${info.owner}`;
-      pushState();
-    }
-  } catch {
-    // Bridge readiness and GitHub login/network are separate.
+function updateBridgeOwner(owner) {
+  if (accountStopped) return;
+  if (typeof owner === 'string' && /^[A-Za-z0-9-]+$/.test(owner) && currentOwner !== owner) {
+    currentOwner = owner;
+    githubHome = `https://github.com/${owner}`;
+    pushState();
   }
+}
+
+function stopForAccountChange() {
+  if (accountStopped) return;
+  accountStopped = true;
+  repoMetaReadyAccountId = null;
+  currentOwner = '';
+  githubHome = 'https://github.com';
+  if (patrolTimer) clearInterval(patrolTimer);
+  pushState();
+}
+function stoppedReply() {
+  return { ok: false, status: 409, json: { code: 'GH_ACCOUNT_CHANGED' } };
+}
+async function bridgeJsonRaw(pathname, method = 'GET', body = undefined, { signal = AbortSignal.timeout(12000) } = {}) {
+  if (accountStopped) return stoppedReply();
+  const headers = { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
+    method, headers, body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal, redirect: 'error',
+  });
+  const decoded = await decodeBridgeResponse(res, signal);
+  if (decoded.json?.code === 'GH_ACCOUNT_CHANGED') stopForAccountChange();
+  return accountStopped ? stoppedReply() : decoded;
+}
+async function bridgeJson(pathname, method = 'GET', body = undefined) {
+  const { ok, status, json } = await bridgeJsonRaw(pathname, method, body);
+  if (!ok) throw new Error(status === 403 ? '该操作在当前只读会话中不可用' : firstRunNotice(json?.code).title);
+  return json;
+}
+async function checkedAccountId() {
+  const session = await bridgeJson('/api/whoami');
+  const id = canonicalId(session?.accountId);
+  if (accountStopped || !id) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
+  updateBridgeOwner(session.owner);
+  return id;
 }
 
 function isGitHubUrl(rawUrl) {
@@ -280,6 +328,7 @@ function pushState() {
     sortBy: prefs.sortBy,
     overviewCols: prefs.overviewCols,
     owner: currentOwner,
+    accountNotice: accountStopped ? firstRunNotice('GH_ACCOUNT_CHANGED') : null,
     prefsReadError,
     githubHome,
     rightHost,
@@ -382,6 +431,7 @@ function createWindow() {
     if (level >= 3) rendererConsoleErrors.push(message);
   });
 
+  if (betaSmokeDir) mainWindow.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
   mainWindow.loadFile(RENDERER_INDEX);
 
   githubView = new WebContentsView({
@@ -391,6 +441,7 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
+  if (betaSmokeDir) githubView.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
   githubView.setBackgroundColor('#0d1117');
 
   const rawUa = githubView.webContents.getUserAgent();
@@ -428,6 +479,9 @@ function createWindow() {
   attachShortcuts(mainWindow.webContents);
   attachShortcuts(githubView.webContents);
 
+  mainWindow.on('focus', () => {
+    if (!betaSmokeDir && currentOwner && !accountStopped) void checkedAccountId().catch(() => {});
+  });
   mainWindow.on('resize', () => {
     layoutViews();
     pushState();
@@ -442,7 +496,7 @@ function createWindow() {
   });
 
   layoutViews();
-  githubView.webContents.loadURL(githubHome);
+  githubView.webContents.loadURL(betaSmokeDir ? 'about:blank' : githubHome);
   pushState();
 }
 
@@ -451,7 +505,7 @@ function registerIpc() {
   const on = (channel, callback) => ipcMain.on(channel, (event, ...args) => {
     if (trusted(event)) callback(event, ...args);
   });
-  const unavailable = new Set(['workbench:run-gate', 'workbench:get-mcp-config',
+  const unavailable = new Set(['workbench:run-gate', 'workbench:get-gate-config', 'workbench:get-mcp-config',
     'workbench:save-mcp-server', 'workbench:delete-mcp-server', 'workbench:probe-mcp-server',
     'workbench:call-mcp-tool', 'workbench:probe-workbench-mcp']);
   const handle = (channel, callback) => ipcMain.handle(channel, (event, ...args) => {
@@ -609,15 +663,25 @@ function registerIpc() {
     pushState();
   });
 
-  handle('workbench:get-repo-meta', () => {
-    return loadRepoMeta();
+  handle('workbench:get-repo-meta', async () => {
+    repoMetaReadyAccountId = null;
+    const accountId = await checkedAccountId();
+    const map = readAccountRepoMeta(app.getPath('userData'), accountId);
+    repoMetaReadyAccountId = accountId;
+    return map;
+  });
+  handle('workbench:save-repo-meta', async (_ev, repoKey, patch) => {
+    const accountId = await checkedAccountId();
+    if (repoMetaReadyAccountId !== accountId) throw new Error('仓库备注尚未成功加载，暂不能保存');
+    try { return saveAccountRepoMeta(app.getPath('userData'), accountId, repoKey, patch); }
+    catch (err) {
+      if (err.code === 'CONFIG_READ_FAILED') repoMetaReadyAccountId = null;
+      throw err;
+    }
   });
 
-  handle('workbench:save-repo-meta', (_ev, repoKey, nextMeta) =>
-    storeRepoMeta(getRepoMetaPath(), repoKey, nextMeta),
-  );
-
   handle('workbench:pick-folder', async (_ev, defaultPath) => {
+    await checkedAccountId();
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择本地项目文件夹',
@@ -625,15 +689,18 @@ function registerIpc() {
       properties: ['openDirectory'],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
+    await checkedAccountId();
     return res.filePaths[0];
   });
 
   handle('workbench:open-folder', async (_ev, folderPath) => {
+    await checkedAccountId();
     if (typeof folderPath !== 'string' || !folderPath) return 'Invalid path';
     return shell.openPath(folderPath);
   });
 
   handle('workbench:open-vscode', async (_ev, folderPath) => {
+    await checkedAccountId();
     if (typeof folderPath !== 'string' || !folderPath) return false;
     try {
       const child = spawn('cmd.exe', ['/c', 'code', folderPath], {
@@ -648,38 +715,19 @@ function registerIpc() {
     }
   });
 
-  // V1.1 Agent Workbench IPC Handlers
-  async function bridgeJsonRaw(pathname, method = 'GET', body = undefined, { signal = AbortSignal.timeout(12000) } = {}) {
-    const headers = {
-      'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN,
-    };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-    const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal, redirect: 'error',
+  handle('workbench:load-dashboard-data', async (event, forceRefresh, requestId) => {
+    const data = await loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), {
+      publicDiagnostics: true,
+      onSource: (source, payload) => {
+        if (!accountStopped && source === 'repos' && Number.isSafeInteger(requestId) && trusted(event)) {
+          event.sender.send('workbench:dashboard-repos', { requestId, data: payload });
+        }
+      },
     });
-    return decodeBridgeResponse(res, signal);
-  }
-
-  async function bridgeJson(pathname, method = 'GET', body = undefined) {
-    const { ok, status, json } = await bridgeJsonRaw(pathname, method, body);
-    if (!ok) {
-      throw new Error(json?.error || `Bridge HTTP ${status}`);
-    }
-    return json;
-  }
-
-  handle('workbench:load-dashboard-data', (event, forceRefresh, requestId) =>
-    loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), { onSource: (source, data) => {
-      if (source === 'repos' && Number.isSafeInteger(requestId) && trusted(event)) {
-        event.sender.send('workbench:dashboard-repos', { requestId, data });
-      }
-    } }),
-  );
+    if (!accountStopped && data.summary) updateBridgeOwner(data.summary.owner);
+    return accountStopped ? { ...data, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
+      connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null, activity: null, inbox: null } : data;
+  });
   handle('workbench:get-inbox', async () => validateBridgePayload('inbox', await bridgeJson('/api/inbox')));
 
   handle('workbench:get-inbox-detail', (_ev, { repo, number, kind }) => {
@@ -861,9 +909,17 @@ function registerIpc() {
     ),
   );
 
-  handle('workbench:hunt-parts', (_ev, params) =>
-    agentEngine.huntParts(params?.query || '', params?.repoContext || null),
-  );
+  handle('workbench:hunt-parts', async (_ev, params) => {
+    if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+    try {
+      const result = await agentEngine.huntParts(params?.query || '', params?.repoContext || null);
+      if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      return result;
+    } catch (err) {
+      if (err?.code === 'GH_ACCOUNT_CHANGED') stopForAccountChange();
+      throw err;
+    }
+  });
 
   handle('workbench:toggle-star-part', (_ev, params) => {
     const action = params?.star ? 'repo_star' : 'repo_unstar';
@@ -949,9 +1005,10 @@ function registerIpc() {
     dualGateEngine.deleteHistory(recordId),
   );
 
-  handle('workbench:get-audit-log', (_ev, { limit, repo } = {}) =>
-    auditLog.read(limit, repo),
-  );
+  handle('workbench:get-audit-log', async (_ev, { limit, repo } = {}) => {
+    const id = await checkedAccountId();
+    return new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)).read(limit, repo);
+  });
 }
 
 function waitForFinishLoad(wc, timeoutMs = 20000) {
@@ -1212,12 +1269,7 @@ function startAutoPatrolScheduler() {
       const usage = agentEngine.readUsage();
       const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;
       if (elapsedMs >= cfg.autoPatrolHours * 3600 * 1000) {
-        const res = await fetch(`${BRIDGE_BASE}/api/patrol`, {
-          headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
-          signal: AbortSignal.timeout(12000), redirect: 'error',
-        });
-        if (!res.ok) return;
-        const report = validateBridgePayload('patrol', await res.json());
+        const report = validateBridgePayload('patrol', await bridgeJson('/api/patrol'));
         if (!report.stale && !report.truncated) agentEngine.recordPatrolTime();
       }
     } catch {
@@ -1227,7 +1279,9 @@ function startAutoPatrolScheduler() {
 }
 
 app.whenReady().then(async () => {
-  isSmokeMode = process.argv.includes('--smoke-test');
+  if (betaSmokeRequested && !betaSmokeDir) { console.error('BETA_SMOKE_FAILED: fixture directory required'); app.exit(2); return; }
+  const isLegacySmoke = process.argv.includes('--smoke-test');
+  isSmokeMode = isLegacySmoke || Boolean(betaSmokeDir);
   const userDataDir = app.getPath('userData');
   try {
     fs.mkdirSync(userDataDir, { recursive: true });
@@ -1244,18 +1298,26 @@ app.whenReady().then(async () => {
   try {
     await ensureBridgeService();
   } catch (err) {
-    dialog.showErrorBox('无法启动只读 Beta', err.message);
-    app.quit();
+    if (betaSmokeDir) { console.error('BETA_SMOKE_FAILED:', err.message); app.exit(1); }
+    else { dialog.showErrorBox('无法启动只读 Beta', err.message); app.quit(); }
     return;
   }
   createWindow();
-  void loadBridgeOwner();
   applyColorMode();
   if (!isSmokeMode) {
     startAutoPatrolScheduler();
   }
 
-  if (isSmokeMode) {
+  if (betaSmokeDir) {
+    try {
+      const { runBetaSmoke } = await import('./scripts/smoke-beta-driver.mjs');
+      await runBetaSmoke(mainWindow, betaSmokeDir);
+      app.quit();
+    } catch (err) {
+      console.error('BETA_SMOKE_FAILED:', err.message);
+      app.exit(1);
+    }
+  } else if (isLegacySmoke) {
     const shotArg = process.argv.find((a) => a.startsWith('--shot-dir='));
     const shotDir = shotArg ? shotArg.slice('--shot-dir='.length) : undefined;
     try {

@@ -3,11 +3,14 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { isAbsolute } from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const beta = require('../glance-desktop/beta-policy.js');
-const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage } = require('../glance-desktop/bridge-startup.js');
+const { canonicalId, createAccountSession } = require('../glance-desktop/account-session.js');
+const { GhReadError, classifyGhFailure, publicBridgeFailure } = require('../glance-desktop/first-run-status.js');
+const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessage } = require('../glance-desktop/bridge-startup.js');
 const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/write-guard.js');
 const { DualGateEngine } = require('../glance-desktop/dual-gate-engine.js');
 const { AuditLog } = require('../glance-desktop/audit-log.js');
@@ -122,18 +125,26 @@ async function readJsonBody(req) {
 async function defaultRunGhRaw(args) {
   const { stdout } = await execFileAsync('gh', args, {
     encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, GH_HOST: 'github.com' },
+    timeout: 7000,
     maxBuffer: 8 * 1024 * 1024,
   });
   return stdout;
 }
 
 export function createBridge(options = {}) {
-  const runGhRaw = options.runGhRaw || defaultRunGhRaw;
+  const execGh = options.runGhRaw || defaultRunGhRaw;
+  const runGhRaw = async (args) => {
+    try { return await execGh(args); }
+    catch (err) { throw classifyGhFailure(err); }
+  };
   const runGhJson =
     options.runGhJson ||
     (async (args) => {
       const stdout = await runGhRaw(args);
-      return JSON.parse(stdout);
+      try { return JSON.parse(stdout); }
+      catch { throw new GhReadError('GH_UNAVAILABLE'); }
     });
   const cacheTtlMs = Number(options.cacheTtlMs) > 0 ? Number(options.cacheTtlMs) : CACHE_TTL_MS;
   const inboxPageSize = Math.min(100, Math.max(1, Number(options.inboxPageSize) || 100));
@@ -145,12 +156,21 @@ export function createBridge(options = {}) {
   const cache = new Map();
   const inflight = new Map();
   const keyVersions = new Map();
-  let cachedOwner =
-    options.initialOwner !== undefined
-      ? String(options.initialOwner || '').trim()
-      : process.env.GITHUB_OWNER
-        ? String(process.env.GITHUB_OWNER).trim()
-        : '';
+  // The test-only initial owner supports isolated loaders; the production CLI identity
+  // is never guessed from GITHUB_OWNER or changed in place.
+  const initialOwner = String(options.initialOwner || '').trim();
+  let cachedOwner = initialOwner;
+  const account = createAccountSession(async () => {
+    const raw = await runGhRaw(['api', 'user', '--hostname', 'github.com', '--jq', '{id,login}']);
+    try { return JSON.parse(raw); }
+    catch { throw new GhReadError('GH_UNAVAILABLE'); }
+  }, () => {
+    cache.clear();
+    inflight.clear();
+    cachedOwner = '';
+    options.onAccountStopped?.();
+  });
+  const withAccountRead = (work) => account.read(work);
 
   const userDataDir =
     options.userDataDir !== undefined
@@ -236,16 +256,16 @@ export function createBridge(options = {}) {
   }
 
   async function resolveOwner() {
+    account.assertActive();
     if (cachedOwner) return cachedOwner;
-    const login = (await runGhRaw(['api', 'user', '--jq', '.login'])).trim();
-    if (!login) {
-      throw new Error('未能识别当前 gh 登录账号，请先执行 gh auth login');
-    }
+    const { login } = account.current || await account.initial();
+    account.assertActive();
     cachedOwner = login;
-    return cachedOwner;
+    return login;
   }
 
   async function getCachedWithMeta(key, loader, { forceRefresh = false } = {}) {
+    account.assertActive();
     const hit = cache.get(key);
     if (!forceRefresh && hit && now() - hit.at < cacheTtlMs) {
       return {
@@ -262,6 +282,7 @@ export function createBridge(options = {}) {
     const reqVersion = nextKeyVersion(key);
     const promise = loader()
       .then(async (data) => {
+        account.assertActive();
         if (inflight.get(key) === promise) {
           inflight.delete(key);
         }
@@ -300,6 +321,7 @@ export function createBridge(options = {}) {
         };
       })
       .catch((err) => {
+        account.assertActive();
         if (inflight.get(key) === promise) {
           inflight.delete(key);
         }
@@ -347,6 +369,10 @@ export function createBridge(options = {}) {
             `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=${reposPageSize}&page=${page}`,
           ]);
           if (!Array.isArray(pageItems)) throw new Error('GitHub 仓库列表格式错误');
+          if (account.current) {
+            if (pageItems.some((row) => !canonicalId(row?.owner?.id) || !canonicalId(row?.id))) throw new GhReadError('GH_UNAVAILABLE');
+            if (pageItems.some((row) => canonicalId(row.owner.id) !== account.current.id)) account.stop();
+          }
           const list = pageItems;
           raw.push(...list);
           if (list.length < reposPageSize) {
@@ -364,6 +390,7 @@ export function createBridge(options = {}) {
             const stars = Number(r.stargazers_count ?? r.stargazerCount) || 0;
             const isPrivate = Boolean(r.private ?? r.isPrivate);
             return {
+              id: canonicalId(r.id),
               name: r.name,
               description: r.description || '暂无简介',
               isPrivate,
@@ -404,6 +431,7 @@ export function createBridge(options = {}) {
         const raw = await runGhJson(['api', `users/${owner}/starred?per_page=60`]);
         if (!Array.isArray(raw)) throw new Error('GitHub 星标列表格式错误');
         return raw.map((r) => ({
+          id: canonicalId(r.id),
           fullName: r.full_name,
           description: r.description || '开源项目',
           language: r.language || '通用',
@@ -1039,21 +1067,24 @@ export function createBridge(options = {}) {
       const args = [
         'search',
         'repos',
-        effectiveQuery,
+        '--visibility',
+        'public',
         '--sort',
         'stars',
         '--limit',
         '12',
         '--json',
-        'fullName,description,language,stargazersCount,updatedAt,license,url',
+        'fullName,description,language,stargazersCount,updatedAt,license,url,visibility,isPrivate',
       ];
       if (starsMin > 0) args.push('--stars', `>=${starsMin}`);
       if (language && String(language).trim()) args.push('--language', String(language).trim());
+      args.push('--', effectiveQuery);
       const response = await runGhJson(args);
       if (!Array.isArray(response) || !response.every((r) => typeof r?.fullName === 'string' && r.fullName && typeof r.url === 'string' && r.url)) {
         throw new Error('GitHub 配件列表格式错误');
       }
-      return response;
+      // The remote qualifier is not enough: do not expose rows without explicit, consistent public metadata.
+      return response.filter((r) => r.isPrivate === false && typeof r.visibility === 'string' && r.visibility.toLowerCase() === 'public');
     };
 
     let raw = await runSearch(starFloor);
@@ -1175,6 +1206,7 @@ export function createBridge(options = {}) {
 
   return {
     cache,
+    withAccountRead,
     recordWriteAudit,
     resolveOwner,
     loadAllReposMeta,
@@ -1208,6 +1240,7 @@ export function startBridgeServer(
     requireSessionToken = undefined,
     requireWriteToken = undefined,
     autoWarmup = true,
+    refreshIntervalMs = CACHE_TTL_MS,
   } = {},
 ) {
   const rawToken =
@@ -1288,85 +1321,91 @@ export function startBridgeServer(
       let payload = null;
       let statusCode = 200;
 
-      if (reqUrl.pathname === '/api/whoami') {
-        const owner = await bridge.resolveOwner();
-        payload = { owner, profileUrl: `https://github.com/${owner}` };
-      } else if (reqUrl.pathname === '/api/summary') {
-        payload = await bridge.loadSummary({ includeStars: reqUrl.searchParams.get('includeStars') !== '0' });
-      } else if (reqUrl.pathname === '/api/repos') {
-        const scope = reqUrl.searchParams.get('scope') || 'all';
-        const reposMeta = await bridge.loadAllReposMeta({ forceRefresh });
-        const all = reposMeta.data.items;
-        const items =
-          scope === 'public'
-            ? all.filter((r) => !r.isPrivate)
-            : scope === 'private'
-              ? all.filter((r) => r.isPrivate)
-              : all;
-        payload = {
-          scope,
-          count: items.length,
-          items,
-          fetchedAt: reposMeta.fetchedAt,
-          stale: reposMeta.stale,
-          staleError: reposMeta.staleError,
-          truncated: reposMeta.data.truncated,
-          truncationWarning: reposMeta.data.truncationWarning,
-        };
-      } else if (reqUrl.pathname === '/api/stars') {
-        const starsMeta = await bridge.loadStarsMeta({ forceRefresh });
-        payload = {
-          count: starsMeta.data.length,
-          items: starsMeta.data,
-          fetchedAt: starsMeta.fetchedAt,
-          stale: starsMeta.stale,
-          staleError: starsMeta.staleError,
-        };
-      } else if (reqUrl.pathname === '/api/activity') {
-        const actMeta = await bridge.loadActivityMeta({ forceRefresh });
-        payload = {
-          ...actMeta.data,
-          fetchedAt: actMeta.fetchedAt,
-          stale: actMeta.stale,
-          staleError: actMeta.staleError,
-        };
-      } else if (reqUrl.pathname === '/api/refresh') {
-        payload = await bridge.refreshAll();
-        if (!payload.ok) {
-          statusCode = 502;
+      const dispatch = async (identity) => {
+        if (reqUrl.pathname === '/api/whoami') {
+          payload = { owner: identity.login, accountId: identity.id };
+        } else if (reqUrl.pathname === '/api/summary') {
+          payload = await bridge.loadSummary({ includeStars: reqUrl.searchParams.get('includeStars') !== '0' });
+        } else if (reqUrl.pathname === '/api/repos') {
+          const scope = reqUrl.searchParams.get('scope') || 'all';
+          const reposMeta = await bridge.loadAllReposMeta({ forceRefresh });
+          const all = reposMeta.data.items;
+          const items =
+            scope === 'public'
+              ? all.filter((r) => !r.isPrivate)
+              : scope === 'private'
+                ? all.filter((r) => r.isPrivate)
+                : all;
+          payload = {
+            scope,
+            count: items.length,
+            items,
+            fetchedAt: reposMeta.fetchedAt,
+            stale: reposMeta.stale,
+            staleError: reposMeta.staleError,
+            truncated: reposMeta.data.truncated,
+            truncationWarning: reposMeta.data.truncationWarning,
+          };
+        } else if (reqUrl.pathname === '/api/stars') {
+          const starsMeta = await bridge.loadStarsMeta({ forceRefresh });
+          payload = {
+            count: starsMeta.data.length,
+            items: starsMeta.data,
+            fetchedAt: starsMeta.fetchedAt,
+            stale: starsMeta.stale,
+            staleError: starsMeta.staleError,
+          };
+        } else if (reqUrl.pathname === '/api/activity') {
+          const actMeta = await bridge.loadActivityMeta({ forceRefresh });
+          payload = {
+            ...actMeta.data,
+            fetchedAt: actMeta.fetchedAt,
+            stale: actMeta.stale,
+            staleError: actMeta.staleError,
+          };
+        } else if (reqUrl.pathname === '/api/refresh') {
+          payload = await bridge.refreshAll();
+          if (!payload.ok) {
+            statusCode = 502;
+          }
+        } else if (reqUrl.pathname === '/api/inbox') {
+          payload = await bridge.loadInbox({ forceRefresh });
+        } else if (reqUrl.pathname === '/api/inbox/detail') {
+          payload = await bridge.loadInboxDetail(
+            reqUrl.searchParams.get('repo') || '',
+            reqUrl.searchParams.get('number') || '',
+            reqUrl.searchParams.get('kind') || 'pr',
+          );
+        } else if (reqUrl.pathname === '/api/inbox/approve' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          payload = await bridge.approveInboxItem(body, authMeta);
+        } else if (reqUrl.pathname === '/api/inbox/reject' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          payload = await bridge.rejectInboxItem(body, authMeta);
+        } else if (reqUrl.pathname === '/api/patrol') {
+          payload = await bridge.buildPatrolReport();
+        } else if (reqUrl.pathname === '/api/issues/create' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          payload = await bridge.createIssue(body, authMeta);
+        } else if (reqUrl.pathname === '/api/parts/search' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          payload = await bridge.searchParts(body);
+        } else if (reqUrl.pathname === '/api/repo/context') {
+          payload = await bridge.loadRepoContext(reqUrl.searchParams.get('repo') || '');
+        } else if (reqUrl.pathname === '/api/parts/star' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          payload = await bridge.toggleStarPart(body, authMeta);
+        } else {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Not Found' }));
+          return false;
         }
-      } else if (reqUrl.pathname === '/api/inbox') {
-        payload = await bridge.loadInbox({ forceRefresh });
-      } else if (reqUrl.pathname === '/api/inbox/detail') {
-        payload = await bridge.loadInboxDetail(
-          reqUrl.searchParams.get('repo') || '',
-          reqUrl.searchParams.get('number') || '',
-          reqUrl.searchParams.get('kind') || 'pr',
-        );
-      } else if (reqUrl.pathname === '/api/inbox/approve' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        payload = await bridge.approveInboxItem(body, authMeta);
-      } else if (reqUrl.pathname === '/api/inbox/reject' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        payload = await bridge.rejectInboxItem(body, authMeta);
-      } else if (reqUrl.pathname === '/api/patrol') {
-        payload = await bridge.buildPatrolReport();
-      } else if (reqUrl.pathname === '/api/issues/create' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        payload = await bridge.createIssue(body, authMeta);
-      } else if (reqUrl.pathname === '/api/parts/search' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        payload = await bridge.searchParts(body);
-      } else if (reqUrl.pathname === '/api/repo/context') {
-        payload = await bridge.loadRepoContext(reqUrl.searchParams.get('repo') || '');
-      } else if (reqUrl.pathname === '/api/parts/star' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        payload = await bridge.toggleStarPart(body, authMeta);
-      } else {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Not Found' }));
-        return;
-      }
+        return true;
+      };
+      const accountReadRoutes = new Set(['/api/whoami', '/api/summary', '/api/repos', '/api/stars', '/api/activity',
+        '/api/refresh', '/api/inbox', '/api/inbox/detail', '/api/patrol', '/api/parts/search', '/api/repo/context']);
+      const sent = await (accountReadRoutes.has(reqUrl.pathname) ? bridge.withAccountRead(dispatch) : dispatch());
+      if (!sent) return;
 
       res.writeHead(statusCode, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -1375,12 +1414,11 @@ export function startBridgeServer(
       res.end(JSON.stringify(payload));
     } catch (err) {
       const errStatus =
-        err?.statusCode === 403 || err instanceof WriteAuthorizationError ? 403 : 500;
+        err?.code === 'GH_ACCOUNT_CHANGED' ? 409 : err?.statusCode === 403 || err instanceof WriteAuthorizationError ? 403 : 500;
       res.writeHead(errStatus, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
-          error: err?.message || 'GitHub Bridge Error',
-          ...(errStatus === 403 ? { code: 'WRITE_FORBIDDEN' } : {}),
+          ...(errStatus === 403 ? { error: '只读 Beta 不允许此操作', code: 'WRITE_FORBIDDEN' } : publicBridgeFailure(err)),
           ...(err?.auditedByBridge ? { auditedByBridge: true } : {}),
         }),
       );
@@ -1388,16 +1426,19 @@ export function startBridgeServer(
   });
 
   let refreshTimer = null;
+  function refreshInBackground() {
+    bridge.withAccountRead(() => bridge.refreshAll()).catch((err) => {
+      if (err?.code === 'GH_ACCOUNT_CHANGED' && refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+    });
+  }
   server.listen(port, host, () => {
     console.log(`GitHub Bridge listening at http://${host}:${port}`);
     if (autoWarmup && cleanSessionToken) {
-      bridge
-        .resolveOwner()
-        .then(() => bridge.refreshAll())
-        .catch(() => {});
-      refreshTimer = setInterval(() => {
-        bridge.refreshAll().catch(() => {});
-      }, CACHE_TTL_MS);
+      refreshInBackground();
+      refreshTimer = setInterval(refreshInBackground, refreshIntervalMs);
     }
   });
   server.on('close', () => {
@@ -1415,15 +1456,33 @@ const isMainModule =
 
 if (isMainModule) {
   const token = process.env.WORKBENCH_SESSION_TOKEN || process.env.WORKBENCH_WRITE_TOKEN || null;
+  const smoke = process.argv.includes('--beta-smoke');
+  const smokeDir = process.env.WORKBENCH_BETA_SMOKE_DIR;
+  if (smoke && (!smokeDir || !isAbsolute(smokeDir) || !process.send || !token)) process.exit(2);
+  const fixture = smoke ? await import('../glance-desktop/scripts/smoke-beta-fixture.mjs') : null;
+  let readySent = false;
+  let stopQueued = false;
+  function notifyAccountStopped() {
+    stopQueued = true;
+    if (!readySent || !process.connected || !process.send) return;
+    stopQueued = false;
+    process.send(accountStoppedMessage(token), () => {});
+  }
   const bridge = createBridge({
     sessionToken: token,
     requireSessionToken: true,
+    onAccountStopped: notifyAccountStopped,
+    ...(fixture ? { runGhRaw: fixture.createFakeGh(smokeDir), initialOwner: '' } : {}),
   });
-  const server = startBridgeServer(bridge, { sessionToken: token, requireSessionToken: true });
+  const server = startBridgeServer(bridge, { sessionToken: token, requireSessionToken: true, ...(smoke ? { refreshIntervalMs: 500 } : {}) });
   if (process.send) {
     server.once('listening', () => {
       const message = readyMessage(token, server.address());
-      if (message && process.connected) process.send(message);
+      if (message && process.connected) {
+        process.send(message);
+        readySent = true;
+        if (stopQueued) notifyAccountStopped();
+      }
     });
     server.once('error', (err) => {
       if (process.connected) process.send({ type: 'workbench-bridge-start-error', code: err.code }, () => process.exit(1));

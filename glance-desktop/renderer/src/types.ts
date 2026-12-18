@@ -46,6 +46,7 @@ export interface SummaryData {
 }
 
 export interface RepoItem {
+  id: string;
   name: string;
   description: string;
   isPrivate: boolean;
@@ -59,6 +60,7 @@ export interface RepoItem {
 }
 
 export interface StarItem {
+  id: string;
   fullName: string;
   description: string;
   language: string;
@@ -81,11 +83,14 @@ export interface RepoLocalMeta {
 }
 
 export type RepoMetaMap = Record<string, RepoLocalMeta>;
+export type RepoMetaPatch = { [K in keyof RepoLocalMeta]?: RepoLocalMeta[K] | null };
+export type RepoMetaPhase = 'idle' | 'loading' | 'ready' | 'failed';
 
 export interface WorkbenchState extends UiPrefs {
   mode: ViewMode;
   splitWidth: number;
   owner: string;
+  accountNotice?: FirstRunNotice | null;
   prefsReadError?: string | null;
   githubHome: string;
   rightHost?: 'github' | 'panel';
@@ -453,9 +458,11 @@ export interface SourceMeta {
   stale?: boolean; staleError?: string | null; fetchedAt?: string;
   partial?: boolean; partialError?: string | null; truncated?: boolean; truncationWarning?: string | null;
 }
+export interface FirstRunNotice { code: string; title: string; message: string; command?: string; }
 export interface DashboardDataResponse {
   refreshFailed: boolean; refreshError: string | null;
   state: 'complete' | 'partial' | 'stale' | 'failed'; dataError: string | null;
+  connectionNotice: FirstRunNotice | null;
   summary: (SummaryData & SourceMeta) | null;
   repos: ({ items: RepoItem[] } & SourceMeta) | null;
   stars: ({ items: StarItem[] } & SourceMeta) | null;
@@ -485,7 +492,7 @@ export interface WorkbenchAPI {
   onFocusSearch: (callback: () => void) => () => void;
   onToggleAppearance: (callback: () => void) => () => void;
   getRepoMeta: () => Promise<RepoMetaMap>;
-  saveRepoMeta: (repoKey: string, meta: RepoLocalMeta) => Promise<RepoMetaMap>;
+  saveRepoMeta: (repoKey: string, meta: RepoMetaPatch) => Promise<RepoMetaMap>;
   pickFolder: (defaultPath?: string) => Promise<string | null>;
   openFolder: (folderPath: string) => Promise<string>;
   openInVSCode: (folderPath: string) => Promise<boolean>;

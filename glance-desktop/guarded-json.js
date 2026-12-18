@@ -2,23 +2,32 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 class StorageReadError extends Error {
-  constructor(file, cause) {
-    super(`无法读取配置，原文件未改动：${file}。请先复制原文件，再从 ${file}.bak 恢复，或修复 JSON 后重试。原因：${cause.message}`);
+  constructor(file, kind) {
+    const reason = kind === 'syntax' ? '文件不是有效的 JSON' : kind === 'shape' ? '文件结构无效' : '无法读取文件';
+    const recoveryPath = `${file}.bak`;
+    // JSON.parse errors can quote source text. Never attach the parser error or its cause.
+    super(`无法读取配置，原文件未改动：${file}。原因：${reason}。请先复制原文件；如有有效的 ${recoveryPath}，可用它恢复，或修复 JSON 后重试。`);
     this.code = 'CONFIG_READ_FAILED';
     this.filePath = file;
-    this.recoveryPath = `${file}.bak`;
+    this.recoveryPath = recoveryPath;
   }
 }
 const isRecord = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 function readJson(file, fallback, validate = isRecord) {
-  try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!validate(value)) throw new Error('文件结构无效');
-    return value;
-  } catch (err) {
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (err) {
     if (err.code === 'ENOENT') return typeof fallback === 'function' ? fallback() : fallback;
-    throw new StorageReadError(file, err);
+    throw new StorageReadError(file, 'read');
   }
+  let value;
+  try { value = JSON.parse(raw); }
+  catch { throw new StorageReadError(file, 'syntax'); }
+  let valid = false;
+  try { valid = validate(value); }
+  catch { /* Only the fixed structure error may leave this function. */ }
+  if (!valid) throw new StorageReadError(file, 'shape');
+  return value;
 }
 function writeJson(file, value, validate = isRecord) {
   readJson(file, null, validate);

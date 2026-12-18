@@ -66,3 +66,36 @@ test('a status-only editor save lands on disk', (t) => {
   storeRepoMeta(file, 'repo:sample', { note: '', localPath: '', status: 'maintaining' });
   assert.equal(readJson(file, {}, validRepoMeta)['repo:sample'].status, 'maintaining');
 });
+test('malformed old model settings keep both files and expose only a safe recovery notice', (t) => {
+  const dir = scratch(t), file = path.join(dir, 'ai-models.json');
+  const synthetic = '{"apiKey": DEMO7}', originalBackup = '{"providers":[]}';
+  fs.writeFileSync(file, synthetic); fs.writeFileSync(file + '.bak', originalBackup);
+  const engine = new AgentEngine(dir);
+  const model = engine.getPublicModelConfig();
+  assert.match(model.readError, /ai-models\.json\.bak/);
+  assert.doesNotMatch(JSON.stringify(model), /DEMO7|Unexpected token|SyntaxError|at JSON\.parse/);
+  assert.throws(() => engine.updateAgentSettings({ dailyLimit: 20 }), (err) => {
+    assert.match(err.message, /原文件未改动.*ai-models\.json\.bak/);
+    assert.doesNotMatch(err.message, /DEMO7|Unexpected token|SyntaxError|at JSON\.parse/);
+    assert.equal(err.cause, undefined);
+    return true;
+  });
+  assert.equal(fs.readFileSync(file, 'utf8'), synthetic);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), originalBackup);
+});
+test('notes and appearance errors share safe user-facing storage reasons', (t) => {
+  const dir = scratch(t), content = '{"x": DEMO7}';
+  const notes = path.join(dir, 'repo-meta.json');
+  const prefs = path.join(dir, 'workbench-prefs.json');
+  for (const [file, update] of [[notes, () => storeRepoMeta(notes, 'repo:synthetic', { note: 'new' })], [prefs, () => withUserPrefs(prefs, { themeSlug: 'stone' })]]) {
+    fs.writeFileSync(file, content);
+    assert.throws(update, (err) => {
+      assert.match(err.message, /原文件未改动/);
+      assert.ok(err.message.includes(file + '.bak'));
+      assert.doesNotMatch(err.message, /DEMO7|Unexpected token|SyntaxError|at JSON\.parse/);
+      return true;
+    });
+    assert.equal(fs.readFileSync(file, 'utf8'), content);
+    assert.equal(fs.existsSync(file + '.bak'), false);
+  }
+});

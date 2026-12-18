@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -8,7 +8,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Code2, FolderOpen, Pencil, Pin, Star } from 'lucide-react';
-import type { Density, ListLayout, RepoLocalMeta, RepoStatus, SurfaceStyle } from '../types';
+import type { Density, ListLayout, RepoLocalMeta, RepoMetaPatch, RepoStatus, SurfaceStyle } from '../types';
 
 export interface UnifiedCardItem {
   key: string;
@@ -28,6 +28,7 @@ export interface UnifiedCardItem {
 interface RepoCardProps {
   item: UnifiedCardItem;
   meta?: RepoLocalMeta;
+  metaReady: boolean;
   isActiveUrl: boolean;
   isKbdFocused?: boolean;
   kbdIndex?: number;
@@ -35,7 +36,7 @@ interface RepoCardProps {
   density: Density;
   surfaceStyle: SurfaceStyle;
   onOpenUrl: (url: string) => void;
-  onSaveMeta: (repoKey: string, nextMeta: RepoLocalMeta) => Promise<void>;
+  onSaveMeta: (repoKey: string, nextMeta: RepoMetaPatch) => Promise<void>;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -56,6 +57,7 @@ const STATUS_VARIANT: Record<RepoStatus, 'success' | 'accent' | 'neutral' | 'war
 export const RepoCard: React.FC<RepoCardProps> = ({
   item,
   meta,
+  metaReady,
   isActiveUrl,
   isKbdFocused = false,
   kbdIndex,
@@ -68,46 +70,58 @@ export const RepoCard: React.FC<RepoCardProps> = ({
 }) => {
   const [editing, setEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState(meta?.note || '');
-  const [statusDraft, setStatusDraft] = useState<RepoStatus>(meta?.status || 'active');
+  const [statusDraft, setStatusDraft] = useState<RepoStatus | 'none'>(meta?.status || 'none');
   const [localPathDraft, setLocalPathDraft] = useState(meta?.localPath || '');
   const [saving, setSaving] = useState(false);
+  const baseline = useRef({ note: '', localPath: '', status: 'none' });
 
   const openEditor = (e: React.MouseEvent) => {
     e.stopPropagation();
-    setNoteDraft(meta?.note || '');
-    setStatusDraft(meta?.status || 'active');
-    setLocalPathDraft(meta?.localPath || '');
+    if (!metaReady || saving) return;
+    baseline.current = { note: meta?.note || '', localPath: meta?.localPath || '', status: meta?.status || 'none' };
+    setNoteDraft(baseline.current.note);
+    setStatusDraft(meta?.status || 'none');
+    setLocalPathDraft(baseline.current.localPath);
     setEditing((prev) => !prev);
   };
 
   const handleTogglePin = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!metaReady || saving) return;
     const nextPinned = !meta?.pinned;
-    await onSaveMeta(item.key, {
-      ...meta,
-      pinned: nextPinned,
-    });
-    onNotify(nextPinned ? `已置顶 ${item.title}` : `已取消置顶 ${item.title}`);
+    setSaving(true);
+    try {
+      await onSaveMeta(item.key, { pinned: nextPinned });
+      onNotify(nextPinned ? `已置顶 ${item.title}` : `已取消置顶 ${item.title}`);
+    } catch {
+      // App surfaces persistence failures and disables editing until metadata is reread.
+    } finally { setSaving(false); }
   };
 
   const handlePickFolder = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    const picked = await window.workbenchAPI.pickFolder(localPathDraft || undefined);
-    if (picked) {
-      setLocalPathDraft(picked);
+    if (!metaReady) return;
+    try {
+      const picked = await window.workbenchAPI.pickFolder(localPathDraft || undefined);
+      if (picked) setLocalPathDraft(picked);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法选取目录', 'error');
     }
   };
 
   const handleSave = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!metaReady || saving) return;
+    const patch: RepoMetaPatch = {};
+    const note = noteDraft.trim();
+    const localPath = localPathDraft.trim();
+    if (note !== baseline.current.note.trim()) patch.note = note || null;
+    if (localPath !== baseline.current.localPath.trim()) patch.localPath = localPath || null;
+    if (statusDraft !== baseline.current.status) patch.status = statusDraft === 'none' ? null : statusDraft;
+    if (!Object.keys(patch).length) { setEditing(false); return; }
     setSaving(true);
     try {
-      await onSaveMeta(item.key, {
-        ...meta,
-        note: noteDraft.trim(),
-        status: statusDraft,
-        localPath: localPathDraft.trim(),
-      });
+      await onSaveMeta(item.key, patch);
       setEditing(false);
       onNotify(`已保存 ${item.title} 的本地资料`);
     } catch {
@@ -131,7 +145,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const isPinned = Boolean(meta?.pinned);
   const cardPadding = density === 'compact' ? 2 : density === 'comfortable' ? 4 : 3;
 
-  const editorNode = editing ? (
+  const editorNode = editing && metaReady ? (
     <div className="wb-inline-editor" onClick={(e) => e.stopPropagation()}>
       <TextInput
         label="项目中文备注"
@@ -145,11 +159,12 @@ export const RepoCard: React.FC<RepoCardProps> = ({
 
       <SegmentedControl
         value={statusDraft}
-        onChange={(v) => setStatusDraft(v as RepoStatus)}
+        onChange={(v) => setStatusDraft(v as RepoStatus | 'none')}
         label="项目状态"
         size="sm"
         layout="fill"
       >
+        <SegmentedControlItem value="none" label="无状态" />
         <SegmentedControlItem value="active" label="进行中" />
         <SegmentedControlItem value="maintaining" label="维护中" />
         <SegmentedControlItem value="shipped" label="已定版" />
@@ -167,6 +182,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
           icon={<FolderOpen size={13} />}
           onClick={handlePickFolder}
         />
+        {localPathDraft && <Button label="清除目录关联" variant="ghost" size="sm" onClick={() => setLocalPathDraft('')} />}
       </div>
 
       <div className="wb-editor-row">
@@ -234,6 +250,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
               icon={<Pin size={14} />}
               variant={isPinned ? 'secondary' : 'ghost'}
               size="sm"
+              isDisabled={!metaReady || saving}
               onClick={handleTogglePin}
             />
             {meta?.localPath && (
@@ -252,6 +269,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
               icon={<Pencil size={14} />}
               variant={editing ? 'secondary' : 'ghost'}
               size="sm"
+              isDisabled={!metaReady || saving}
               onClick={openEditor}
             />
           </div>
@@ -316,6 +334,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             icon={<Pin size={14} />}
             variant={isPinned ? 'secondary' : 'ghost'}
             size="sm"
+            isDisabled={!metaReady || saving}
             onClick={handleTogglePin}
           />
           {meta?.localPath && (
@@ -344,6 +363,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             icon={<Pencil size={14} />}
             variant={editing ? 'secondary' : 'ghost'}
             size="sm"
+            isDisabled={!metaReady || saving}
             onClick={openEditor}
           />
         </div>

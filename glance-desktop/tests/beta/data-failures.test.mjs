@@ -6,7 +6,7 @@ const ok = (json) => ({ ok: true, status: 200, json });
 const fail = (message) => ({ ok: false, status: 502, json: { error: message } });
 const fixtures = {
   '/api/summary': { owner: 'sample', totalRepos: 1, publicCount: 1, privateCount: 0, recentStarsCount: null, latestUpdate: '未知' },
-  '/api/repos': { count: 1, items: [{ name: 'sample', url: 'https://example.invalid/sample', isPrivate: false }] },
+  '/api/repos': { count: 1, items: [{ id: '701', name: 'sample', url: 'https://example.invalid/sample', isPrivate: false }] },
   '/api/stars': { count: 0, items: [] },
   '/api/activity': { featured: [], events: [] },
   '/api/inbox': { totalCount: 0, prCount: 0, issueCount: 0, returnedCount: 0, items: [] },
@@ -87,10 +87,10 @@ test('invalid JSON body on HTTP 200 fails explicitly', async () => {
   assert.equal(result.state, 'partial');
 });
 test('valid repository and star records with absent or null text metadata are searchable', async () => {
-  const missing = { name: 'sample', url: 'https://example.invalid/sample', isPrivate: false };
-  const nullable = { ...missing, name: 'sample-2', description: null, language: null };
-  const complete = { ...missing, name: 'sample-3', description: 'Chart project', language: 'JavaScript' };
-  const star = { fullName: 'sample/component', url: 'https://example.invalid/component', starsText: '1', description: null };
+  const missing = { id: '701', name: 'sample', url: 'https://example.invalid/sample', isPrivate: false };
+  const nullable = { ...missing, id: '702', name: 'sample-2', description: null, language: null };
+  const complete = { ...missing, id: '703', name: 'sample-3', description: 'Chart project', language: 'JavaScript' };
+  const star = { id: '704', fullName: 'sample/component', url: 'https://example.invalid/component', starsText: '1', description: null };
   let early;
   const out = await loadDashboardData(reader({
     '/api/repos': ok({ count: 3, items: [missing, nullable, complete] }),

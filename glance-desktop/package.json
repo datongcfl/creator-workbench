@@ -1,6 +1,6 @@
 {
   "name": "glance-github-workbench",
-  "version": "1.0.0",
+  "version": "1.2.5-beta.1",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -9,7 +9,9 @@
     "typecheck": "tsc --noEmit",
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs",
     "start": "electron .",
-    "smoke": "electron . --smoke-test"
+    "smoke": "electron . --smoke-test",
+    "test:beta": "node --test tests/beta/*.test.mjs",
+    "package:win": "node scripts/package-win.mjs"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.27",

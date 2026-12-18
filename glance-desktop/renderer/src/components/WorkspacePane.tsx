@@ -132,8 +132,8 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       const localPath = repoMeta[item.key]?.localPath || '';
       return (
         item.title.toLowerCase().includes(query) ||
-        item.description.toLowerCase().includes(query) ||
-        item.language.toLowerCase().includes(query) ||
+        (item.description ?? '').toLowerCase().includes(query) ||
+        (item.language ?? '').toLowerCase().includes(query) ||
         note.toLowerCase().includes(query) ||
         localPath.toLowerCase().includes(query)
       );
@@ -315,7 +315,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
           )}
         </div>
         <span className="wb-meta">
-          {includeActivityTab && activeTab === 'activity'
+          {dataError ? '部分数据或历史缓存，数量未完整确认' : includeActivityTab && activeTab === 'activity'
             ? `${visibleEvents.length} 条动态`
             : `${allSortedCards.length} 项`}
         </span>
@@ -324,7 +324,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   );
 
   const renderMainList = (showActivity: boolean, useGridInOverview = false) => {
-    if (dataError) {
+    if (dataError && allSortedCards.length === 0) {
       return (
         <EmptyState
           title="GitHub 数据读取失败"
@@ -496,6 +496,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
         <div className="wb-col">
           {renderSearchAndTabs(false)}
+          {dataError && <div role="status">数据未完全更新：{dataError}</div>}
           {renderMainList(false, overviewCols === 2 && listLayout === 'card')}
         </div>
 
@@ -556,6 +557,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     <aside className="wb-sidebar">
       {renderKpiGrid()}
       {renderSearchAndTabs(true)}
+      {dataError && <div role="status">数据未完全更新：{dataError}</div>}
       {renderMainList(true, false)}
       <footer className="wb-kbd-footer">
         <span className="wb-kbd-pair">

@@ -1,16 +1,20 @@
 const { app, BrowserWindow, Menu, WebContentsView, dialog, ipcMain, nativeTheme, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const http = require('http');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
 const { DualGateEngine } = require('./dual-gate-engine');
 const { AuditLog } = require('./audit-log');
 const { WriteGateway } = require('./write-guard');
+const beta = require('./beta-policy');
+const { readJson } = require('./guarded-json');
+const { validRepoMeta, storeRepoMeta } = require('./storage-schema');
+const { withUserPrefs } = require('./local-preferences');
+const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
+const { BRIDGE_BASE, waitForBridgeReady } = require('./bridge-startup');
+const { isTrustedRenderer } = require('./ipc-session');
 
-const BRIDGE_BASE = 'http://127.0.0.1:4782';
-const BRIDGE_URL = `${BRIDGE_BASE}/api/summary`;
 const BRIDGE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
@@ -71,6 +75,8 @@ const THEME_MENU_ITEMS = [
   { slug: 'matcha', label: '森系抹茶 · Matcha' },
 ];
 
+let prefsReadError = null;
+let quitting = false;
 let prefs = {
   mode: 'split',
   splitWidth: 460,
@@ -92,8 +98,8 @@ function getRepoMetaPath() {
 
 function loadPrefs() {
   try {
-    const raw = fs.readFileSync(getPrefsPath(), 'utf8');
-    const parsed = JSON.parse(raw);
+    const parsed = withUserPrefs(getPrefsPath());
+    prefsReadError = null;
     if (parsed && ['overview', 'split', 'github'].includes(parsed.mode)) {
       prefs.mode = parsed.mode;
     }
@@ -127,17 +133,18 @@ function loadPrefs() {
     if (parsed && (parsed.overviewCols === 2 || parsed.overviewCols === 3)) {
       prefs.overviewCols = parsed.overviewCols;
     }
-  } catch {
-    // Use defaults
+  } catch (err) {
+    prefsReadError = err.message;
   }
 }
 
 function savePrefs() {
   if (isSmokeMode) return;
   try {
-    fs.writeFileSync(getPrefsPath(), JSON.stringify(prefs, null, 2), 'utf8');
-  } catch {
-    // Ignore disk write issues
+    withUserPrefs(getPrefsPath(), prefs);
+    prefsReadError = null;
+  } catch (err) {
+    prefsReadError = err.message;
   }
 }
 
@@ -157,38 +164,7 @@ function applyColorMode() {
 }
 
 function loadRepoMeta() {
-  try {
-    const raw = fs.readFileSync(getRepoMetaPath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveRepoMetaMap(map) {
-  fs.writeFileSync(getRepoMetaPath(), JSON.stringify(map, null, 2), 'utf8');
-}
-
-function checkHttpOk(urlString, timeoutMs = 1200) {
-  return new Promise((resolve) => {
-    const req = http.get(
-      urlString,
-      {
-        timeout: timeoutMs,
-        headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
-      },
-      (res) => {
-        res.resume();
-        resolve(res.statusCode >= 200 && res.statusCode < 400);
-      },
-    );
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
+  return readJson(getRepoMetaPath(), {}, validRepoMeta);
 }
 
 function sleep(ms) {
@@ -196,44 +172,40 @@ function sleep(ms) {
 }
 
 async function ensureBridgeService() {
-  const bridgeUp = await checkHttpOk(BRIDGE_URL);
-  if (!bridgeUp) {
-    const bridgeScript = path.join(GLANCE_DIR, 'github-bridge.mjs');
-    const child = spawn(process.execPath.endsWith('node.exe') ? process.execPath : 'node', [bridgeScript], {
-      cwd: GLANCE_DIR,
-      env: {
-        ...process.env,
-        WORKBENCH_USER_DATA: app.getPath('userData'),
-        WORKBENCH_SESSION_TOKEN: BRIDGE_SESSION_TOKEN,
-        WORKBENCH_WRITE_TOKEN: BRIDGE_SESSION_TOKEN,
-      },
-      windowsHide: true,
-      stdio: 'ignore',
-      detached: false,
-    });
-    spawnedChildren.push(child);
-  }
-
-  const deadline = Date.now() + 12000;
-  while (Date.now() < deadline) {
-    if (await checkHttpOk(BRIDGE_URL)) {
-      try {
-        const res = await fetch(`${BRIDGE_BASE}/api/whoami`, {
-          headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
-        });
-        if (res.ok) {
-          const info = await res.json();
-          if (info?.owner) {
-            currentOwner = info.owner;
-            githubHome = info.profileUrl || `https://github.com/${info.owner}`;
-          }
-        }
-      } catch {
-        // Fallback to github.com
-      }
-      return;
+  // Never send a session token to an unknown process on the fixed port.
+  const bridgeScript = path.join(GLANCE_DIR, 'github-bridge.mjs');
+  const child = spawn(process.execPath.endsWith('node.exe') ? process.execPath : 'node', [bridgeScript], {
+    cwd: GLANCE_DIR,
+    env: { ...process.env, WORKBENCH_USER_DATA: app.getPath('userData'), WORKBENCH_SESSION_TOKEN: BRIDGE_SESSION_TOKEN },
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  spawnedChildren.push(child);
+  child.on('error', () => {}); // Startup listener reports errors; absorb late errors during cleanup.
+  await waitForBridgeReady(child, BRIDGE_SESSION_TOKEN);
+  child.once('exit', () => {
+    if (!quitting) {
+      dialog.showErrorBox('只读 Beta 桥接服务已退出', '为避免连接未知服务，工作台将退出。请重启工作台。');
+      app.quit();
     }
-    await sleep(250);
+  });
+}
+
+async function loadBridgeOwner() {
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/api/whoami`, {
+      headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
+      signal: AbortSignal.timeout(2500), redirect: 'error',
+    });
+    if (!res.ok) return;
+    const info = await res.json();
+    if (/^[A-Za-z0-9-]+$/.test(String(info?.owner || ''))) {
+      currentOwner = info.owner;
+      githubHome = `https://github.com/${info.owner}`;
+      pushState();
+    }
+  } catch {
+    // Bridge readiness and GitHub login/network are separate.
   }
 }
 
@@ -308,6 +280,7 @@ function pushState() {
     sortBy: prefs.sortBy,
     overviewCols: prefs.overviewCols,
     owner: currentOwner,
+    prefsReadError,
     githubHome,
     rightHost,
     url: wc ? wc.getURL() || githubHome : githubHome,
@@ -474,7 +447,19 @@ function createWindow() {
 }
 
 function registerIpc() {
-  ipcMain.on('workbench:set-mode', (_ev, mode) => {
+  const trusted = (event) => isTrustedRenderer(event, mainWindow, RENDERER_INDEX);
+  const on = (channel, callback) => ipcMain.on(channel, (event, ...args) => {
+    if (trusted(event)) callback(event, ...args);
+  });
+  const unavailable = new Set(['workbench:run-gate', 'workbench:get-mcp-config',
+    'workbench:save-mcp-server', 'workbench:delete-mcp-server', 'workbench:probe-mcp-server',
+    'workbench:call-mcp-tool', 'workbench:probe-workbench-mcp']);
+  const handle = (channel, callback) => ipcMain.handle(channel, (event, ...args) => {
+    if (!trusted(event)) throw new Error('仅可信桌面会话可访问本地工作台');
+    if (unavailable.has(channel)) throw new Error('只读 Beta 首发未启用模型、CLI 或 MCP');
+    return callback(event, ...args);
+  });
+  on('workbench:set-mode', (_ev, mode) => {
     if (!['overview', 'split', 'github'].includes(mode)) return;
     prefs.mode = mode;
     if (mode === 'github') rightHost = 'github';
@@ -483,7 +468,7 @@ function registerIpc() {
     pushState();
   });
 
-  ipcMain.on('workbench:set-right-host', (_ev, host) => {
+  on('workbench:set-right-host', (_ev, host) => {
     if (!['github', 'panel'].includes(host)) return;
     if (rightHost === host) return;
     rightHost = host;
@@ -491,7 +476,7 @@ function registerIpc() {
     pushState();
   });
 
-  ipcMain.on('workbench:set-split-width', (_ev, width) => {
+  on('workbench:set-split-width', (_ev, width) => {
     if (typeof width !== 'number' || !Number.isFinite(width) || !mainWindow) return;
     const [w] = mainWindow.getContentSize();
     prefs.splitWidth = clampSplitWidth(width, w);
@@ -500,7 +485,7 @@ function registerIpc() {
     pushState();
   });
 
-  ipcMain.on('workbench:set-theme', (_ev, slug) => {
+  on('workbench:set-theme', (_ev, slug) => {
     if (!VALID_THEMES.includes(slug)) return;
     prefs.themeSlug = slug;
     savePrefs();
@@ -508,7 +493,7 @@ function registerIpc() {
     pushState();
   });
 
-  ipcMain.on('workbench:set-color-mode', (_ev, mode) => {
+  on('workbench:set-color-mode', (_ev, mode) => {
     if (!['dark', 'light'].includes(mode)) return;
     prefs.colorMode = mode;
     if (mode === 'light' && prefs.themeSlug === 'gothic') {
@@ -519,7 +504,7 @@ function registerIpc() {
     pushState();
   });
 
-  ipcMain.on('workbench:update-prefs', (_ev, patch) => {
+  on('workbench:update-prefs', (_ev, patch) => {
     if (!patch || typeof patch !== 'object') return;
     if (VALID_THEMES.includes(patch.themeSlug)) prefs.themeSlug = patch.themeSlug;
     if (['dark', 'light'].includes(patch.colorMode)) prefs.colorMode = patch.colorMode;
@@ -538,14 +523,14 @@ function registerIpc() {
     pushState();
   });
 
-  ipcMain.on('workbench:reset-ui-prefs', () => {
+  on('workbench:reset-ui-prefs', () => {
     Object.assign(prefs, DEFAULT_UI_PREFS);
     savePrefs();
     applyColorMode();
     pushState();
   });
 
-  ipcMain.on('workbench:open-theme-menu', () => {
+  on('workbench:open-theme-menu', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const effective = getEffectiveColorMode();
     const template = [
@@ -589,57 +574,50 @@ function registerIpc() {
     menu.popup({ window: mainWindow });
   });
 
-  ipcMain.on('workbench:nav-back', () => {
+  on('workbench:nav-back', () => {
     if (githubView && githubView.webContents.navigationHistory.canGoBack()) {
       githubView.webContents.navigationHistory.goBack();
     }
   });
 
-  ipcMain.on('workbench:nav-forward', () => {
+  on('workbench:nav-forward', () => {
     if (githubView && githubView.webContents.navigationHistory.canGoForward()) {
       githubView.webContents.navigationHistory.goForward();
     }
   });
 
-  ipcMain.on('workbench:nav-reload', () => {
+  on('workbench:nav-reload', () => {
     if (githubView && !githubView.webContents.isDestroyed()) {
       githubView.webContents.reload();
     }
   });
 
-  ipcMain.on('workbench:open-github-url', (_ev, url) => {
+  on('workbench:open-github-url', (_ev, url) => {
     if (typeof url === 'string' && isGitHubUrl(url)) {
       openInGitHub(url);
     }
   });
 
-  ipcMain.on('workbench:open-external', () => {
+  on('workbench:open-external', () => {
     if (githubView && !githubView.webContents.isDestroyed()) {
       const current = githubView.webContents.getURL() || githubHome;
       shell.openExternal(current);
     }
   });
 
-  ipcMain.on('workbench:request-state', () => {
+  on('workbench:request-state', () => {
     pushState();
   });
 
-  ipcMain.handle('workbench:get-repo-meta', () => {
+  handle('workbench:get-repo-meta', () => {
     return loadRepoMeta();
   });
 
-  ipcMain.handle('workbench:save-repo-meta', (_ev, repoKey, nextMeta) => {
-    const map = loadRepoMeta();
-    if (!nextMeta || (!nextMeta.note && !nextMeta.localPath && !nextMeta.status)) {
-      delete map[repoKey];
-    } else {
-      map[repoKey] = nextMeta;
-    }
-    saveRepoMetaMap(map);
-    return map;
-  });
+  handle('workbench:save-repo-meta', (_ev, repoKey, nextMeta) =>
+    storeRepoMeta(getRepoMetaPath(), repoKey, nextMeta),
+  );
 
-  ipcMain.handle('workbench:pick-folder', async (_ev, defaultPath) => {
+  handle('workbench:pick-folder', async (_ev, defaultPath) => {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择本地项目文件夹',
@@ -650,12 +628,12 @@ function registerIpc() {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('workbench:open-folder', async (_ev, folderPath) => {
+  handle('workbench:open-folder', async (_ev, folderPath) => {
     if (typeof folderPath !== 'string' || !folderPath) return 'Invalid path';
     return shell.openPath(folderPath);
   });
 
-  ipcMain.handle('workbench:open-vscode', async (_ev, folderPath) => {
+  handle('workbench:open-vscode', async (_ev, folderPath) => {
     if (typeof folderPath !== 'string' || !folderPath) return false;
     try {
       const child = spawn('cmd.exe', ['/c', 'code', folderPath], {
@@ -671,7 +649,7 @@ function registerIpc() {
   });
 
   // V1.1 Agent Workbench IPC Handlers
-  async function bridgeJsonRaw(pathname, method = 'GET', body = undefined) {
+  async function bridgeJsonRaw(pathname, method = 'GET', body = undefined, { signal = AbortSignal.timeout(12000) } = {}) {
     const headers = {
       'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN,
     };
@@ -682,9 +660,9 @@ function registerIpc() {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal, redirect: 'error',
     });
-    const json = await res.json().catch(() => ({}));
-    return { ok: res.ok, status: res.status, json };
+    return decodeBridgeResponse(res, signal);
   }
 
   async function bridgeJson(pathname, method = 'GET', body = undefined) {
@@ -695,54 +673,16 @@ function registerIpc() {
     return json;
   }
 
-  ipcMain.handle('workbench:load-dashboard-data', async (_ev, forceRefresh) => {
-    let refreshFailed = false;
-    let refreshError = null;
-    if (forceRefresh) {
-      const r = await bridgeJsonRaw('/api/refresh');
-      if (!r.ok || r.json?.ok === false || r.json?.stale === true) {
-        refreshFailed = true;
-        refreshError = r.json?.error || `刷新失败（HTTP ${r.status}），当前保留历史缓存`;
+  handle('workbench:load-dashboard-data', (event, forceRefresh, requestId) =>
+    loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), { onSource: (source, data) => {
+      if (source === 'repos' && Number.isSafeInteger(requestId) && trusted(event)) {
+        event.sender.send('workbench:dashboard-repos', { requestId, data });
       }
-    }
+    } }),
+  );
+  handle('workbench:get-inbox', async () => validateBridgePayload('inbox', await bridgeJson('/api/inbox')));
 
-    const [sumRes, reposRes, starsRes, actRes, inboxRes] = await Promise.all([
-      bridgeJsonRaw('/api/summary'),
-      bridgeJsonRaw('/api/repos?scope=all'),
-      bridgeJsonRaw('/api/stars'),
-      bridgeJsonRaw('/api/activity'),
-      bridgeJsonRaw('/api/inbox'),
-    ]);
-
-    if (!sumRes.ok || !reposRes.ok || !starsRes.ok || !actRes.ok) {
-      const errMsg =
-        sumRes.json?.error ||
-        reposRes.json?.error ||
-        starsRes.json?.error ||
-        actRes.json?.error ||
-        '本地 GitHub 桥接服务返回异常';
-      throw new Error(errMsg);
-    }
-
-    const inboxError = inboxRes.ok
-      ? null
-      : inboxRes.json?.error || `待审收件箱接口返回 HTTP ${inboxRes.status}`;
-
-    return {
-      refreshFailed,
-      refreshError,
-      summary: sumRes.json,
-      repos: reposRes.json,
-      stars: starsRes.json,
-      activity: actRes.json,
-      inbox: inboxRes.ok ? inboxRes.json : null,
-      inboxError,
-    };
-  });
-
-  ipcMain.handle('workbench:get-inbox', () => bridgeJson('/api/inbox'));
-
-  ipcMain.handle('workbench:get-inbox-detail', (_ev, { repo, number, kind }) => {
+  handle('workbench:get-inbox-detail', (_ev, { repo, number, kind }) => {
     const qs = new URLSearchParams({
       repo: String(repo || ''),
       number: String(number || ''),
@@ -751,7 +691,7 @@ function registerIpc() {
     return bridgeJson(`/api/inbox/detail?${qs.toString()}`);
   });
 
-  ipcMain.handle('workbench:review-inbox-item', async (_ev, { repo, number, kind, forceAi }) => {
+  handle('workbench:review-inbox-item', async (_ev, { repo, number, kind, forceAi }) => {
     const qs = new URLSearchParams({
       repo: String(repo || ''),
       number: String(number || ''),
@@ -768,6 +708,7 @@ function registerIpc() {
         dualGateEngine,
         auditLog,
         getOwner: () => currentOwner,
+        allowWrites: beta.allowGitHubWrites,
       });
     }
     return writeGateway;
@@ -861,7 +802,7 @@ function registerIpc() {
     return raw.json;
   }
 
-  ipcMain.handle('workbench:approve-inbox-item', (_ev, params) => {
+  handle('workbench:approve-inbox-item', (_ev, params) => {
     const isPr = params?.kind === 'pr';
     return executeMainBridgeWrite(
       {
@@ -886,7 +827,7 @@ function registerIpc() {
     );
   });
 
-  ipcMain.handle('workbench:reject-inbox-item', (_ev, params) => {
+  handle('workbench:reject-inbox-item', (_ev, params) => {
     const isPr = params?.kind === 'pr';
     return executeMainBridgeWrite(
       {
@@ -901,12 +842,12 @@ function registerIpc() {
     );
   });
 
-  ipcMain.handle('workbench:run-patrol', async (_ev, deep) => {
-    const patrolData = await bridgeJson('/api/patrol');
+  handle('workbench:run-patrol', async (_ev, deep) => {
+    const patrolData = validateBridgePayload('patrol', await bridgeJson('/api/patrol'));
     return agentEngine.runDeepPatrol(patrolData, Boolean(deep));
   });
 
-  ipcMain.handle('workbench:create-github-issue', (_ev, params) =>
+  handle('workbench:create-github-issue', (_ev, params) =>
     executeMainBridgeWrite(
       {
         action: 'issue_create',
@@ -920,11 +861,11 @@ function registerIpc() {
     ),
   );
 
-  ipcMain.handle('workbench:hunt-parts', (_ev, params) =>
+  handle('workbench:hunt-parts', (_ev, params) =>
     agentEngine.huntParts(params?.query || '', params?.repoContext || null),
   );
 
-  ipcMain.handle('workbench:toggle-star-part', (_ev, params) => {
+  handle('workbench:toggle-star-part', (_ev, params) => {
     const action = params?.star ? 'repo_star' : 'repo_unstar';
     return executeMainBridgeWrite(
       {
@@ -938,59 +879,59 @@ function registerIpc() {
     );
   });
 
-  ipcMain.handle('workbench:get-model-config', () => agentEngine.getPublicModelConfig());
+  handle('workbench:get-model-config', () => agentEngine.getPublicModelConfig());
 
-  ipcMain.handle('workbench:save-model-provider', (_ev, provider) =>
+  handle('workbench:save-model-provider', (_ev, provider) =>
     agentEngine.saveModelProvider(provider),
   );
 
-  ipcMain.handle('workbench:delete-model-provider', (_ev, id) =>
+  handle('workbench:delete-model-provider', (_ev, id) =>
     agentEngine.deleteModelProvider(id),
   );
 
-  ipcMain.handle('workbench:set-active-model', (_ev, id) =>
+  handle('workbench:set-active-model', (_ev, id) =>
     agentEngine.setActiveModel(id),
   );
 
-  ipcMain.handle('workbench:test-model-provider', (_ev, id) =>
+  handle('workbench:test-model-provider', (_ev, id) =>
     agentEngine.testProvider(id),
   );
 
-  ipcMain.handle('workbench:update-agent-settings', (_ev, patch) =>
+  handle('workbench:update-agent-settings', (_ev, patch) =>
     agentEngine.updateAgentSettings(patch),
   );
 
-  ipcMain.handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
+  handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
 
-  ipcMain.handle('workbench:get-mcp-config', () => agentEngine.getMcpConfig());
+  handle('workbench:get-mcp-config', () => agentEngine.getMcpConfig());
 
-  ipcMain.handle('workbench:save-mcp-server', (_ev, server) =>
+  handle('workbench:save-mcp-server', (_ev, server) =>
     agentEngine.saveMcpServer(server),
   );
 
-  ipcMain.handle('workbench:delete-mcp-server', (_ev, id) =>
+  handle('workbench:delete-mcp-server', (_ev, id) =>
     agentEngine.deleteMcpServer(id),
   );
 
-  ipcMain.handle('workbench:probe-mcp-server', (_ev, id) =>
+  handle('workbench:probe-mcp-server', (_ev, id) =>
     agentEngine.probeMcpServer(id),
   );
 
-  ipcMain.handle('workbench:call-mcp-tool', (_ev, { id, toolName, args }) =>
+  handle('workbench:call-mcp-tool', (_ev, { id, toolName, args }) =>
     agentEngine.callMcpTool(id, toolName, args),
   );
 
-  ipcMain.handle('workbench:probe-workbench-mcp', () => agentEngine.probeWorkbenchMcp());
+  handle('workbench:probe-workbench-mcp', () => agentEngine.probeWorkbenchMcp());
 
   // V1.2 Universal Dual-Gate Engine IPC Handlers
-  ipcMain.handle('workbench:get-repo-context', (_ev, repo) => {
+  handle('workbench:get-repo-context', (_ev, repo) => {
     const qs = new URLSearchParams({ repo: String(repo || '') });
     return bridgeJson(`/api/repo/context?${qs.toString()}`);
   });
 
-  ipcMain.handle('workbench:get-gate-config', () => dualGateEngine.getConfig());
+  handle('workbench:get-gate-config', () => dualGateEngine.getConfig());
 
-  ipcMain.handle('workbench:run-gate', (_ev, params) =>
+  handle('workbench:run-gate', (_ev, params) =>
     dualGateEngine.runGate(params, (progress) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('workbench:gate-progress', progress);
@@ -998,17 +939,17 @@ function registerIpc() {
     }),
   );
 
-  ipcMain.handle('workbench:abort-gate', (_ev, runId) => dualGateEngine.abortRun(runId));
+  handle('workbench:abort-gate', (_ev, runId) => dualGateEngine.abortRun(runId));
 
-  ipcMain.handle('workbench:save-gate-decision', (_ev, { recordId, disputeChoice }) =>
+  handle('workbench:save-gate-decision', (_ev, { recordId, disputeChoice }) =>
     dualGateEngine.saveDecision(recordId, disputeChoice),
   );
 
-  ipcMain.handle('workbench:delete-gate-history', (_ev, recordId) =>
+  handle('workbench:delete-gate-history', (_ev, recordId) =>
     dualGateEngine.deleteHistory(recordId),
   );
 
-  ipcMain.handle('workbench:get-audit-log', (_ev, { limit, repo } = {}) =>
+  handle('workbench:get-audit-log', (_ev, { limit, repo } = {}) =>
     auditLog.read(limit, repo),
   );
 }
@@ -1271,10 +1212,13 @@ function startAutoPatrolScheduler() {
       const usage = agentEngine.readUsage();
       const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;
       if (elapsedMs >= cfg.autoPatrolHours * 3600 * 1000) {
-        await fetch(`${BRIDGE_BASE}/api/patrol`, {
+        const res = await fetch(`${BRIDGE_BASE}/api/patrol`, {
           headers: { 'X-Workbench-Session-Token': BRIDGE_SESSION_TOKEN },
+          signal: AbortSignal.timeout(12000), redirect: 'error',
         });
-        agentEngine.recordPatrolTime();
+        if (!res.ok) return;
+        const report = validateBridgePayload('patrol', await res.json());
+        if (!report.stale && !report.truncated) agentEngine.recordPatrolTime();
       }
     } catch {
       // Ignore background patrol errors
@@ -1287,7 +1231,7 @@ app.whenReady().then(async () => {
   const userDataDir = app.getPath('userData');
   try {
     fs.mkdirSync(userDataDir, { recursive: true });
-    fs.writeFileSync(path.join(userDataDir, '.bridge-session-token'), BRIDGE_SESSION_TOKEN, 'utf8');
+    // The live token stays in process memory; MCP is disabled in this distribution.
   } catch {
     // Ignore session token file write error
   }
@@ -1297,8 +1241,15 @@ app.whenReady().then(async () => {
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
-  await ensureBridgeService();
+  try {
+    await ensureBridgeService();
+  } catch (err) {
+    dialog.showErrorBox('无法启动只读 Beta', err.message);
+    app.quit();
+    return;
+  }
   createWindow();
+  void loadBridgeOwner();
   applyColorMode();
   if (!isSmokeMode) {
     startAutoPatrolScheduler();
@@ -1319,6 +1270,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  quitting = true;
   try {
     fs.rmSync(path.join(app.getPath('userData'), '.bridge-session-token'), { force: true });
   } catch {

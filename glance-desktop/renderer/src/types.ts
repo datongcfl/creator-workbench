@@ -41,7 +41,7 @@ export interface SummaryData {
   totalRepos: number;
   publicCount: number;
   privateCount: number;
-  recentStarsCount: number;
+  recentStarsCount: number | null;
   latestUpdate: string;
 }
 
@@ -86,6 +86,7 @@ export interface WorkbenchState extends UiPrefs {
   mode: ViewMode;
   splitWidth: number;
   owner: string;
+  prefsReadError?: string | null;
   githubHome: string;
   rightHost?: 'github' | 'panel';
   url: string;
@@ -448,19 +449,24 @@ export interface AuditLogResponse {
   logPath: string;
 }
 
+export interface SourceMeta {
+  stale?: boolean; staleError?: string | null; fetchedAt?: string;
+  partial?: boolean; partialError?: string | null; truncated?: boolean; truncationWarning?: string | null;
+}
 export interface DashboardDataResponse {
-  refreshFailed: boolean;
-  refreshError: string | null;
-  summary: SummaryData & { stale?: boolean; staleError?: string | null };
-  repos: { items: RepoItem[]; stale?: boolean; staleError?: string | null };
-  stars: { items: StarItem[]; stale?: boolean; staleError?: string | null };
-  activity: { featured: RepoItem[]; events: ActivityEvent[]; stale?: boolean; staleError?: string | null };
-  inbox: { totalCount: number; stale?: boolean; staleError?: string | null } | null;
+  refreshFailed: boolean; refreshError: string | null;
+  state: 'complete' | 'partial' | 'stale' | 'failed'; dataError: string | null;
+  summary: (SummaryData & SourceMeta) | null;
+  repos: ({ items: RepoItem[] } & SourceMeta) | null;
+  stars: ({ items: StarItem[] } & SourceMeta) | null;
+  activity: ({ featured: RepoItem[]; events: ActivityEvent[] } & SourceMeta) | null;
+  inbox: ({ totalCount: number } & SourceMeta) | null;
   inboxError: string | null;
 }
 
 export interface WorkbenchAPI {
-  loadDashboardData: (forceRefresh?: boolean) => Promise<DashboardDataResponse>;
+  loadDashboardData: (forceRefresh?: boolean, requestId?: number) => Promise<DashboardDataResponse>;
+  onDashboardRepos: (callback: (update: { requestId: number; data: { items: RepoItem[] } & SourceMeta }) => void) => () => void;
   setMode: (mode: ViewMode) => void;
   setRightHost: (host: 'github' | 'panel') => void;
   setSplitWidth: (width: number) => void;

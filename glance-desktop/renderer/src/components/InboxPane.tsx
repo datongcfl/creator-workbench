@@ -15,7 +15,7 @@ import type { AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ReviewCar
 
 interface InboxPaneProps {
   onOpenUrl: (url: string) => void;
-  onCountChange: (count: number) => void;
+  onCountChange: (count: number | null) => void;
   onSendToGate?: (draft: GatePrefillDraft) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
@@ -39,8 +39,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   onNotify,
 }) => {
   const [items, setItems] = useState<InboxItem[]>([]);
-  const [prCount, setPrCount] = useState(0);
-  const [issueCount, setIssueCount] = useState(0);
+  const [prCount, setPrCount] = useState<number | null>(null);
+  const [issueCount, setIssueCount] = useState<number | null>(null);
   const [filterKind, setFilterKind] = useState<'all' | 'pr' | 'issue'>('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -94,8 +94,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         returnedCount: res.returnedCount ?? (res.items || []).length,
         totalCount: res.totalCount ?? (res.items || []).length,
       });
-      onCountChange(res.totalCount || 0);
+      onCountChange(res.stale || res.truncated ? null : res.totalCount);
     } catch (err) {
+      onCountChange(null);
       setError(err instanceof Error ? err.message : '无法获取待审动态');
     } finally {
       setLoading(false);
@@ -205,7 +206,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         <div>
           <Heading level={5}>审片收件箱</Heading>
           <span className="wb-meta">
-            待审 PR {prCount} 个 · 待办 Issue {issueCount} 个
+            待审 PR {error ? '未知' : prCount ?? '—'} 个 · 待办 Issue {error ? '未知' : issueCount ?? '—'} 个
           </span>
         </div>
         <div className="wb-card-actions">
@@ -272,9 +273,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         size="sm"
         layout="fill"
       >
-        <SegmentedControlItem value="all" label={`全部 (${items.length})`} />
-        <SegmentedControlItem value="pr" label={`PR (${prCount})`} />
-        <SegmentedControlItem value="issue" label={`Issue (${issueCount})`} />
+        <SegmentedControlItem value="all" label={`全部 (${error ? '未知' : items.length})`} />
+        <SegmentedControlItem value="pr" label={`PR (${error ? '未知' : prCount ?? '—'})`} />
+        <SegmentedControlItem value="issue" label={`Issue (${error ? '未知' : issueCount ?? '—'})`} />
       </SegmentedControl>
 
       {inboxMeta.stale && (
@@ -283,7 +284,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
           title="GitHub 回源失败，当前展示为历史缓存"
           description={
             inboxMeta.fetchedAt
-              ? `缓存时间：${new Date(inboxMeta.fetchedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} · ${inboxMeta.staleError || '请稍后重试'}`
+              ? `缓存时间：${new Date(inboxMeta.fetchedAt).toLocaleString('zh-CN')} · ${inboxMeta.staleError || '请稍后重试'}`
               : inboxMeta.staleError || '请检查网络或 gh 登录状态后重试'
           }
         />
@@ -383,7 +384,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 />
                               </div>
                               <Button
-                                label={review.mode === 'ai' ? 'AI 重审' : 'AI 审片'}
+                                label="Beta 未启用 AI"
+                                isDisabled={true}
                                 variant="ghost"
                                 size="sm"
                                 icon={<Sparkles size={12} />}
@@ -485,7 +487,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                               <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
                                 <div className="wb-card-actions">
                                   <Button
-                                    label={item.kind === 'pr' ? '同意合并' : '同意并关闭'}
+                                    label="只读 Beta：未启用写入"
+                                    isDisabled={true}
                                     variant="primary"
                                     size="sm"
                                     icon={<Check size={14} />}
@@ -493,6 +496,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                   />
                                   <Button
                                     label="打回 / 留言"
+                                    isDisabled={true}
                                     variant="secondary"
                                     size="sm"
                                     icon={<X size={14} />}
@@ -502,6 +506,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 {onSendToGate && (
                                   <Button
                                     label="送进后门交叉复核"
+                                    isDisabled={true}
                                     variant="ghost"
                                     size="sm"
                                     icon={<ShieldCheck size={13} />}

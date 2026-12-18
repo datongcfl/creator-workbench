@@ -105,11 +105,13 @@ export const RepoCard: React.FC<RepoCardProps> = ({
       await onSaveMeta(item.key, {
         ...meta,
         note: noteDraft.trim(),
-        status: noteDraft.trim() || localPathDraft.trim() || meta?.status ? statusDraft : undefined,
+        status: statusDraft,
         localPath: localPathDraft.trim(),
       });
       setEditing(false);
-      onNotify(`已保存 ${item.title} 的备注与本地绑定`);
+      onNotify(`已保存 ${item.title} 的本地资料`);
+    } catch {
+      // The App displays the save error; leave the draft open.
     } finally {
       setSaving(false);
     }

@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Theme } from '@astryxdesign/core/theme';
 import { Toast } from '@astryxdesign/core/Toast';
 import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
-import { GatePane } from './components/GatePane';
 import { InboxPane } from './components/InboxPane';
-import { ModelsPane } from './components/ModelsPane';
 import { PartsHunterPane } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
 import { TopBar } from './components/TopBar';
@@ -15,7 +14,6 @@ import type {
   ActivityEvent,
   ColorMode,
   FilterTab,
-  GatePrefillDraft,
   LeftSection,
   ModelConfigPublic,
   RepoItem,
@@ -56,7 +54,6 @@ export const App: React.FC = () => {
   });
 
   const [leftSection, setLeftSection] = useState<LeftSection>('repos');
-  const [gatePrefill, setGatePrefill] = useState<GatePrefillDraft | null>(null);
   const [gateShowGitHub, setGateShowGitHub] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -81,6 +78,8 @@ export const App: React.FC = () => {
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const splitterRef = useRef<HTMLDivElement | null>(null);
   const toastSeq = useRef(1);
+  const dashboardSeq = useRef(0);
+  const warnedPrefs = useRef<string | null>(null);
 
   const showToast = useCallback((body: string, type: 'info' | 'error' = 'info') => {
     const id = toastSeq.current++;
@@ -92,6 +91,7 @@ export const App: React.FC = () => {
   }, []);
 
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
+    const requestId = ++dashboardSeq.current;
     if (forceRefresh) {
       setRefreshingData(true);
     } else {
@@ -100,39 +100,40 @@ export const App: React.FC = () => {
     setDataError(null);
 
     try {
-      const data = await window.workbenchAPI.loadDashboardData(forceRefresh);
+      const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
+      if (requestId !== dashboardSeq.current) return;
       const sumJson = data.summary;
       const reposJson = data.repos;
       const starsJson = data.stars;
       const actJson = data.activity;
       const inboxJson = data.inbox;
 
-      setSummary(sumJson);
-      setRepos(reposJson.items || []);
-      setStars(starsJson.items || []);
-      setFeatured(actJson.featured || []);
-      setEvents(actJson.events || []);
+      if (sumJson) setSummary(sumJson);
+      if (reposJson) setRepos(reposJson.items);
+      if (starsJson) setStars(starsJson.items);
+      if (actJson) { setFeatured(actJson.featured); setEvents(actJson.events); }
+      setDataError(data.dataError);
 
       if (data.inboxError || !inboxJson) {
         const inboxErrMsg = data.inboxError || '待审收件箱读取失败';
         setInboxCount(null);
         setInboxError(inboxErrMsg);
-        setDataError(inboxErrMsg);
+        setDataError(data.dataError || inboxErrMsg);
         if (!forceRefresh) {
           showToast(`待审收件箱读取失败：${inboxErrMsg}`, 'error');
         }
       } else {
-        setInboxError(null);
-        setInboxCount(Number(inboxJson.totalCount) || 0);
+        setInboxError(inboxJson.stale || inboxJson.truncated ? '收件箱为历史缓存或未完整返回' : null);
+        setInboxCount(inboxJson.totalCount);
       }
 
       const anyStale = Boolean(
         sumJson?.stale || reposJson?.stale || starsJson?.stale || actJson?.stale || inboxJson?.stale,
       );
       if (forceRefresh) {
-        if (data.refreshFailed || anyStale || Boolean(data.inboxError)) {
+        if (data.state !== 'complete' || data.refreshFailed || anyStale || Boolean(data.inboxError)) {
           const msg =
-            data.refreshError || data.inboxError || '部分数据源回源失败，当前保留历史缓存';
+            data.dataError || data.refreshError || data.inboxError || '部分数据源回源失败，当前保留历史缓存';
           setDataError(msg);
           showToast(`刷新未完全成功（保留历史缓存）：${msg}`, 'error');
         } else {
@@ -140,24 +141,35 @@ export const App: React.FC = () => {
         }
       }
     } catch (err) {
+      if (requestId !== dashboardSeq.current) return;
       const msg = err instanceof Error ? err.message : '无法连接本地 GitHub 桥接服务';
       setDataError(msg);
       if (forceRefresh) {
         showToast(msg, 'error');
       }
     } finally {
-      setDataLoading(false);
-      setRefreshingData(false);
+      if (requestId === dashboardSeq.current) {
+        setDataLoading(false);
+        setRefreshingData(false);
+      }
     }
   }, [showToast]);
 
   useEffect(() => {
+    const unsubRepos = window.workbenchAPI.onDashboardRepos(({ requestId, data }) => {
+      if (requestId !== dashboardSeq.current) return;
+      setRepos(data.items);
+      setDataLoading(false);
+      if (data.stale || data.truncated) setDataError(data.staleError || data.truncationWarning || '仓库列表不完整');
+    });
     fetchBridgeData(false);
-    window.workbenchAPI.getRepoMeta().then(setRepoMeta).catch(() => {});
+    window.workbenchAPI.getRepoMeta().then(setRepoMeta).catch((err) => showToast(String(err.message || err), 'error'));
     window.workbenchAPI.getModelConfig().then(setModelConfig).catch(() => {});
 
     const unsubState = window.workbenchAPI.onState((next) => {
       setWbState(next);
+      if (next.prefsReadError && next.prefsReadError !== warnedPrefs.current) showToast(next.prefsReadError, 'error');
+      warnedPrefs.current = next.prefsReadError || null;
     });
     const unsubSearch = window.workbenchAPI.onFocusSearch(() => {
       setAppearanceOpen(false);
@@ -174,16 +186,22 @@ export const App: React.FC = () => {
     window.workbenchAPI.requestState();
 
     return () => {
+      unsubRepos();
       unsubState();
       unsubSearch();
       unsubAppearance();
     };
-  }, [fetchBridgeData]);
+  }, [fetchBridgeData, showToast]);
 
   const handleSaveMeta = useCallback(async (repoKey: string, nextMeta: RepoLocalMeta) => {
-    const updated = await window.workbenchAPI.saveRepoMeta(repoKey, nextMeta);
-    setRepoMeta(updated);
-  }, []);
+    try {
+      const updated = await window.workbenchAPI.saveRepoMeta(repoKey, nextMeta);
+      setRepoMeta(updated);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '备注保存失败，原文件未改动', 'error');
+      throw err;
+    }
+  }, [showToast]);
 
   const handleUpdatePrefs = useCallback((patch: Partial<UiPrefs>) => {
     window.workbenchAPI.updatePrefs(patch);
@@ -191,8 +209,7 @@ export const App: React.FC = () => {
 
   const handleResetPrefs = useCallback(() => {
     window.workbenchAPI.resetUiPrefs();
-    showToast('已恢复默认外观与布局');
-  }, [showToast]);
+  }, []);
 
   const handleToggleAppearance = useCallback(() => {
     if (wbState.mode === 'github') {
@@ -204,9 +221,13 @@ export const App: React.FC = () => {
   }, [wbState.mode]);
 
   const handleUpdateAutoPatrol = useCallback(async (hours: number) => {
-    const next = await window.workbenchAPI.updateAgentSettings({ autoPatrolHours: hours });
-    setModelConfig(next);
-    showToast(hours === 0 ? '已设为仅手动巡检' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
+    try {
+      const next = await window.workbenchAPI.updateAgentSettings({ autoPatrolHours: hours });
+      setModelConfig(next);
+      showToast(hours === 0 ? '已设为仅手动巡检' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '配置保存失败，原文件未改动', 'error');
+    }
   }, [showToast]);
 
   const handleSplitterDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -279,51 +300,29 @@ export const App: React.FC = () => {
           data-badge={inboxError ? '!' : inboxCount && inboxCount > 0 ? String(inboxCount) : undefined}
         />
         <SegmentedControlItem value="patrol" label="巡检" />
-        <SegmentedControlItem value="gate" label="把关" />
         <SegmentedControlItem value="parts" label="配件" />
-        <SegmentedControlItem value="models" label="接入" />
+        <SegmentedControlItem value="models" label="Beta 边界" />
       </SegmentedControl>
     </div>
   );
 
-  const handleSendToGate = useCallback((draft: GatePrefillDraft) => {
-    setGatePrefill(draft);
-    setLeftSection('gate');
+  const handleInboxCount = useCallback((count: number | null) => {
+    setInboxError(count === null ? '收件箱读取失败或数据不完整' : null);
+    setInboxCount(count);
   }, []);
 
   const renderActiveSection = () => {
+    if (leftSection === 'models' || leftSection === 'gate') return (
+      <div className="wb-pane">
+        <Banner status="info" title="只读 Beta" description="仅提供仓库、待办、规则巡检、普通配件搜索和本地备注。GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭。右侧 GitHub 官方网页中的手动操作仍由你本人负责。" />
+        {modelConfig?.readError && <Banner status="error" title="模型配置读取失败，原文件未改动" description={modelConfig.readError} />}
+      </div>
+    );
     if (leftSection === 'inbox') {
       return (
         <InboxPane
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-          onCountChange={(count) => {
-            setInboxError(null);
-            setInboxCount(count);
-          }}
-          onSendToGate={handleSendToGate}
-          onNotify={showToast}
-        />
-      );
-    }
-    if (leftSection === 'gate') {
-      return (
-        <GatePane
-          mode={wbState.mode}
-          useRightCanvas={useWideRightCanvas}
-          leftColumnWidth={wbState.splitWidth}
-          showGitHubRight={gateShowGitHub}
-          onToggleGitHubRight={() => setGateShowGitHub((v) => !v)}
-          repos={repos}
-          repoMeta={repoMeta}
-          modelConfig={modelConfig}
-          prefillDraft={gatePrefill}
-          onClearPrefill={() => setGatePrefill(null)}
-          onOpenUrl={(url) => {
-            setGateShowGitHub(true);
-            window.workbenchAPI.openGitHubUrl(url);
-          }}
-          onSaveMeta={handleSaveMeta}
-          onGoToModels={() => setLeftSection('models')}
+          onCountChange={handleInboxCount}
           onNotify={showToast}
         />
       );
@@ -332,7 +331,7 @@ export const App: React.FC = () => {
       return (
         <PatrolPane
           autoPatrolHours={modelConfig?.autoPatrolHours ?? 0}
-          hasActiveModel={hasActiveModel}
+          hasActiveModel={false}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           onNotify={showToast}
@@ -343,21 +342,13 @@ export const App: React.FC = () => {
       return (
         <PartsHunterPane
           repos={repos}
-          hasActiveModel={hasActiveModel}
+          hasActiveModel={false}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onNotify={showToast}
         />
       );
     }
-    if (leftSection === 'models') {
-      return (
-        <ModelsPane
-          config={modelConfig}
-          onConfigChange={setModelConfig}
-          onNotify={showToast}
-        />
-      );
-    }
+
     return (
       <WorkspacePane
         mode={wbState.mode}

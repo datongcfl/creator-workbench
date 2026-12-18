@@ -8,6 +8,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { ExternalLink, FilePlus2, RefreshCw, Sparkles } from 'lucide-react';
+import { patrolPresentation } from '../data-status.mjs';
 import type { PatrolFinding, PatrolReport } from '../types';
 
 interface PatrolPaneProps {
@@ -34,11 +35,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [report, setReport] = useState<PatrolReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [deepLoading, setDeepLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [creatingId, setCreatingId] = useState<string | null>(null);
 
   const runPatrol = useCallback(async (deep = false) => {
     if (deep) setDeepLoading(true);
     else setLoading(true);
+    setError(null);
     try {
       const res = await window.workbenchAPI.runPatrol(deep);
       setReport(res);
@@ -50,6 +53,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         onNotify(res.aiError, 'error');
       }
     } catch (err) {
+      setError(err instanceof Error ? err.message : '仓库巡检失败');
       onNotify(err instanceof Error ? err.message : '仓库巡检失败', 'error');
     } finally {
       setLoading(false);
@@ -84,15 +88,17 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     }
   };
 
+  const presentation = patrolPresentation(report, loading, error);
   return (
     <div className="wb-pane">
+      {error && <Banner status="error" title="本次巡检失败" description={error} />}
       <div className="wb-pane-head">
         <div>
           <Heading level={5}>仓库定期巡检</Heading>
           <span className="wb-meta">
             {report
-              ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
-              : '正在扫描全库...'}
+              ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleString('zh-CN')}`
+              : loading ? '正在扫描...' : '尚无成功巡检'}
           </span>
         </div>
         <div className="wb-card-actions">
@@ -110,7 +116,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             size="sm"
             icon={<Sparkles size={13} />}
             isLoading={deepLoading}
-            isDisabled={!hasActiveModel}
+            isDisabled={true}
             onClick={() => runPatrol(true)}
           />
         </div>
@@ -182,8 +188,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         </div>
       ) : !report || report.findings.length === 0 ? (
         <EmptyState
-          title="全库状态良好"
-          description="没有发现停滞、缺简介或长期未合的隐患。"
+          title={presentation.title}
+          description={presentation.description}
           isCompact
         />
       ) : (
@@ -210,7 +216,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                       onClick={() => onOpenUrl(f.targetUrl || f.repoUrl)}
                     />
                     <Button
-                      label="一键建 Issue"
+                      label="只读 Beta：未启用建 Issue"
+                      isDisabled={true}
                       variant="secondary"
                       size="sm"
                       icon={<FilePlus2 size={13} />}

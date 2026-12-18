@@ -6,13 +6,13 @@ import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const beta = require('../glance-desktop/beta-policy.js');
+const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage } = require('../glance-desktop/bridge-startup.js');
 const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/write-guard.js');
 const { DualGateEngine } = require('../glance-desktop/dual-gate-engine.js');
 const { AuditLog } = require('../glance-desktop/audit-log.js');
 
 const execFileAsync = promisify(execFile);
-const HOST = '127.0.0.1';
-const PORT = 4782;
 const CACHE_TTL_MS = 3 * 60 * 1000;
 
 const SAFE_LICENSES = new Set(['mit', 'apache-2.0', 'bsd-2-clause', 'bsd-3-clause', 'isc']);
@@ -174,7 +174,7 @@ export function createBridge(options = {}) {
       dualGateEngine,
       auditLog,
       getOwner: () => cachedOwner,
-      allowWrites: options.allowWrites !== false,
+      allowWrites: beta.allowGitHubWrites && options.allowWrites === true,
       writeToken: effectiveToken,
       requireToken: Boolean(options.requireSessionToken ?? options.requireToken),
     });
@@ -187,6 +187,12 @@ export function createBridge(options = {}) {
   }
 
   async function executeAuditedBridgeWrite(request, remoteExecutor) {
+    if (!beta.allowGitHubWrites) {
+      recordWriteAudit({ action: request.action, repo: request.repo || request.fullName || '',
+        number: request.number ?? null, kind: request.kind || null, ok: false, blocked: true,
+        error: '只读 Beta 不提供 GitHub 业务写入', detail: 'Beta 固定只读策略拦截' });
+      throw new WriteAuthorizationError('只读 Beta 不提供 GitHub 业务写入');
+    }
     try {
       const res = await bridgeWriteGateway.executeWrite(request, remoteExecutor);
       return {
@@ -245,8 +251,8 @@ export function createBridge(options = {}) {
       return {
         data: hit.data,
         fetchedAt: hit.fetchedAt,
-        stale: false,
-        staleError: null,
+        stale: Boolean(hit.lastError),
+        staleError: hit.lastError || null,
       };
     }
     if (!forceRefresh && inflight.has(key)) {
@@ -309,6 +315,7 @@ export function createBridge(options = {}) {
         }
         const fallback = latest || hit;
         if (fallback) {
+          fallback.lastError = err?.message || 'GitHub 回源失败，当前展示为历史缓存';
           return {
             data: fallback.data,
             fetchedAt: fallback.fetchedAt,
@@ -339,7 +346,8 @@ export function createBridge(options = {}) {
             'api',
             `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=${reposPageSize}&page=${page}`,
           ]);
-          const list = Array.isArray(pageItems) ? pageItems : [];
+          if (!Array.isArray(pageItems)) throw new Error('GitHub 仓库列表格式错误');
+          const list = pageItems;
           raw.push(...list);
           if (list.length < reposPageSize) {
             break;
@@ -394,7 +402,8 @@ export function createBridge(options = {}) {
       'stars',
       async () => {
         const raw = await runGhJson(['api', `users/${owner}/starred?per_page=60`]);
-        return (Array.isArray(raw) ? raw : []).map((r) => ({
+        if (!Array.isArray(raw)) throw new Error('GitHub 星标列表格式错误');
+        return raw.map((r) => ({
           fullName: r.full_name,
           description: r.description || '开源项目',
           language: r.language || '通用',
@@ -437,14 +446,16 @@ export function createBridge(options = {}) {
       'activity',
       async () => {
         const [repos, rawEvents] = await Promise.all([
-          loadAllRepos(),
+          loadAllReposMeta(),
           runGhJson(['api', `users/${owner}/events?per_page=15`]),
         ]);
-        const featured = repos.slice(0, 5);
-        const events = (Array.isArray(rawEvents) ? rawEvents : [])
+        if (repos.stale) throw new Error(repos.staleError || '仓库回源失败，动态保留历史缓存');
+        const featured = repos.data.items.slice(0, 5);
+        if (!Array.isArray(rawEvents)) throw new Error('GitHub 动态列表格式错误');
+        const events = rawEvents
           .slice(0, 10)
           .map((ev) => mapEventZh(ev, owner));
-        return { featured, events };
+        return { featured, events, truncated: repos.data.truncated, truncationWarning: repos.data.truncationWarning };
       },
       { forceRefresh },
     );
@@ -455,11 +466,11 @@ export function createBridge(options = {}) {
     return meta.data;
   }
 
-  async function loadSummary({ forceRefresh = false } = {}) {
+  async function loadSummary({ forceRefresh = false, includeStars = true } = {}) {
     const [owner, reposMeta, starsMeta] = await Promise.all([
       resolveOwner(),
       loadAllReposMeta({ forceRefresh }),
-      loadStarsMeta({ forceRefresh }),
+      includeStars ? loadStarsMeta({ forceRefresh }).catch((err) => ({ data: null, partialError: err.message })) : { data: null },
     ]);
     const repos = reposMeta.data.items;
     const stars = starsMeta.data;
@@ -472,7 +483,9 @@ export function createBridge(options = {}) {
       totalRepos: repos.length,
       publicCount,
       privateCount,
-      recentStarsCount: stars.length,
+      recentStarsCount: stars ? stars.length : null,
+      partial: includeStars && !stars,
+      partialError: starsMeta.partialError || null,
       latestUpdate: repos[0]?.updatedText || '未知',
       fetchedAt: reposMeta.fetchedAt,
       stale,
@@ -494,9 +507,12 @@ export function createBridge(options = {}) {
         'api',
         `search/issues?q=${q}&sort=updated&order=desc&per_page=${inboxPageSize}&page=${page}`,
       ]);
-      const pageItems = Array.isArray(res?.items) ? res.items : [];
+      if (!Array.isArray(res?.items) || !Number.isSafeInteger(res.total_count) || res.total_count < 0) {
+        throw new Error('GitHub 收件箱列表或数量格式错误');
+      }
+      const pageItems = res.items;
       if (page === 1) {
-        totalCount = Number(res?.total_count ?? pageItems.length) || 0;
+        totalCount = res.total_count;
       }
       if (res?.incomplete_results) {
         truncated = true;
@@ -1033,18 +1049,23 @@ export function createBridge(options = {}) {
       ];
       if (starsMin > 0) args.push('--stars', `>=${starsMin}`);
       if (language && String(language).trim()) args.push('--language', String(language).trim());
-      return runGhJson(args);
+      const response = await runGhJson(args);
+      if (!Array.isArray(response) || !response.every((r) => typeof r?.fullName === 'string' && r.fullName && typeof r.url === 'string' && r.url)) {
+        throw new Error('GitHub 配件列表格式错误');
+      }
+      return response;
     };
 
     let raw = await runSearch(starFloor);
-    if (!Array.isArray(raw) || raw.length < 3) {
+    if (raw.length < 3) {
       raw = await runSearch(0);
     }
+    if (raw.length === 0) return { query, effectiveQuery, items: [] };
 
     const starred = await loadStars();
     const starredSet = new Set(starred.map((s) => s.fullName.toLowerCase()));
 
-    const items = (raw || []).map((r) => {
+    const items = raw.map((r) => {
       const licenseKey = (r.license?.key || '').toLowerCase();
       const ageDays = daysSince(r.updatedAt);
       return {
@@ -1196,12 +1217,7 @@ export function startBridgeServer(
         ? writeToken
         : process.env.WORKBENCH_SESSION_TOKEN || process.env.WORKBENCH_WRITE_TOKEN || null;
   const cleanSessionToken = rawToken ? String(rawToken).trim() : null;
-  const enforceSessionToken =
-    requireSessionToken !== undefined
-      ? Boolean(requireSessionToken)
-      : requireWriteToken !== undefined
-        ? Boolean(requireWriteToken)
-        : true;
+  const enforceSessionToken = true;
 
   const auditBlockedWriteRequest = async (req, pathname, reason) => {
     let body = {};
@@ -1268,6 +1284,7 @@ export function startBridgeServer(
       }
 
       const authMeta = { writeToken: reqToken };
+      const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
       let payload = null;
       let statusCode = 200;
 
@@ -1275,10 +1292,10 @@ export function startBridgeServer(
         const owner = await bridge.resolveOwner();
         payload = { owner, profileUrl: `https://github.com/${owner}` };
       } else if (reqUrl.pathname === '/api/summary') {
-        payload = await bridge.loadSummary();
+        payload = await bridge.loadSummary({ includeStars: reqUrl.searchParams.get('includeStars') !== '0' });
       } else if (reqUrl.pathname === '/api/repos') {
         const scope = reqUrl.searchParams.get('scope') || 'all';
-        const reposMeta = await bridge.loadAllReposMeta();
+        const reposMeta = await bridge.loadAllReposMeta({ forceRefresh });
         const all = reposMeta.data.items;
         const items =
           scope === 'public'
@@ -1297,7 +1314,7 @@ export function startBridgeServer(
           truncationWarning: reposMeta.data.truncationWarning,
         };
       } else if (reqUrl.pathname === '/api/stars') {
-        const starsMeta = await bridge.loadStarsMeta();
+        const starsMeta = await bridge.loadStarsMeta({ forceRefresh });
         payload = {
           count: starsMeta.data.length,
           items: starsMeta.data,
@@ -1306,7 +1323,7 @@ export function startBridgeServer(
           staleError: starsMeta.staleError,
         };
       } else if (reqUrl.pathname === '/api/activity') {
-        const actMeta = await bridge.loadActivityMeta();
+        const actMeta = await bridge.loadActivityMeta({ forceRefresh });
         payload = {
           ...actMeta.data,
           fetchedAt: actMeta.fetchedAt,
@@ -1319,7 +1336,7 @@ export function startBridgeServer(
           statusCode = 502;
         }
       } else if (reqUrl.pathname === '/api/inbox') {
-        payload = await bridge.loadInbox();
+        payload = await bridge.loadInbox({ forceRefresh });
       } else if (reqUrl.pathname === '/api/inbox/detail') {
         payload = await bridge.loadInboxDetail(
           reqUrl.searchParams.get('repo') || '',
@@ -1373,7 +1390,7 @@ export function startBridgeServer(
   let refreshTimer = null;
   server.listen(port, host, () => {
     console.log(`GitHub Bridge listening at http://${host}:${port}`);
-    if (autoWarmup) {
+    if (autoWarmup && cleanSessionToken) {
       bridge
         .resolveOwner()
         .then(() => bridge.refreshAll())
@@ -1402,8 +1419,16 @@ if (isMainModule) {
     sessionToken: token,
     requireSessionToken: true,
   });
-  startBridgeServer(bridge, {
-    sessionToken: token,
-    requireSessionToken: true,
-  });
+  const server = startBridgeServer(bridge, { sessionToken: token, requireSessionToken: true });
+  if (process.send) {
+    server.once('listening', () => {
+      const message = readyMessage(token, server.address());
+      if (message && process.connected) process.send(message);
+    });
+    server.once('error', (err) => {
+      if (process.connected) process.send({ type: 'workbench-bridge-start-error', code: err.code }, () => process.exit(1));
+      else process.exit(1);
+    });
+    process.once('disconnect', () => { server.close(); process.exit(0); });
+  }
 }

@@ -1,0 +1,34 @@
+# Windows x64 只读 Beta：安装与验收
+
+候选是便携 ZIP，不是 MSI 或安装向导；未签名、未发布。不要为试用关闭安全策略或绕过拦截。可重复构建指同一提交和锁文件按同一流程生成产物，不承诺 ZIP 字节完全一致。
+
+## 安装和登录
+
+1. 安装 Node.js 24 LTS 和 GitHub CLI（`winget install --id GitHub.cli -e`）。在新开的 PowerShell 中运行 `node --version`、`gh --version`，确认 PATH 可见。Electron 已随 ZIP 提供。需能访问 GitHub，不要同时启用其他桥接实例。
+2. 用自己的 Windows 账号运行 `gh auth login --hostname github.com`，再用 `gh auth status --hostname github.com` 确认 CLI 账号。内嵌网页的登录状态与 CLI 分开；ZIP 不包含账号或令牌。
+3. 从可信构建来源同时取得 ZIP 和 `manifest.json`。用 `Get-FileHash -Algorithm SHA256 -LiteralPath '<包.zip>'` 比对清单的 `sha256`，确认版本和完整提交号符合预期。解压整个目录，确认内外清单一致，再运行其中的 `electron.exe`，不要直接从 ZIP 内打开。
+4. GitHub 业务操作只读；本地数据保存在 `%APPDATA%\glance-github-workbench`。关闭应用再备份，不要外传备注、目录路径或旧配置。
+
+## 升级或移除
+
+退出应用，备份数据目录，解压新版到新目录。确认可用再删除旧程序目录。回退前保留备份，避免旧版覆盖新版数据。移除时退出应用并删除解压目录和自行创建的快捷方式；默认保留个人数据和 GitHub CLI 登录。确需删除工作台个人数据时，备份并核对其数据目录后再手动删除。
+
+## 从提交构建
+
+在 Windows x64、Node.js 24 和 Git 下，从干净提交运行：
+
+```powershell
+cd glance-desktop
+npm ci
+npm run typecheck
+npm run test:beta
+npm run package:win -- "$env:TEMP\workbench-beta-output"
+```
+
+用未存在的输出目录。需要能下载锁定的 npm 依赖和 Electron。脚本重新构建前端，打包 ZIP 并写入带完整提交号和 SHA-256 的清单。CI 暂存候选，不创建 GitHub Release，也不签名。PR 的构建可能来自合并验证提交，认包以清单 SHA 为准。
+
+## 发布前验收
+
+以上不等于已通过 Windows 实机验收。需在 Windows 用测试账号和合成数据核查：解压、启动、退出、账号识别、两种桌面视图、规则搜索、故障状态、只读边界、升级后本地数据保留、卸载。签名及第三方许可告知也要在对外发放前核对。
+
+若提示本地端口 4782 被占用，退出旧版工作台或关闭占用该端口的程序，再重试。Beta 不会复用未知服务。

@@ -1,0 +1,423 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import test from 'node:test';
+import { patrolPresentation } from '../../renderer/src/data-status.mjs';
+
+const require = createRequire(import.meta.url);
+const esbuild = require('esbuild-wasm'); // Already locked via the existing Astryx CLI.
+
+// Exercise the checked-in TSX callbacks and JSX, not a second implementation of the UI.
+// This host supplies deterministic hooks and in-memory IPC; it is not a browser/Windows test.
+function component(name, api = {}) {
+  let cursor = 0;
+  const slots = [];
+  const pending = [];
+  const equal = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const React = {
+    createElement(type, props, ...children) { return { type, props: { ...props, children } }; },
+    Fragment: 'Fragment',
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial;
+      return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; }];
+    },
+    useRef(initial) { const i = cursor++; return slots[i] ??= { current: initial }; },
+    useMemo(f, deps) {
+      const i = cursor++;
+      if (!slots[i] || !equal(slots[i].deps, deps)) slots[i] = { deps, value: f() };
+      return slots[i].value;
+    },
+    useCallback(f, deps) { return React.useMemo(() => f, deps); },
+    useEffect(f, deps) {
+      const i = cursor++;
+      if (!slots[i] || !equal(slots[i].deps, deps)) {
+        pending.push(() => {
+          slots[i]?.cleanup?.();
+          slots[i] = { deps, cleanup: f() };
+        });
+      }
+    },
+  };
+  const globals = { patrolPresentation, SORT_OPTIONS: [], RepoCard: 'RepoCard',
+    WorkspacePane: 'WorkspacePane', TopBar: 'TopBar', ASTRYX_THEMES: { neutral: { theme: {} } } };
+  const otherModules = new Proxy(globals, { get: (o, k) => k in o ? o[k] : String(k) });
+  const filename = fileURLToPath(new URL('../../renderer/src/' + (name === 'App' ? '' : 'components/') + name + '.tsx', import.meta.url));
+  const code = esbuild.transformSync(readFileSync(filename, 'utf8'), { loader: 'tsx', format: 'cjs', target: 'es2022' }).code;
+  const mod = { exports: {} };
+  const listeners = new Map();
+  vm.runInNewContext(code, {
+    module: mod, exports: mod.exports,
+    require: id => id === 'react' ? React : otherModules,
+    window: { workbenchAPI: api, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
+    document: { activeElement: null, documentElement: { style: {} } }, Error, Date, console, setTimeout,
+  }, { filename });
+  return {
+    render(props) { cursor = 0; return mod.exports[name](props); },
+    async effects() { while (pending.length) pending.shift()(); await tick(); },
+    unmount() { for (const slot of slots) slot?.cleanup?.(); },
+    listeners,
+  };
+}
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const nodes = e => !e || typeof e !== 'object' ? [] : Array.isArray(e) ? e.flatMap(nodes) : [e, ...nodes(e.props?.children)];
+const text = e => e == null || typeof e === 'boolean' ? '' : Array.isArray(e) ? e.map(text).join(' ') : typeof e === 'object' ? text(e.props?.children) : String(e);
+const noop = () => {};
+function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
+const inboxRows = tree => nodes(tree).filter(e => e.props.className?.includes('wb-inbox-item') && e.props.onClick);
+const selectedRow = tree => inboxRows(tree).find(e => e.props.className.includes('is-current'));
+const button = (tree, label) => nodes(tree).find(e => e.props.label === label || (e.type === 'button' && text(e) === label));
+const response = id => ({
+  review: { summary: 'summary-' + id, risks: [], suggestion: 'rule only', draftReply: '', verdict: 'changes', mode: 'rule' },
+  detail: { kind: 'pr', files: [], repo: id, number: id === 'A' ? 1 : 2 },
+});
+async function inbox() {
+  const waits = new Map();
+  const notices = [];
+  const api = {
+    getInbox: async () => ({
+      items: ['A', 'B'].map((id, i) => ({ id, title: id, kind: 'pr', repo: id, number: i + 1, url: 'https://example.invalid/' + id })),
+      prCount: 2, issueCount: 0, totalCount: 2,
+    }),
+    getAuditLog: async () => ({ items: [] }),
+    reviewInboxItem: ({ repo }) => { const d = deferred(); waits.set(repo, d); return d.promise; },
+  };
+  const props = { onOpenUrl: noop, onCountChange: noop, onNotify: (...args) => notices.push(args) };
+  const view = component('InboxPane', api);
+  view.render(props); await view.effects();
+  return { view, props, waits, notices, api };
+}
+
+test('inbox keeps B details when A completes after B, and ignores old finally', async () => {
+  const { view, props, waits } = await inbox();
+  let tree = view.render(props);
+  const a = inboxRows(tree)[0].props.onClick();
+  tree = view.render(props);
+  const b = inboxRows(tree)[1].props.onClick();
+  waits.get('A').resolve(response('A')); await a;
+  tree = view.render(props);
+  assert.equal(text(selectedRow(tree)).includes('summary-A'), false);
+  assert.ok(nodes(selectedRow(tree)).some(n => n.type === 'Skeleton'), 'B remains loading after old A completes');
+  waits.get('B').resolve(response('B')); await b;
+  assert.match(text(selectedRow(view.render(props))), /summary-B/);
+
+  // A new pair resolves in the opposite order: the late old success cannot overwrite B.
+  tree = view.render(props);
+  const a2 = inboxRows(tree)[0].props.onClick();
+  const b2 = inboxRows(tree)[1].props.onClick();
+  waits.get('B').resolve(response('B')); await b2;
+  waits.get('A').resolve(response('A')); await a2;
+  const actual = text(selectedRow(view.render(props)));
+  assert.match(actual, /summary-B/);
+  assert.equal(actual.includes('summary-A'), false);
+});
+
+test('inbox clears A immediately, shows only current B failure, and ignores old errors', async () => {
+  const { view, props, waits, notices } = await inbox();
+  let tree = view.render(props);
+  const a = inboxRows(tree)[0].props.onClick();
+  waits.get('A').resolve(response('A')); await a;
+  assert.match(text(selectedRow(view.render(props))), /summary-A/);
+  tree = view.render(props);
+  const b = inboxRows(tree)[1].props.onClick();
+  assert.equal(text(selectedRow(view.render(props))).includes('summary-A'), false);
+  waits.get('B').reject(new Error('B detail failed')); await b;
+  const current = selectedRow(view.render(props));
+  const failure = nodes(current).find(n => n.type === 'Banner');
+  assert.equal(failure.props.title, '审片详情未加载');
+  assert.equal(failure.props.description, 'B detail failed');
+  assert.equal(text(current).includes('summary-A'), false);
+
+  tree = view.render(props);
+  const late = inboxRows(tree)[0].props.onClick();
+  const latest = inboxRows(tree)[1].props.onClick();
+  waits.get('B').resolve(response('B')); await latest;
+  const before = notices.length;
+  waits.get('A').reject(new Error('old A failed')); await late;
+  assert.equal(notices.length, before);
+  assert.match(text(selectedRow(view.render(props))), /summary-B/);
+});
+
+test('inbox unmount invalidates pending detail callbacks', async () => {
+  const { view, props, waits, notices } = await inbox();
+  const task = inboxRows(view.render(props))[0].props.onClick();
+  view.unmount();
+  waits.get('A').reject(new Error('late failure after close')); await task;
+  assert.deepEqual(notices, []);
+});
+
+test('inbox refresh closes pending detail and mismatched result identity fails visibly', async () => {
+  const { view, props, waits, api } = await inbox();
+  const pending = inboxRows(view.render(props))[0].props.onClick();
+  api.getInbox = async () => ({ items: [], totalCount: 0, prCount: 0, issueCount: 0 });
+  await button(view.render(props), '刷新审片队列').props.onClick();
+  await view.effects();
+  waits.get('A').resolve(response('A')); await pending;
+  assert.equal(selectedRow(view.render(props)), undefined);
+  assert.equal(text(view.render(props)).includes('summary-A'), false);
+
+  const newer = await inbox();
+  const task = inboxRows(newer.view.render(newer.props))[1].props.onClick();
+  newer.waits.get('B').resolve(response('A')); await task;
+  const result = selectedRow(newer.view.render(newer.props));
+  const error = nodes(result).find(n => n.type === 'Banner');
+  assert.match(error.props.description, /当前条目不一致/);
+  assert.equal(text(result).includes('summary-A'), false);
+});
+
+const repoProps = overrides => ({
+  item: { title: 'fixture', key: 'repo:12', url: 'https://example.invalid/fixture', description: '', language: '', metaText: '' },
+  meta: { localPath: '/synthetic/project' }, metaReady: true, onNotify: noop, onOpenUrl: noop, onSaveMeta: async () => {},
+  isActiveUrl: false, listLayout: 'card', density: 'default', surfaceStyle: 'card', ...overrides,
+});
+
+test('folder and editor failures do not toast success; successful replies use accurate wording', async () => {
+  for (const kind of ['folder-error', 'vscode-false', 'folder-reject', 'vscode-reject', 'success']) {
+    const notices = [];
+    const view = component('RepoCard', {
+      openFolder: async () => { if (kind === 'folder-reject') throw new Error('folder rejected'); return kind === 'folder-error' ? 'path disappeared' : ''; },
+      openInVSCode: async () => { if (kind === 'vscode-reject') throw new Error('editor rejected'); return kind !== 'vscode-false'; },
+    });
+    const tree = view.render(repoProps({ onNotify: (...args) => notices.push(args) }));
+    const isFolder = kind.startsWith('folder');
+    await button(tree, isFolder ? '打开本地目录' : '在 VS Code 中打开').props.onClick();
+    if (kind === 'success') {
+      assert.equal(notices.length, 1);
+      assert.match(notices[0][0], /已请求 VS Code 打开/);
+      assert.notEqual(notices[0][1], 'error');
+    } else {
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0][1], 'error');
+      assert.equal(notices[0][0].startsWith('已打开'), false);
+    }
+  }
+  const notices = [];
+  const view = component('RepoCard', { openFolder: async () => '' });
+  await button(view.render(repoProps({ onNotify: (...a) => notices.push(a) })), '打开本地目录').props.onClick();
+  assert.match(notices[0][0], /已打开本地目录/);
+});
+
+test('nested input/button keys never navigate, while each card surface supports direct Enter and Space', () => {
+  for (const [listLayout, surfaceStyle] of [['card', 'card'], ['card', 'flat'], ['compact', 'card']]) {
+    const opened = [];
+    const tree = component('RepoCard').render(repoProps({ listLayout, surfaceStyle, onOpenUrl: url => opened.push(url) }));
+    const card = nodes(tree).find(n => n.props.onKeyDown);
+    for (const key of [' ', 'Enter']) {
+      let prevented = false;
+      card.props.onKeyDown({ key, target: { tagName: 'INPUT' }, currentTarget: {}, preventDefault: () => { prevented = true; } });
+      assert.equal(prevented, false);
+      assert.deepEqual(opened, []);
+    }
+    for (const key of [' ', 'Enter']) {
+      const target = {};
+      let prevented = false;
+      card.props.onKeyDown({ key, target, currentTarget: target, preventDefault: () => { prevented = true; } });
+      assert.equal(prevented, true);
+    }
+    assert.equal(opened.length, 2);
+  }
+});
+
+const workspaceProps = overrides => ({
+  mode: 'split', sortBy: 'stars', stars: [], repos: [], events: [], featured: [], repoMeta: {}, activeTab: 'all',
+  dataError: null, searchQuery: '', sourceStates: { repos: 'complete', stars: 'complete', activity: 'complete' },
+  repoMetaPhase: 'ready', onRetry: noop,
+  onOpenUrl: noop, onSaveMeta: async () => {}, onNotify: noop, searchInputRef: { current: null }, ...overrides,
+});
+const starred = (name, id, stars, starsText) => ({ fullName: name, id, stars, starsText, description: '', language: '', url: 'https://example.invalid/' + name });
+
+test('star sorting uses raw integers across units and same displayed abbreviations', () => {
+  const stars = [starred('big', '1', 12000, '1.2w'), starred('mid2', '2', 1199, '1.1k'), starred('small', '3', 950, '950'), starred('mid1', '4', 1101, '1.1k')];
+  const tree = component('WorkspacePane').render(workspaceProps({ activeTab: 'stars', stars }));
+  const actual = nodes(tree).filter(n => n.type === 'RepoCard').map(n => n.props.item.title);
+  assert.deepEqual(actual, ['big', 'mid2', 'mid1', 'small']);
+});
+
+test('known activity and search misses survive unrelated source errors in split and overview', () => {
+  for (const mode of ['split', 'overview']) {
+    const props = workspaceProps({
+      mode, overviewCols: 2, activeTab: 'activity', dataError: '收件箱暂不可用',
+      events: [{ repo: 'fixture/activity', action: '更新', url: 'https://example.invalid/activity', timeText: '刚刚' }],
+    });
+    const view = component('WorkspacePane');
+    let tree = view.render(props);
+    assert.ok(nodes(tree).some(n => n.type === 'button' && text(n).includes('fixture/activity')));
+    assert.equal(nodes(tree).some(n => n.type === 'EmptyState' && /读取失败/.test(n.props.title)), false);
+    tree = view.render({ ...props, searchQuery: 'nothing matches' });
+    assert.ok(nodes(tree).some(n => n.type === 'EmptyState' && n.props.title === '暂无匹配动态'));
+  }
+});
+
+const emptyState = tree => nodes(tree).find(n => n.type === 'EmptyState');
+const sourceCases = [
+  { activeTab: 'all', source: 'repos', empty: 'CLI 账号个人名下没有仓库', failed: '仓库读取失败', unknown: '仓库尚未完整核实', noMatch: '没有匹配的仓库或零件', status: '0 项' },
+  { activeTab: 'stars', source: 'stars', empty: '当前账号没有星标仓库', failed: '星标读取失败', unknown: '星标尚未完整核实', noMatch: '没有匹配的仓库或零件', status: '0 项' },
+  { activeTab: 'activity', source: 'activity', empty: '暂无 GitHub 动态', failed: '动态读取失败', unknown: '动态尚未完整核实', noMatch: '暂无匹配动态', status: '0 条动态' },
+];
+
+for (const { activeTab, source, empty, failed, unknown, noMatch, status } of sourceCases) {
+  test(source + ' distinguishes confirmed zero, failed reads, incomplete zero and filtered zero independently', () => {
+    for (const mode of ['split', 'overview']) {
+      const otherSourceFailed = source === 'repos' ? 'activity' : 'repos';
+      const props = workspaceProps({
+        activeTab, mode, overviewCols: 2, dataError: '收件箱暂不可用',
+        sourceStates: { repos: 'complete', stars: 'complete', activity: 'complete', [otherSourceFailed]: 'failed' },
+        connectionNotice: { title: '无关来源不可用', message: '不会覆盖确证为空的数据源' },
+      });
+      const view = component('WorkspacePane');
+      let tree = view.render(props);
+      assert.equal(emptyState(tree).props.title, empty);
+      assert.match(text(tree), /同步告警： 收件箱暂不可用/);
+      assert.ok(nodes(tree).some(n => n.props.className === 'wb-meta wb-source-status' && text(n) === status));
+      assert.equal(emptyState(view.render({ ...props, searchQuery: 'filter' })).props.title, noMatch);
+
+      const row = { id: '7', name: 'sample', url: 'https://example.invalid/sample', description: '', language: '', updatedText: '今天', isPrivate: false, stars: 1 };
+      const data = source === 'activity' ? { events: [{ repo: 'sample/activity', action: '更新', url: row.url, timeText: '今天' }] }
+        : source === 'stars' ? { stars: [starred('sample', '7', 1, '1')] } : { repos: [row] };
+      tree = view.render({ ...props, ...data });
+      assert.equal(emptyState(tree), undefined);
+      assert.ok(nodes(tree).some(n => source === 'activity'
+        ? n.type === 'button' && text(n).includes('sample/activity')
+        : n.type === 'RepoCard' && n.props.item.title === 'sample'));
+      assert.equal(emptyState(view.render({ ...props, ...data, searchQuery: 'nothing matches' })).props.title, noMatch);
+      if (source === 'repos') {
+        assert.equal(emptyState(view.render({ ...props, ...data, activeTab: 'private' })).props.title, noMatch);
+      }
+
+      const withStatus = state => view.render({
+        ...props, connectionNotice: null, sourceStates: { ...props.sourceStates, [source]: state },
+      });
+      assert.equal(emptyState(withStatus('failed')).props.title, failed);
+      for (const uncertain of ['stale', 'partial']) {
+        tree = withStatus(uncertain);
+        assert.equal(emptyState(tree).props.title, unknown);
+        assert.equal(nodes(tree).some(n => n.props.className === 'wb-meta wb-source-status' && text(n) === status), false);
+      }
+      tree = withStatus('loading');
+      assert.equal(emptyState(tree), undefined);
+      assert.ok(nodes(tree).some(n => n.type === 'Skeleton'));
+    }
+  });
+}
+
+test('App preserves source-specific read results after aggregate failure, stale zero, and early repository payload', async () => {
+  const snapshots = [
+    { state: 'partial', repos: { items: [] }, stars: { items: [] }, activity: { featured: [], events: [] }, inboxError: '收件箱暂不可用' },
+    { state: 'stale', repos: null, stars: { items: [], stale: true }, activity: { featured: [], events: [], truncated: true }, inboxError: '收件箱暂不可用' },
+    { state: 'partial', repos: { items: [] }, stars: null, activity: null, inboxError: '收件箱暂不可用' },
+  ];
+  let request;
+  let repoListener;
+  const unsub = () => noop;
+  const app = component('App', {
+    loadDashboardData: async (_force, requestId) => {
+      request = requestId;
+      const snapshot = snapshots.shift();
+      return { summary: null, inbox: null, connectionNotice: null, dataError: snapshot.inboxError, ...snapshot };
+    },
+    onDashboardRepos: fn => { repoListener = fn; return noop; }, onState: unsub, onFocusSearch: unsub,
+    onToggleAppearance: unsub, requestState: noop, setRightHost: noop, getModelConfig: async () => null,
+  });
+  const currentProps = () => nodes(app.render()).find(n => n.type === 'WorkspacePane').props;
+  const states = () => ({ ...currentProps().sourceStates });
+  assert.deepEqual(states(), { repos: 'loading', stars: 'loading', activity: 'loading' });
+  await app.effects();
+  assert.deepEqual(states(), { repos: 'complete', stars: 'complete', activity: 'complete' });
+  assert.match(currentProps().dataError, /收件箱暂不可用/);
+  const refresh = () => nodes(app.render()).find(n => n.type === 'TopBar').props.onRefreshData();
+  await refresh();
+  assert.deepEqual(states(), { repos: 'failed', stars: 'stale', activity: 'partial' });
+  await refresh();
+  repoListener({ requestId: request - 1, data: { items: [], truncated: true } });
+  assert.deepEqual(states(), { repos: 'complete', stars: 'failed', activity: 'failed' });
+  repoListener({ requestId: request, data: { items: [], partial: true } });
+  assert.deepEqual(states(), { repos: 'partial', stars: 'failed', activity: 'failed' });
+});
+
+test('App reports failed patrol settings reads without exposing internal error content', async () => {
+  const unsub = () => noop;
+  const view = component('App', {
+    loadDashboardData: async () => ({ state: 'complete', repos: null, stars: null, activity: null, inbox: null }),
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop,
+    getModelConfig: async () => { throw new Error('internal settings details'); },
+  });
+  view.render(); await view.effects();
+  const toast = nodes(view.render()).find(n => n.type === 'Toast');
+  assert.equal(toast.props.type, 'error');
+  assert.equal(toast.props.body, '本地巡检设置无法读取；原文件未改动。');
+});
+
+test('partial star count and command remain explicit without being joined into prose', () => {
+  const tree = component('WorkspacePane').render(workspaceProps({
+    summary: { recentStarsCount: 60, starsTruncated: true }, activeTab: 'stars',
+    sourceStates: { repos: 'failed', stars: 'failed', activity: 'failed' },
+    connectionNotice: { title: '未找到 CLI', message: '请先安装', command: 'winget install --id GitHub.cli -e' },
+  }));
+  assert.match(text(tree), /60 \+/);
+  assert.match(text(tree), /近期星标（部分）/);
+  const empty = nodes(tree).find(n => n.type === 'EmptyState');
+  assert.equal(empty.props.description, '请先安装');
+  const command = nodes(empty.props.actions).find(n => n.type === 'code');
+  assert.equal(text(command), 'winget install --id GitHub.cli -e');
+});
+
+test('partial patrol state is visible even without a custom truncation warning', async () => {
+  const view = component('PatrolPane', { runPatrol: async () => ({
+    checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0,
+    truncated: true, returnedFindingsCount: 24, totalFindingsCount: 30,
+  }) });
+  const props = { onNotify: noop, onUpdateAutoPatrol: noop, onOpenUrl: noop, autoPatrolHours: 0 };
+  view.render(props); await view.effects();
+  const tree = view.render(props);
+  const banner = nodes(tree).find(n => n.type === 'Banner' && n.props.title === '巡检只取得部分结果');
+  assert.match(banner.props.description, /24.*30/);
+});
+
+test('patrol ignores older success and failure without clearing the current loading state', async () => {
+  const a = deferred(), b = deferred();
+  let calls = 0;
+  const notices = [];
+  const props = { onNotify: (...args) => notices.push(args), onUpdateAutoPatrol: noop, onOpenUrl: noop, autoPatrolHours: 0 };
+  const view = component('PatrolPane', { runPatrol: () => (++calls === 1 ? a : b).promise });
+  view.render(props); await view.effects();
+  const current = button(view.render(props), '立即巡检').props.onClick();
+  a.reject(new Error('old failure')); await tick();
+  let tree = view.render(props);
+  assert.equal(button(tree, '立即巡检').props.isLoading, true);
+  assert.deepEqual(notices, []);
+  b.resolve({ checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 });
+  await current;
+  tree = view.render(props);
+  assert.equal(button(tree, '立即巡检').props.isLoading, false);
+  assert.equal(nodes(tree).some(n => n.type === 'Banner' && n.props.title === '本次巡检失败'), false);
+});
+
+test('parts show unknown collection state and partial-source warning rather than implying not starred', async () => {
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop, hasActiveModel: false };
+  const view = component('PartsHunterPane', { huntParts: async () => ({
+    mode: 'rule', effectiveQuery: 'fixture', truncated: true, truncationWarning: '收藏清单仅取近期60项',
+    items: [{ fullName: 'fixture/part', alreadyStarred: null, starState: 'unknown', starsText: '1', description: '', language: '', url: 'https://example.invalid' }],
+  }) });
+  let tree = view.render(props);
+  await button(tree, 'Markdown 编辑器').props.onClick();
+  tree = view.render(props);
+  assert.match(text(tree), /收藏状态未完整核验/);
+  const banner = nodes(tree).find(n => n.type === 'Banner');
+  assert.equal(banner.props.description, '收藏清单仅取近期60项');
+});
+
+test('default and small typography retain the agreed minimums and narrow notices are not ellipsized', () => {
+  const css = readFileSync(new URL('../../renderer/src/styles/app.css', import.meta.url), 'utf8');
+  const scale = name => css.match(new RegExp('\\.wb-shell\\[data-font-scale="' + name + '"\\] \\{([^}]+)\\}'))?.[1];
+  for (const name of ['sm', 'md']) {
+    assert.match(scale(name), /--wb-size-kpi: 24px;/);
+    assert.match(scale(name), /--wb-size-title: 16px;/);
+    assert.match(scale(name), /--wb-size-desc: 14px;/);
+    assert.match(scale(name), /--wb-size-meta: 12px;/);
+  }
+  assert.match(css, /\.wb-scope-notice,[\s\S]*?white-space: normal;/);
+  assert.match(css, /\.wb-connection-command \{[^}]*white-space: nowrap;[^}]*word-break: normal;/);
+});

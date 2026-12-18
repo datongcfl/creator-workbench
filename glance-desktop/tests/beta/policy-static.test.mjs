@@ -9,7 +9,7 @@ test('fixed Beta policy disables writes, model and MCP', () => {
   assert.doesNotMatch(policy, /process\.env/);
   assert.match(source('write-guard.js'), /beta\.allowGitHubWrites && allowWrites === true/);
   const bridge = source('../glance-github/github-bridge.mjs');
-  assert.match(bridge, /if \(!beta\.allowGitHubWrites\)[\s\S]*?throw new WriteAuthorizationError/);
+  assert.match(bridge, /if \(!beta\.allowGitHubWrites\)[\s\S]*?new WriteAuthorizationError[\s\S]*?throw error/);
   assert.match(bridge, /const enforceSessionToken = true/);
 });
 test('all desktop IPC uses a trusted top-frame wrapper', () => {
@@ -18,7 +18,8 @@ test('all desktop IPC uses a trusted top-frame wrapper', () => {
   assert.equal((main.match(/ipcMain\.on\(/g) || []).length, 1);
   assert.match(main, /isTrustedRenderer\(event, mainWindow, RENDERER_INDEX\)/);
   assert.match(source('ipc-session.js'), /event\.senderFrame !== window\.webContents\.mainFrame/);
-  assert.match(source('ipc-session.js'), /url\.href === pathToFileURL\(rendererPath\)\.href/);
+  assert.match(source('ipc-session.js'), /fs\.realpathSync\.native\(fileURLToPath\(url\)\)/);
+  assert.match(source('ipc-session.js'), /actual === expected/);
 });
 test('standalone MCP exits before local record resolution', () => {
   const mcp = source('workbench-mcp.mjs');

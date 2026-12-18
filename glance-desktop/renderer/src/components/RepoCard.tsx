@@ -132,13 +132,30 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   };
 
   const handleOpenFolder = async (folderPath: string) => {
-    await window.workbenchAPI.openFolder(folderPath);
-    onNotify(`已打开本地目录：${folderPath}`);
+    try {
+      const error = await window.workbenchAPI.openFolder(folderPath);
+      if (error) { onNotify('无法打开本地目录：' + error, 'error'); return; }
+      onNotify('已打开本地目录：' + folderPath);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法打开本地目录', 'error');
+    }
   };
 
   const handleOpenVSCode = async (folderPath: string) => {
-    await window.workbenchAPI.openInVSCode(folderPath);
-    onNotify(`正在用 VS Code 打开 ${item.title}`);
+    try {
+      const opened = await window.workbenchAPI.openInVSCode(folderPath);
+      if (opened !== true) { onNotify('无法启动 VS Code，请确认 code 命令可用后重试。', 'error'); return; }
+      onNotify('已请求 VS Code 打开 ' + item.title);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '无法启动 VS Code', 'error');
+    }
+  };
+
+  const handleCardKeyDown = (e: React.KeyboardEvent) => {
+    // A card can contain inputs and buttons. Let their own keyboard behavior run.
+    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    onOpenUrl(item.url);
   };
 
   const currentStatus = meta?.status;
@@ -214,12 +231,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         onClick={() => onOpenUrl(item.url)}
         role="button"
         tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onOpenUrl(item.url);
-          }
-        }}
+        onKeyDown={handleCardKeyDown}
       >
         <div className="wb-compact-main">
           <div className="wb-repo-title-wrap">
@@ -382,12 +394,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
           onClick={() => onOpenUrl(item.url)}
           role="button"
           tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onOpenUrl(item.url);
-            }
-          }}
+          onKeyDown={handleCardKeyDown}
         >
           {cardContent}
         </div>
@@ -403,12 +410,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
       onClick={() => onOpenUrl(item.url)}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onOpenUrl(item.url);
-        }
-      }}
+      onKeyDown={handleCardKeyDown}
     >
       <Card padding={cardPadding} variant="default">
         {cardContent}

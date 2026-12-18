@@ -12,7 +12,8 @@
     "smoke": "electron . --smoke-test",
     "test:beta": "node --test tests/beta/*.test.mjs",
     "package:win": "node scripts/package-win.mjs",
-    "smoke:beta": "node scripts/smoke-beta.mjs"
+    "smoke:beta": "node scripts/smoke-beta.mjs",
+    "test": "node --test \"tests/**/*.test.mjs\""
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.27",

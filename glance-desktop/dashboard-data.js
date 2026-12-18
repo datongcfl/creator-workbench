@@ -9,10 +9,11 @@ const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const list = (v, item) => Array.isArray(v) && v.every(item);
 const stableId = (v) => typeof v === 'string' && /^[1-9]\d*$/.test(v);
 const repo = (v) => record(v) && stableId(v.id) && text(v.name) && text(v.url) && typeof v.isPrivate === 'boolean';
-const star = (v) => record(v) && stableId(v.id) && text(v.fullName) && text(v.url) && str(v.starsText);
+const star = (v) => record(v) && stableId(v.id) && text(v.fullName) && text(v.url) && str(v.starsText) && (!('stars' in v) || count(v.stars));
 const part = (v) => record(v) && text(v.fullName) && text(v.url) && str(v.starsText) &&
   count(v.stars) && str(v.updatedText) && str(v.licenseName) &&
-  ['safeLicense', 'activeRecently', 'alreadyStarred'].every((key) => typeof v[key] === 'boolean');
+  ['safeLicense', 'activeRecently'].every((key) => typeof v[key] === 'boolean') &&
+  (typeof v.alreadyStarred === 'boolean' || v.alreadyStarred === null);
 const normalizeCardText = (v) => ({
   ...v,
   description: str(v.description) ? v.description : '',
@@ -28,9 +29,16 @@ const valid = {
   activity: (v) => list(v.featured, repo) && list(v.events, event),
   parts: (v) => text(v.effectiveQuery) && list(v.items, part),
   inbox: (v) => count(v.totalCount) && count(v.prCount) && count(v.issueCount) && count(v.returnedCount) &&
-    list(v.items, inboxItem) && v.returnedCount === v.items.length && v.totalCount >= v.returnedCount && v.prCount + v.issueCount === v.returnedCount,
+    list(v.items, inboxItem) && v.returnedCount === v.items.length && v.totalCount >= v.returnedCount && v.prCount + v.issueCount === v.returnedCount &&
+    v.prCount === v.items.filter((item) => item.kind === 'pr').length && v.issueCount === v.items.filter((item) => item.kind === 'issue').length &&
+    (v.totalCount === v.returnedCount || v.truncated === true) &&
+    (!('prTotalCount' in v) || (count(v.prTotalCount) && v.prTotalCount >= v.prCount)) &&
+    (!('issueTotalCount' in v) || (count(v.issueTotalCount) && v.issueTotalCount >= v.issueCount)) &&
+    (!('prTotalCount' in v) || !('issueTotalCount' in v) || v.prTotalCount + v.issueTotalCount === v.totalCount),
   patrol: (v) => text(v.checkedAt) && Number.isFinite(Date.parse(v.checkedAt)) && count(v.totalRepos) &&
-    count(v.openPrs) && count(v.openIssues) && count(v.urgentCount) && list(v.findings, (f) => record(f) && text(f.id) && text(f.title)),
+    count(v.openPrs) && count(v.openIssues) && count(v.urgentCount) && list(v.findings, (f) => record(f) && text(f.id) && text(f.title)) &&
+    (!('returnedFindingsCount' in v) || (count(v.returnedFindingsCount) && v.returnedFindingsCount === v.findings.length)) &&
+    (!('totalFindingsCount' in v) || (count(v.totalFindingsCount) && v.totalFindingsCount >= v.findings.length && (v.totalFindingsCount === v.findings.length || v.truncated === true))),
 };
 const validMeta = (v) => ['stale', 'partial', 'truncated'].every((k) => !(k in v) || typeof v[k] === 'boolean') &&
   (!('fetchedAt' in v) || v.fetchedAt === null || (str(v.fetchedAt) && Number.isFinite(Date.parse(v.fetchedAt))));
@@ -110,7 +118,7 @@ async function loadDashboardData(read, forceRefresh = false, { deadlines = {}, o
     const counts = repos ? { totalRepos: repos.length, publicCount: repos.filter((r) => !r.isPrivate).length,
       privateCount: repos.filter((r) => r.isPrivate).length, latestUpdate: repos[0]?.updatedText || '未知',
       fetchedAt: out.repos.fetchedAt, stale: out.repos.stale } : {};
-    out.summary = { ...out.summary, ...counts, recentStarsCount: out.stars?.count ?? null };
+    out.summary = { ...out.summary, ...counts, recentStarsCount: out.stars?.count ?? null, starsTruncated: Boolean(out.stars?.truncated) };
   }
   out.dataError = errors.join('；') || null;
   const failed = results.filter(([, r]) => !r.ok).length;

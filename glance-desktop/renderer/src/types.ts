@@ -42,6 +42,7 @@ export interface SummaryData {
   publicCount: number;
   privateCount: number;
   recentStarsCount: number | null;
+  starsTruncated?: boolean;
   latestUpdate: string;
 }
 
@@ -61,6 +62,7 @@ export interface RepoItem {
 
 export interface StarItem {
   id: string;
+  stars?: number;
   fullName: string;
   description: string;
   language: string;
@@ -99,6 +101,7 @@ export interface WorkbenchState extends UiPrefs {
   owner: string;
   accountNotice?: FirstRunNotice | null;
   prefsReadError?: string | null;
+  backgroundError?: string | null;
   githubHome: string;
   rightHost?: 'github' | 'panel';
   url: string;
@@ -179,6 +182,8 @@ export interface PatrolReport {
   openIssues: number;
   urgentCount: number;
   findings: PatrolFinding[];
+  totalFindingsCount?: number;
+  returnedFindingsCount?: number;
   aiSummary?: string | null;
   providerName?: string;
   aiError?: string;
@@ -194,7 +199,8 @@ export interface PartCandidate {
   activeRecently: boolean;
   licenseName: string;
   safeLicense: boolean;
-  alreadyStarred: boolean;
+  alreadyStarred: boolean | null;
+  starState?: 'starred' | 'not-starred' | 'unknown';
   url: string;
   difficulty: '低' | '中' | '高';
   fitReason: string;
@@ -204,6 +210,8 @@ export interface PartsHuntResult {
   mode: 'rule' | 'ai';
   providerName?: string;
   effectiveQuery: string;
+  truncated?: boolean;
+  truncationWarning?: string | null;
   items: PartCandidate[];
 }
 
@@ -455,6 +463,7 @@ export interface AuditLogEntry {
 }
 
 export interface AuditLogResponse {
+  notice?: string;
   items: AuditLogEntry[];
   totalCount: number;
   readError: string | null;
@@ -465,6 +474,8 @@ export interface SourceMeta {
   stale?: boolean; staleError?: string | null; fetchedAt?: string;
   partial?: boolean; partialError?: string | null; truncated?: boolean; truncationWarning?: string | null;
 }
+export type DashboardSourceStatus = 'loading' | 'complete' | 'partial' | 'stale' | 'failed';
+export type DashboardSourceStates = Record<'repos' | 'stars' | 'activity', DashboardSourceStatus>;
 export interface FirstRunNotice { code: string; title: string; message: string; command?: string; }
 export interface DashboardDataResponse {
   refreshFailed: boolean; refreshError: string | null;

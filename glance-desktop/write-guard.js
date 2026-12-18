@@ -157,7 +157,7 @@ class WriteGateway {
 
     const auth = this.authorize(request);
     if (!auth.allowed) {
-      this.safeAppendAudit({
+      const auditError = this.safeAppendAudit({
         action: action || 'unknown',
         owner,
         repo,
@@ -170,7 +170,10 @@ class WriteGateway {
         error: auth.reason,
         detail: detail || '统一写入网关拦截',
       });
-      throw new WriteAuthorizationError(auth.reason);
+      const error = new WriteAuthorizationError(auth.reason);
+      error.auditRecorded = !auditError;
+      if (auditError) error.auditWarning = '本地审计日志写入失败';
+      throw error;
     }
 
     const gateRecordId = String(auth.gateRecordId || request?.gateRecordId || '');
@@ -178,7 +181,7 @@ class WriteGateway {
     try {
       res = await remoteExecutor(auth);
     } catch (err) {
-      this.safeAppendAudit({
+      const auditError = this.safeAppendAudit({
         action,
         owner,
         repo,
@@ -192,7 +195,9 @@ class WriteGateway {
         detail,
       });
       if (err && typeof err === 'object') {
-        err.audited = true;
+        err.audited = !auditError;
+        err.auditRecorded = !auditError;
+        if (auditError) err.auditWarning = '本地审计日志写入失败';
       }
       throw err;
     }

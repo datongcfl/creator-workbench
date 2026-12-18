@@ -14,4 +14,10 @@
 
 **旧审计记录不随备注迁移。** 在 **Beta 边界 → 旧审计记录 → 打开本地数据目录** 找到 `github-audit-log.jsonl`；先退出工作台，再复制到你自己的本地备份目录，用文本编辑器查看副本。不存在表示这个目录没有旧审计文件；不要把日志上传或当成当前账号的记录。
 
-[Windows 便携包：校验、安装、升级、卸载及构建方法](docs/BETA-WINDOWS.md)。候选未发布，Windows 实机尚未验收。
+[Windows 便携包：校验、安装、升级、卸载及构建方法](docs/BETA-WINDOWS.md)。候选未发布，当前修复候选的 Windows 真实测试账号验收尚未完成。
+
+开发检查入口：在 `glance-desktop` 运行 `npm test`（所有当前测试文件）、`npm run typecheck`、`npm run build:renderer`。`npm run test:beta` 仅为 Beta 子集，不能称为全量通过。旧版测试契约的调整和保留说明见 [修复对账](docs/BETA-REVIEW-FOLLOWUP.md)。
+
+## 归档资料，不是当前产品入口
+
+`prototypes/` 的三套图稿及根 HTML 预览使用模拟数据；在线、复制、打开目录、批准等演示按钮不能作为真实能力或账号状态证据。`glance-github/` 的旧 Compose、Glance 配置和 CMD 只保留历史参考，不支持用于启动当前 Beta。不要执行旧启动器来代替 Windows 包验收。前端仍使用既定 Astryx 双栏，不新增创作、模型或 MCP 产品板块。

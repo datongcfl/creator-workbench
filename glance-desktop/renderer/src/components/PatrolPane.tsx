@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -37,13 +37,16 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [deepLoading, setDeepLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [creatingId, setCreatingId] = useState<string | null>(null);
+  const patrolRequest = useRef(0);
 
   const runPatrol = useCallback(async (deep = false) => {
+    const requestId = ++patrolRequest.current;
     if (deep) setDeepLoading(true);
     else setLoading(true);
     setError(null);
     try {
       const res = await window.workbenchAPI.runPatrol(deep);
+      if (requestId !== patrolRequest.current) return;
       setReport(res);
       if (res.stale) {
         onNotify('GitHub 回源失败，当前展示为历史缓存', 'error');
@@ -53,16 +56,20 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         onNotify(res.aiError, 'error');
       }
     } catch (err) {
+      if (requestId !== patrolRequest.current) return;
       setError(err instanceof Error ? err.message : '仓库巡检失败');
       onNotify(err instanceof Error ? err.message : '仓库巡检失败', 'error');
     } finally {
-      setLoading(false);
-      setDeepLoading(false);
+      if (requestId === patrolRequest.current) {
+        setLoading(false);
+        setDeepLoading(false);
+      }
     }
   }, [onNotify]);
 
   useEffect(() => {
     runPatrol(false);
+    return () => { patrolRequest.current++; };
   }, [runPatrol]);
 
   const handleCreateIssue = async (finding: PatrolFinding) => {
@@ -94,7 +101,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       {error && <Banner status="error" title="本次巡检失败" description={error} />}
       <div className="wb-pane-head">
         <div>
-          <Heading level={5}>仓库定期巡检</Heading>
+          <Heading level={5} className="wb-section-heading">仓库定期巡检</Heading>
           <span className="wb-meta">
             {report
               ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleString('zh-CN')}`
@@ -129,7 +136,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         size="sm"
         layout="fill"
       >
-        <SegmentedControlItem value="0" label="仅手动" />
+        <SegmentedControlItem value="0" label="不定时（打开页扫描）" />
         <SegmentedControlItem value="24" label="每天自动" />
         <SegmentedControlItem value="168" label="每周自动" />
       </SegmentedControl>
@@ -163,11 +170,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         />
       )}
 
-      {report?.truncated && report.truncationWarning && (
+      {report?.truncated && (
         <Banner
           status="warning"
-          title="仓库或收件箱已分页截断"
-          description={report.truncationWarning}
+          title="巡检只取得部分结果"
+          description={report.truncationWarning || `已显示 ${report.returnedFindingsCount ?? report.findings.length} 条提示，总计 ${report.totalFindingsCount ?? '未确认'}；不能据此判断全库状态。`}
         />
       )}
 

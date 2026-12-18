@@ -8,6 +8,11 @@ const { readJson, writeJson } = require('./guarded-json');
 const { validModels } = require('./storage-schema');
 const { decodeBridgeResponse, validateBridgePayload, withDeadline } = require('./dashboard-data');
 
+const validUsage = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
+  typeof value.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.date) &&
+  Number.isSafeInteger(value.calls) && value.calls >= 0 &&
+  (value.lastPatrolAt == null || typeof value.lastPatrolAt === 'string' && Number.isFinite(Date.parse(value.lastPatrolAt))));
+
 const PROVIDER_PRESETS = {
   deepseek: {
     label: 'DeepSeek',
@@ -198,26 +203,14 @@ class AgentEngine {
 
   readUsage() {
     const today = todayStr();
-    try {
-      const raw = fs.readFileSync(this.usagePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed.date === today) {
-        return {
-          date: today,
-          calls: Number(parsed.calls) || 0,
-          lastPatrolAt: parsed.lastPatrolAt || null,
-        };
-      }
-      return { date: today, calls: 0, lastPatrolAt: parsed.lastPatrolAt || null };
-    } catch {
-      return { date: today, calls: 0, lastPatrolAt: null };
-    }
+    const parsed = readJson(this.usagePath, { date: today, calls: 0, lastPatrolAt: null }, validUsage);
+    return { ...parsed, date: today, calls: parsed.date === today ? parsed.calls : 0 };
   }
 
   writeUsage(usage) {
+    const previous = readJson(this.usagePath, {}, (value) => Object.keys(value).length === 0 || validUsage(value));
+    writeJson(this.usagePath, { ...previous, ...usage }, validUsage);
     this._usageCache = usage;
-    fs.mkdirSync(this.userDataDir, { recursive: true });
-    fs.writeFileSync(this.usagePath, JSON.stringify(usage, null, 2), 'utf8');
   }
 
   incrementUsage() {
@@ -259,7 +252,10 @@ class AgentEngine {
 
   getPublicModelConfig() {
     const cfg = this.readModelsConfig();
-    const usage = this.readUsage();
+    let usage;
+    let usageError = null;
+    try { usage = this.readUsage(); }
+    catch (err) { usage = { calls: 0, lastPatrolAt: null }; usageError = err.message; }
     return {
       activeId: beta.allowModels ? cfg.activeId : null,
       dailyLimit: cfg.dailyLimit,
@@ -267,7 +263,7 @@ class AgentEngine {
       callsToday: usage.calls,
       lastPatrolAt: usage.lastPatrolAt,
       storagePath: this.modelsPath,
-      readError: this.lastModelsReadError,
+      readError: [this.lastModelsReadError, usageError].filter(Boolean).join('; ') || null,
       presets: PROVIDER_PRESETS,
       providers: cfg.providers.map((p) => ({
         id: p.id,
@@ -845,7 +841,8 @@ class AgentEngine {
       fitReason: `${item.starsText} 星 · ${item.licenseName}${item.activeRecently ? ' · 近一年持续维护' : ' · 更新较早'}。`,
     });
 
-    return { mode: 'rule', effectiveQuery: searchResult.effectiveQuery, items: searchResult.items.map(enrichRule) };
+    return { mode: 'rule', effectiveQuery: searchResult.effectiveQuery, items: searchResult.items.map(enrichRule),
+      ...('truncated' in searchResult ? { truncated: searchResult.truncated, truncationWarning: searchResult.truncationWarning } : {}) };
   }
 
   // MCP Server Vault & Two-Way Bridge

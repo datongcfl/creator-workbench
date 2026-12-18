@@ -82,3 +82,24 @@ test('explicit field clears preserve other fields; invalid patches leave file an
     assert.deepEqual(fs.readFileSync(file + '.bak'), backup);
   }
 });
+
+test('explicit recovery atomically adds selected rows, never replaces existing rows or their backups', async (t) => {
+  const { commitLegacyRepoMeta } = await import('../../account-repo-meta.js');
+  const dir = fixture(t);
+  saveAccountRepoMeta(dir, '11', 'repo:102', { note: 'new and independent' });
+  const file = path.join(dir, 'repo-meta-accounts', '11.json');
+  fs.writeFileSync(file + '.bak', 'previous backup bytes');
+  const before = fs.readFileSync(file);
+  assert.throws(() => commitLegacyRepoMeta(dir, '11', [
+    { repoKey: 'repo:202', fields: { note: 'first selected row' } },
+    { repoKey: 'repo:102', fields: { note: 'must not replace' } },
+  ]), /已有|冲突/);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.equal(fs.readdirSync(path.dirname(file)).length, 2);
+  assert.deepEqual(commitLegacyRepoMeta(dir, '11', [{ repoKey: 'repo:202', fields: { note: 'confirmed', pinned: true } }]), {
+    'repo:102': { note: 'new and independent' }, 'repo:202': { note: 'confirmed', pinned: true },
+  });
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), 'previous backup bytes');
+  const backup = fs.readdirSync(path.dirname(file)).find(name => /^11\.json\.recovery-.+\.bak$/.test(name));
+  assert.deepEqual(fs.readFileSync(path.join(path.dirname(file), backup)), before);
+});

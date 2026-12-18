@@ -85,6 +85,13 @@ export interface RepoLocalMeta {
 export type RepoMetaMap = Record<string, RepoLocalMeta>;
 export type RepoMetaPatch = { [K in keyof RepoLocalMeta]?: RepoLocalMeta[K] | null };
 export type RepoMetaPhase = 'idle' | 'loading' | 'ready' | 'failed';
+export type LegacyRepoClaim = { legacyKey: string; repoKey: string };
+export type LegacyRepoPreview = {
+  owner: string;
+  revision: string;
+  candidates: Array<LegacyRepoClaim & { repoName: string; fields: RepoLocalMeta }>;
+  skipped: Array<{ legacyKey: string; reason: 'invalid' | 'unmatched' | 'ambiguous' | 'conflict' }>;
+};
 
 export interface WorkbenchState extends UiPrefs {
   mode: ViewMode;
@@ -492,6 +499,9 @@ export interface WorkbenchAPI {
   onFocusSearch: (callback: () => void) => () => void;
   onToggleAppearance: (callback: () => void) => () => void;
   getRepoMeta: () => Promise<RepoMetaMap>;
+  previewLegacyRepoMeta: () => Promise<LegacyRepoPreview>;
+  confirmLegacyRepoMeta: (revision: string, claim: LegacyRepoClaim) => Promise<RepoMetaMap>;
+  showLocalDataFolder: () => Promise<string>;
   saveRepoMeta: (repoKey: string, meta: RepoMetaPatch) => Promise<RepoMetaMap>;
   pickFolder: (defaultPath?: string) => Promise<string | null>;
   openFolder: (folderPath: string) => Promise<string>;

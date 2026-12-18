@@ -31,6 +31,9 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     return () => ipcRenderer.removeListener('workbench:toggle-appearance', listener);
   },
   getRepoMeta: () => ipcRenderer.invoke('workbench:get-repo-meta'),
+  previewLegacyRepoMeta: () => ipcRenderer.invoke('workbench:preview-legacy-repo-meta'),
+  confirmLegacyRepoMeta: (revision, claim) => ipcRenderer.invoke('workbench:confirm-legacy-repo-meta', revision, claim),
+  showLocalDataFolder: () => ipcRenderer.invoke('workbench:show-local-data-folder'),
   saveRepoMeta: (repoKey, meta) => ipcRenderer.invoke('workbench:save-repo-meta', repoKey, meta),
   pickFolder: (defaultPath) => ipcRenderer.invoke('workbench:pick-folder', defaultPath),
   openFolder: (folderPath) => ipcRenderer.invoke('workbench:open-folder', folderPath),

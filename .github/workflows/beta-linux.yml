@@ -1,0 +1,30 @@
+name: Read-only Beta Linux checks
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [fix/read-only-beta-recovered, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: glance-desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: glance-desktop/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run test:beta
+      - run: npm run typecheck
+      - run: npm run build:renderer

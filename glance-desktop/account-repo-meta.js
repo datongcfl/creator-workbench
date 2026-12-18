@@ -10,7 +10,7 @@ function accountFile(userDataDir, accountId) {
   const id = typeof accountId === 'string' ? accountId :
     Number.isSafeInteger(accountId) && accountId > 0 ? String(accountId) : '';
   if (!/^[1-9][0-9]*$/.test(id)) throw new Error('未验证 GitHub 账号 ID，无法读取或保存仓库备注');
-  // Never open or migrate the legacy anonymous repo-meta.json.
+  // Normal reads and saves never open the anonymous legacy file.
   return path.join(userDataDir, 'repo-meta-accounts', id + '.json');
 }
 
@@ -42,4 +42,18 @@ function saveAccountRepoMeta(userDataDir, accountId, repoKey, nextMeta) {
   return map;
 }
 
-module.exports = { readAccountRepoMeta, saveAccountRepoMeta };
+
+function commitLegacyRepoMeta(userDataDir, accountId, rows) {
+  const file = accountFile(userDataDir, accountId);
+  const map = readJson(file, {}, validAccountMeta);
+  if (!Array.isArray(rows) || !rows.length) throw new Error('未选择任何旧备注');
+  for (const { repoKey, fields } of rows) {
+    if (typeof repoKey !== 'string' || !stableRepoKey.test(repoKey) || !isRecord(fields)) throw new Error('恢复选择无效');
+    if (Object.hasOwn(map, repoKey)) throw new Error('当前仓库已有本地资料，未恢复任何条目');
+    map[repoKey] = fields;
+  }
+  writeJson(file, map, validAccountMeta, { preserveBackup: true });
+  return map;
+}
+
+module.exports = { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta };

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -180,7 +180,7 @@ export function createBridge(options = {}) {
         : '';
   const dualGateEngine =
     options.dualGateEngine || (userDataDir ? new DualGateEngine(userDataDir, null) : null);
-  const auditLog = options.auditLog || (userDataDir ? new AuditLog(userDataDir) : null);
+  const auditLog = options.auditLog || (userDataDir ? new AuditLog(join(userDataDir, 'audit-beta-safety')) : null);
   const effectiveToken =
     options.sessionToken !== undefined
       ? options.sessionToken
@@ -356,66 +356,66 @@ export function createBridge(options = {}) {
     return res.data;
   }
 
-  async function loadAllReposMeta({ forceRefresh = false } = {}) {
-    await resolveOwner();
-    return getCachedWithMeta(
-      'repos',
-      async () => {
-        const raw = [];
-        let truncated = false;
-        for (let page = 1; page <= reposMaxPages; page += 1) {
-          const pageItems = await runGhJson([
-            'api',
-            `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=${reposPageSize}&page=${page}`,
-          ]);
-          if (!Array.isArray(pageItems)) throw new Error('GitHub 仓库列表格式错误');
-          if (account.current) {
-            if (pageItems.some((row) => !canonicalId(row?.owner?.id) || !canonicalId(row?.id))) throw new GhReadError('GH_UNAVAILABLE');
-            if (pageItems.some((row) => canonicalId(row.owner.id) !== account.current.id)) account.stop();
-          }
-          const list = pageItems;
-          raw.push(...list);
-          if (list.length < reposPageSize) {
-            break;
-          }
-          if (page === reposMaxPages) {
-            truncated = true;
-          }
-        }
+  async function fetchOwnedRepos() {
+    const raw = [];
+    let truncated = false;
+    for (let page = 1; page <= reposMaxPages; page += 1) {
+      const pageItems = await runGhJson([
+        'api',
+        `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=${reposPageSize}&page=${page}`,
+      ]);
+      if (!Array.isArray(pageItems)) throw new Error('GitHub 仓库列表格式错误');
+      if (account.current) {
+        if (pageItems.some((row) => !canonicalId(row?.owner?.id) || !canonicalId(row?.id))) throw new GhReadError('GH_UNAVAILABLE');
+        if (pageItems.some((row) => canonicalId(row.owner.id) !== account.current.id)) account.stop();
+      }
+      const list = pageItems;
+      raw.push(...list);
+      if (list.length < reposPageSize) {
+        break;
+      }
+      if (page === reposMaxPages) {
+        truncated = true;
+      }
+    }
 
-        const items = raw
-          .sort((a, b) => new Date(b.updated_at || b.updatedAt) - new Date(a.updated_at || a.updatedAt))
-          .map((r) => {
-            const updatedAt = r.updated_at || r.updatedAt || '';
-            const stars = Number(r.stargazers_count ?? r.stargazerCount) || 0;
-            const isPrivate = Boolean(r.private ?? r.isPrivate);
-            return {
-              id: canonicalId(r.id),
-              name: r.name,
-              description: r.description || '暂无简介',
-              isPrivate,
-              visibilityLabel: isPrivate ? '私有' : '公开',
-              language: r.language || r.primaryLanguage?.name || '文档',
-              stars,
-              starsText: formatCount(stars),
-              updatedText: formatRelativeZh(updatedAt),
-              updatedDate: updatedAt.slice(0, 10),
-              updatedAt,
-              url: r.html_url || r.url,
-            };
-          });
-
+    const items = raw
+      .sort((a, b) => new Date(b.updated_at || b.updatedAt) - new Date(a.updated_at || a.updatedAt))
+      .map((r) => {
+        const updatedAt = r.updated_at || r.updatedAt || '';
+        const stars = Number(r.stargazers_count ?? r.stargazerCount) || 0;
+        const isPrivate = Boolean(r.private ?? r.isPrivate);
         return {
-          items,
-          totalCount: items.length,
-          truncated,
-          truncationWarning: truncated
-            ? `仓库列表已达分页上限（前 ${items.length} 个），更多仓库未加载`
-            : null,
+          id: canonicalId(r.id),
+          name: r.name,
+          description: r.description || '暂无简介',
+          isPrivate,
+          visibilityLabel: isPrivate ? '私有' : '公开',
+          language: r.language || r.primaryLanguage?.name || '文档',
+          stars,
+          starsText: formatCount(stars),
+          updatedText: formatRelativeZh(updatedAt),
+          updatedDate: updatedAt.slice(0, 10),
+          updatedAt,
+          url: r.html_url || r.url,
         };
-      },
-      { forceRefresh },
-    );
+      });
+
+    return {
+      items,
+      totalCount: items.length,
+      truncated,
+      truncationWarning: truncated
+        ? `仓库列表已达分页上限（前 ${items.length} 个），更多仓库未加载`
+        : null,
+    };
+  }
+
+  async function loadAllReposMeta({ forceRefresh = false, freshOnly = false } = {}) {
+    await resolveOwner();
+    // A recovery candidate must be based on an independent, current owner-only response.
+    if (freshOnly) return { data: await fetchOwnedRepos() };
+    return getCachedWithMeta('repos', fetchOwnedRepos, { forceRefresh });
   }
 
   async function loadAllRepos(opts) {
@@ -1207,6 +1207,7 @@ export function createBridge(options = {}) {
   return {
     cache,
     withAccountRead,
+    verifyAccount: account.verify,
     recordWriteAudit,
     resolveOwner,
     loadAllReposMeta,
@@ -1324,6 +1325,10 @@ export function startBridgeServer(
       const dispatch = async (identity) => {
         if (reqUrl.pathname === '/api/whoami') {
           payload = { owner: identity.login, accountId: identity.id };
+        } else if (reqUrl.pathname === '/api/recovery-owned-repos' && req.method === 'GET') {
+          const { data } = await bridge.loadAllReposMeta({ freshOnly: true });
+          payload = { owner: identity.login, accountId: identity.id, truncated: data.truncated,
+            items: data.items.map(({ id, name }) => ({ id, name })) };
         } else if (reqUrl.pathname === '/api/summary') {
           payload = await bridge.loadSummary({ includeStars: reqUrl.searchParams.get('includeStars') !== '0' });
         } else if (reqUrl.pathname === '/api/repos') {
@@ -1402,9 +1407,12 @@ export function startBridgeServer(
         }
         return true;
       };
-      const accountReadRoutes = new Set(['/api/whoami', '/api/summary', '/api/repos', '/api/stars', '/api/activity',
+      const accountReadRoutes = new Set(['/api/recovery-owned-repos', '/api/summary', '/api/repos', '/api/stars', '/api/activity',
         '/api/refresh', '/api/inbox', '/api/inbox/detail', '/api/patrol', '/api/parts/search', '/api/repo/context']);
-      const sent = await (accountReadRoutes.has(reqUrl.pathname) ? bridge.withAccountRead(dispatch) : dispatch());
+      // whoami does no additional work or data read beyond this single identity check.
+      const sent = reqUrl.pathname === '/api/whoami'
+        ? await dispatch(await bridge.verifyAccount())
+        : await (accountReadRoutes.has(reqUrl.pathname) ? bridge.withAccountRead(dispatch) : dispatch());
       if (!sent) return;
 
       res.writeHead(statusCode, {

@@ -6,6 +6,7 @@ import { Toast } from '@astryxdesign/core/Toast';
 import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
 import { InboxPane } from './components/InboxPane';
+import { LegacyRepoRecovery } from './components/LegacyRepoRecovery';
 import { PartsHunterPane } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
 import { firstSyncState } from './first-sync-state.mjs';
@@ -17,6 +18,7 @@ import type {
   FilterTab,
   FirstRunNotice,
   LeftSection,
+  LegacyRepoClaim,
   ModelConfigPublic,
   RepoItem,
   RepoMetaPatch,
@@ -89,6 +91,7 @@ export const App: React.FC = () => {
   const dashboardSeq = useRef(0);
   const accountStopped = useRef(false);
   const repoMetaPhaseRef = useRef<RepoMetaPhase>('idle');
+  const repoMetaLoadSeq = useRef(0);
   const repoMetaSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const warnedPrefs = useRef<string | null>(null);
 
@@ -224,16 +227,17 @@ export const App: React.FC = () => {
   const loadRepoMeta = useCallback(async (retry = false) => {
     const phase = repoMetaPhaseRef.current;
     if (accountStopped.current || (phase !== 'idle' && !(retry && phase === 'failed'))) return;
+    const request = ++repoMetaLoadSeq.current;
     repoMetaPhaseRef.current = 'loading';
     setRepoMetaPhase('loading'); setRepoMetaError(null);
     try {
       const map = await window.workbenchAPI.getRepoMeta();
-      if (accountStopped.current) return;
+      if (accountStopped.current || request !== repoMetaLoadSeq.current) return;
       setRepoMeta(map);
       repoMetaPhaseRef.current = 'ready';
       setRepoMetaPhase('ready');
     } catch (err) {
-      if (accountStopped.current) return;
+      if (accountStopped.current || request !== repoMetaLoadSeq.current) return;
       repoMetaPhaseRef.current = 'failed';
       setRepoMetaPhase('failed');
       setRepoMetaError(err instanceof Error ? err.message : '仓库备注读取失败');
@@ -264,6 +268,19 @@ export const App: React.FC = () => {
     repoMetaSaveQueue.current = task.catch(() => {});
     return task;
   }, [showToast]);
+
+  const handleConfirmLegacy = useCallback((revision: string, claim: LegacyRepoClaim) => {
+    const task = repoMetaSaveQueue.current.then(async () => {
+      if (accountStopped.current) throw new Error('CLI 账号已变化，未恢复旧备注');
+      const updated = await window.workbenchAPI.confirmLegacyRepoMeta(revision, claim);
+      if (accountStopped.current) return;
+      repoMetaLoadSeq.current++;
+      repoMetaPhaseRef.current = 'ready';
+      setRepoMeta(updated); setRepoMetaPhase('ready'); setRepoMetaError(null);
+    });
+    repoMetaSaveQueue.current = task.catch(() => {});
+    return task;
+  }, []);
 
   const handleUpdatePrefs = useCallback((patch: Partial<UiPrefs>) => {
     window.workbenchAPI.updatePrefs(patch);
@@ -380,9 +397,10 @@ export const App: React.FC = () => {
       </div>
     );
     if (leftSection === 'models' || leftSection === 'gate') return (
-      <div className="wb-pane" data-testid="beta-policy-readonly">
+      <div className="wb-pane wb-beta-policy" data-testid="beta-policy-readonly">
         <Banner status="info" title="只读 Beta" description="左侧只读工作台同步 CLI 账号个人名下的仓库，不含组织协作库。GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭。右侧 GitHub 官方网页独立登录，手动网页操作由你本人完成，不是工作台代写。" />
         {modelConfig?.readError && <Banner status="error" title="模型配置读取失败，原文件未改动" description={modelConfig.readError} />}
+        <LegacyRepoRecovery onConfirm={handleConfirmLegacy} />
       </div>
     );
     if (leftSection === 'inbox') {

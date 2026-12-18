@@ -45,6 +45,13 @@ function createAccountSession(readIdentity, onStop) {
     if (failure) throw failure;
     return result;
   }
-  return { get current() { return pinned; }, assertActive, stop, initial, read };
+  return { get current() { return pinned; }, assertActive, stop, initial, verify, read };
 }
-module.exports = { canonicalId, createAccountSession };
+async function pickFolderForAccount(check, showDialog) {
+  const before = await check();
+  const result = await showDialog();
+  if (!result || result.canceled || !result.filePaths.length) return null;
+  if (await check() !== before) throw new GhReadError('GH_ACCOUNT_CHANGED');
+  return result.filePaths[0];
+}
+module.exports = { canonicalId, createAccountSession, pickFolderForAccount };

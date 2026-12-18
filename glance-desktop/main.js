@@ -8,8 +8,9 @@ const { DualGateEngine } = require('./dual-gate-engine');
 const { AuditLog } = require('./audit-log');
 const { WriteGateway } = require('./write-guard');
 const beta = require('./beta-policy');
-const { canonicalId } = require('./account-session');
-const { readAccountRepoMeta, saveAccountRepoMeta } = require('./account-repo-meta');
+const { canonicalId, pickFolderForAccount } = require('./account-session');
+const { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta } = require('./account-repo-meta');
+const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
 const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
 const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./bridge-startup');
@@ -23,6 +24,7 @@ const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 let currentOwner = '';
 let accountStopped = false;
 let repoMetaReadyAccountId = null;
+let legacyRecoveryPreview = null;
 let githubHome = 'https://github.com';
 
 const TOP_BAR_HEIGHT = 48;
@@ -224,6 +226,7 @@ function stopForAccountChange() {
   if (accountStopped) return;
   accountStopped = true;
   repoMetaReadyAccountId = null;
+  legacyRecoveryPreview = null;
   currentOwner = '';
   githubHome = 'https://github.com';
   if (patrolTimer) clearInterval(patrolTimer);
@@ -255,6 +258,19 @@ async function checkedAccountId() {
   if (accountStopped || !id) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
   updateBridgeOwner(session.owner);
   return id;
+}
+
+async function readLegacyRecoveryInputs() {
+  const scope = await bridgeJson('/api/recovery-owned-repos');
+  const accountId = canonicalId(scope?.accountId);
+  if (accountStopped || !accountId || typeof scope?.owner !== 'string' || !/^[A-Za-z0-9-]+$/.test(scope.owner) ||
+      scope.truncated !== false || !Array.isArray(scope.items)) {
+    throw new Error('无法确认完整的个人仓库列表，未读取或恢复旧备注。请稍后重试预览。');
+  }
+  requireTrustedPersonalRepos(scope.items);
+  const dir = app.getPath('userData');
+  return { dir, accountId, owner: scope.owner, repos: scope.items, legacy: readLegacyRepoMeta(dir),
+    current: readAccountRepoMeta(dir, accountId) };
 }
 
 function isGitHubUrl(rawUrl) {
@@ -680,18 +696,34 @@ function registerIpc() {
     }
   });
 
-  handle('workbench:pick-folder', async (_ev, defaultPath) => {
-    await checkedAccountId();
+  handle('workbench:preview-legacy-repo-meta', async () => {
+    legacyRecoveryPreview = null;
+    const inputs = await readLegacyRecoveryInputs();
+    const preview = previewLegacyRepoMeta(inputs);
+    legacyRecoveryPreview = { revision: preview.revision, accountId: inputs.accountId };
+    return { ...preview, owner: inputs.owner };
+  });
+  handle('workbench:confirm-legacy-repo-meta', async (_ev, revision, claim) => {
+    const preview = legacyRecoveryPreview;
+    legacyRecoveryPreview = null;
+    if (!preview || revision !== preview.revision) throw new Error('请重新查看预览后确认');
+    const inputs = await readLegacyRecoveryInputs();
+    if (accountStopped || preview.accountId !== inputs.accountId) throw new Error('CLI 账号无法确认，未恢复旧备注');
+    const rows = planLegacyRepoMeta({ ...inputs, revision, claims: [claim] });
+    const map = commitLegacyRepoMeta(inputs.dir, inputs.accountId, rows);
+    repoMetaReadyAccountId = inputs.accountId;
+    return map;
+  });
+  handle('workbench:show-local-data-folder', () => shell.openPath(app.getPath('userData')));
+
+  handle('workbench:pick-folder', (_ev, defaultPath) => pickFolderForAccount(checkedAccountId, () => {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
-    const res = await dialog.showOpenDialog(mainWindow, {
+    return dialog.showOpenDialog(mainWindow, {
       title: '选择本地项目文件夹',
       defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : app.getPath('home'),
       properties: ['openDirectory'],
     });
-    if (res.canceled || res.filePaths.length === 0) return null;
-    await checkedAccountId();
-    return res.filePaths[0];
-  });
+  }));
 
   handle('workbench:open-folder', async (_ev, folderPath) => {
     await checkedAccountId();
@@ -1291,7 +1323,7 @@ app.whenReady().then(async () => {
   }
   agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
   dualGateEngine = new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
-  auditLog = new AuditLog(userDataDir);
+  auditLog = new AuditLog(path.join(userDataDir, 'audit-beta-safety'));
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();

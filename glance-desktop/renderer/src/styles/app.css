@@ -906,6 +906,14 @@ body,
   overflow: hidden;
 }
 
+.wb-beta-policy {
+  overflow-y: auto;
+}
+
+.wb-beta-policy > * {
+  flex-shrink: 0;
+}
+
 .wb-pane-head {
   display: flex;
   align-items: center;

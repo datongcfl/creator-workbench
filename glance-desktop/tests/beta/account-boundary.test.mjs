@@ -81,3 +81,14 @@ test('an unattended refresh notifies its host only once when it discovers a chan
   assert.equal(bridge.cache.size, 0);
   assert.equal(notices, 1);
 });
+
+test('old-note matching re-reads the personal scope without trusting or replacing dashboard cache', async () => {
+  const { bridge, setResult } = fixture();
+  assert.equal((await bridge.withAccountRead(() => bridge.loadAllReposMeta())).data.items[0].id, '701');
+  setResult(() => [repo(A, 702)]);
+  const fresh = await bridge.withAccountRead(() => bridge.loadAllReposMeta({ freshOnly: true }));
+  assert.equal(fresh.data.items[0].id, '702');
+  assert.equal((await bridge.withAccountRead(() => bridge.loadAllReposMeta())).data.items[0].id, '701');
+  setResult(() => { throw new Error('Synthetic personal repositories unavailable'); });
+  await assert.rejects(bridge.withAccountRead(() => bridge.loadAllReposMeta({ freshOnly: true })), /Synthetic personal/);
+});

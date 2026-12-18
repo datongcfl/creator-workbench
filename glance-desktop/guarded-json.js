@@ -29,17 +29,26 @@ function readJson(file, fallback, validate = isRecord) {
   if (!valid) throw new StorageReadError(file, 'shape');
   return value;
 }
-function writeJson(file, value, validate = isRecord) {
+function writeJson(file, value, validate = isRecord, { preserveBackup = false } = {}) {
   readJson(file, null, validate);
   if (!validate(value)) throw new Error('拒绝保存无效配置');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temp = `${file}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const temp = `${file}.${nonce}.tmp`;
+  const backup = preserveBackup ? `${file}.recovery-${nonce}.bak` : `${file}.bak`;
+  let newBackup = false;
   try {
     const fd = fs.openSync(temp, 'wx', 0o600);
     try { fs.writeFileSync(fd, JSON.stringify(value, null, 2), 'utf8'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
-    if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`);
+    if (fs.existsSync(file)) {
+      fs.copyFileSync(file, backup, preserveBackup ? fs.constants.COPYFILE_EXCL : 0);
+      newBackup = preserveBackup;
+    }
     fs.renameSync(temp, file);
+  } catch (err) {
+    if (newBackup) fs.rmSync(backup, { force: true });
+    throw err;
   } finally {
     if (fs.existsSync(temp)) fs.unlinkSync(temp);
   }

@@ -27,7 +27,7 @@ npm run test:beta
 npm run package:win -- "$env:TEMP\workbench-beta-output"
 ```
 
-用未存在的输出目录。需要能下载锁定的 npm 依赖和 Electron。脚本重新构建前端，打包 ZIP 并写入带完整提交号和 SHA-256 的清单。CI 暂存候选，不创建 GitHub Release，也不签名。PR 的构建可能来自合并验证提交，认包以清单 SHA 为准。
+用未存在的输出目录。需要能下载锁定的 npm 依赖和 Electron。脚本重新构建前端，打包 ZIP 并写入带完整提交号和 SHA-256 的清单。Linux CI 在 Beta 候选、master 和目标为 master 的 PR 运行测试、类型检查和前端构建，不打包或上传工件。Windows 工作流仅保留手动入口，暂停运行；不会因 push、PR 或合并而运行。若将来主动开始构建，认包以清单 SHA 为准。
 
 ## 发布前验收
 
@@ -37,4 +37,4 @@ npm run package:win -- "$env:TEMP\workbench-beta-output"
 
 ## 本地只读 Beta 烟测（开发验收）
 
-在源码目录 `glance-desktop` 运行 `npm ci`、`npm run build:renderer`、`npm run smoke:beta`。需要 Electron 可用。没有显示服务的 Linux 环境可运行 `npm run smoke:beta -- --linux-headless`，仍使用 Electron，但不是 Windows 桌面验收。烟测以临时应用数据和合成 GitHub 响应启动，不依赖真实 gh 登录，不访问真实账号：首次离线提示 → 界面重试并显示合成的 CLI 未登录提示 → 再重试进入真正无仓库的状态 → 检查 Beta 只读边界。成功标记为 `BETA_SMOKE_PASSED`；未见标记或退出非零均不是通过。旧 `npm run smoke` 为历史全功能测试，不是此 Beta 的验收入口。源码烟测不替代 Windows 便携包实机验收。
+在源码目录 `glance-desktop` 运行 `npm ci`、`npm run build:renderer`、`npm run smoke:beta`。需要 Electron 可用。没有显示服务的 Linux 环境可运行 `npm run smoke:beta -- --linux-headless`，仍使用 Electron，但不是 Windows 桌面验收。烟测以临时应用数据和合成 GitHub 响应启动，不依赖真实 gh 登录，不访问真实账号：首次离线提示 → 界面重试并显示合成的 CLI 未登录提示 → 再重试进入真正无仓库的状态 → 检查 Beta 只读边界、旧备注单项恢复、作用范围变化时拒绝恢复，以及切换 CLI 账号自动清屏。成功标记为 `BETA_SMOKE_PASSED`；未见标记或退出非零均不是通过。旧 `npm run smoke` 为历史全功能测试，不是此 Beta 的验收入口。源码烟测不替代 Windows 便携包实机验收。

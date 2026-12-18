@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { damagedModelContents, damagedModelFile, legacyNoteContents, legacyNoteFile, stateFile, damagedScopedMeta, scopedMetaDir, scopedMetaFile } from './smoke-beta-fixture.mjs';
+import { legacyAuditFile, legacyAuditContents, damagedModelContents, damagedModelFile, legacyNoteContents, legacyNoteFile, legacyNoteBackup, stateFile, damagedScopedMeta, scopedMetaDir, scopedMetaFile } from './smoke-beta-fixture.mjs';
 
 const options = process.argv.slice(2);
 const linuxHeadless = options.length === 1 && options[0] === '--linux-headless' && process.platform === 'linux';
@@ -16,6 +16,8 @@ try {
   writeFileSync(stateFile(dir), 'offline');
   writeFileSync(damagedModelFile(dir), damagedModelContents);
   writeFileSync(legacyNoteFile(dir), legacyNoteContents);
+  writeFileSync(legacyNoteFile(dir) + '.bak', legacyNoteBackup);
+  writeFileSync(legacyAuditFile(dir), legacyAuditContents);
   mkdirSync(scopedMetaDir(dir));
   writeFileSync(scopedMetaFile(dir), damagedScopedMeta);
   const env = { ...process.env, WORKBENCH_BETA_SMOKE_DIR: dir };

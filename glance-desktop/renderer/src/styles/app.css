@@ -37,12 +37,12 @@ body,
   color: var(--color-text-primary);
   overflow: hidden;
   --wb-font-active: var(--wb-font-sans);
-  --wb-size-kpi: 26px;
+  --wb-size-kpi: 24px;
   --wb-size-heading: 18px;
-  --wb-size-title: 17px;
-  --wb-size-desc: 15px;
+  --wb-size-title: 16px;
+  --wb-size-desc: 14px;
   --wb-size-control: 14px;
-  --wb-size-meta: 13px;
+  --wb-size-meta: 12px;
   --wb-gap: 8px;
   --wb-sidebar-pad: 12px;
   --font-family-body: var(--wb-font-active);
@@ -50,10 +50,10 @@ body,
   --font-family-code: var(--wb-font-mono);
   --font-size-xs: 12.5px;
   --font-size-sm: 13.5px;
-  --font-size-base: 15px;
+  --font-size-base: 14px;
   --font-size-lg: 17px;
   --text-supporting-size: 13.5px;
-  --text-body-size: 15px;
+  --text-body-size: 14px;
   font-family: var(--wb-font-active);
   font-size: var(--wb-size-control);
 }
@@ -84,9 +84,9 @@ body,
 
 /* 3 Font Scales */
 .wb-shell[data-font-scale="sm"] {
-  --wb-size-kpi: 23px;
+  --wb-size-kpi: 24px;
   --wb-size-heading: 16px;
-  --wb-size-title: 15px;
+  --wb-size-title: 16px;
   --wb-size-desc: 14px;
   --wb-size-control: 13px;
   --wb-size-meta: 12px;
@@ -99,18 +99,18 @@ body,
 }
 
 .wb-shell[data-font-scale="md"] {
-  --wb-size-kpi: 26px;
+  --wb-size-kpi: 24px;
   --wb-size-heading: 18px;
-  --wb-size-title: 17px;
-  --wb-size-desc: 15px;
+  --wb-size-title: 16px;
+  --wb-size-desc: 14px;
   --wb-size-control: 14px;
-  --wb-size-meta: 13px;
+  --wb-size-meta: 12px;
   --font-size-xs: 12.5px;
   --font-size-sm: 13.5px;
-  --font-size-base: 15px;
+  --font-size-base: 14px;
   --font-size-lg: 17px;
   --text-supporting-size: 13.5px;
-  --text-body-size: 15px;
+  --text-body-size: 14px;
 }
 
 .wb-shell[data-font-scale="lg"] {
@@ -349,6 +349,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   flex-shrink: 0;
 }
 
@@ -567,6 +568,36 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.wb-scope-notice,
+.wb-source-status {
+  display: block;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+
+.wb-connection-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.wb-connection-command {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
+  padding-bottom: 3px;
+  user-select: text;
 }
 
 .wb-card-actions {
@@ -912,6 +943,12 @@ body,
 
 .wb-beta-policy > * {
   flex-shrink: 0;
+}
+
+.wb-shell .wb-section-heading {
+  font-size: var(--wb-size-title);
+  font-weight: 600;
+  line-height: 1.4;
 }
 
 .wb-pane-head {

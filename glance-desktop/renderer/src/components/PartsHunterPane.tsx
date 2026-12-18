@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -101,7 +102,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     <div className="wb-pane">
       <div className="wb-pane-head">
         <div>
-          <Heading level={5}>开源配件猎手</Heading>
+          <Heading level={5} className="wb-section-heading">开源配件猎手</Heading>
           <span className="wb-meta">
             {hasActiveModel
               ? 'AI 将自动提炼英文关键词并评估适配度'
@@ -181,9 +182,10 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         />
       ) : (
         <div className="wb-scroll-list">
-          <div className="wb-meta">
-            检索词：{result.effectiveQuery} · 共 {result.items.length} 个候选
+          <div className="wb-meta wb-source-status">
+            检索词：{result.effectiveQuery} · 已返回 {result.items.length} 个候选
           </div>
+          {result.truncated && <Banner status="warning" title="结果未完整核验" description={result.truncationWarning || '仅展示已返回的候选与收藏状态。'} />}
           {result.items.map((item) => (
             <div key={item.fullName} className="wb-part-card">
               <Card padding={3} variant="default">
@@ -197,6 +199,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                       {item.safeLicense && <Badge label="许可初筛" variant="success" />}
                     </div>
                   </div>
+                  {item.starState === 'unknown' || item.alreadyStarred == null ? (
+                    <div className="wb-meta wb-source-status">收藏状态未完整核验</div>
+                  ) : null}
                   <div className="wb-repo-desc">{item.description}</div>
                   <div className="wb-repo-memo">
                     适配度（难度 {item.difficulty}）：{item.fitReason}

@@ -73,10 +73,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenExternal,
   onRefreshData,
 }) => {
-  const effectiveMode: ColorMode = themeSlug === 'gothic' ? 'dark' : colorMode;
+  const effectiveMode: ColorMode = ASTRYX_THEMES[themeSlug]?.darkOnly ? 'dark' : colorMode;
   const themeLabel = ASTRYX_THEMES[themeSlug]?.label || '极简灰';
   const colorModeTip =
-    themeSlug === 'gothic'
+    ASTRYX_THEMES[themeSlug]?.darkOnly
       ? '当前深蓝灰主题仅支持暗色模式'
       : effectiveMode === 'dark'
         ? '切换浅色模式'
@@ -161,7 +161,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             icon={effectiveMode === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
             variant="ghost"
             size="sm"
-            isDisabled={themeSlug === 'gothic'}
+            isDisabled={ASTRYX_THEMES[themeSlug]?.darkOnly}
             onClick={onToggleColorMode}
           />
         </span>

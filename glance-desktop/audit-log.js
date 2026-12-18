@@ -39,7 +39,11 @@ class AuditLog {
 
       for (const line of lines) {
         try {
-          items.push(JSON.parse(line));
+          const record = JSON.parse(line);
+          if (!record || typeof record !== 'object' || Array.isArray(record) ||
+              typeof record.action !== 'string' || typeof record.timestamp !== 'string' ||
+              typeof record.ok !== 'boolean' || typeof record.blocked !== 'boolean') { badLines += 1; continue; }
+          items.push(record);
         } catch {
           badLines += 1;
         }

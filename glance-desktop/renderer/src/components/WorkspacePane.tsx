@@ -13,6 +13,7 @@ import { SORT_OPTIONS } from '../themes';
 import { RepoCard, type UnifiedCardItem } from './RepoCard';
 import type {
   ActivityEvent,
+  DashboardSourceStates,
   Density,
   FilterTab,
   ListLayout,
@@ -29,7 +30,6 @@ import type {
 } from '../types';
 
 import type { FirstRunNotice, RepoMetaPatch, RepoMetaPhase } from '../types';
-import type { firstSyncState } from '../first-sync-state.mjs';
 
 interface WorkspacePaneProps {
   mode: ViewMode;
@@ -50,9 +50,8 @@ interface WorkspacePaneProps {
   activeTab: FilterTab;
   searchQuery: string;
   currentUrl: string;
-  dataLoading: boolean;
   dataError: string | null;
-  syncState: ReturnType<typeof firstSyncState>;
+  sourceStates: DashboardSourceStates;
   connectionNotice: FirstRunNotice | null;
   searchInputRef: React.RefObject<HTMLDivElement | null>;
   onTabChange: (tab: FilterTab) => void;
@@ -93,9 +92,8 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   activeTab,
   searchQuery,
   currentUrl,
-  dataLoading,
   dataError,
-  syncState,
+  sourceStates,
   connectionNotice,
   searchInputRef,
   onTabChange,
@@ -132,7 +130,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     url: s.url,
     language: s.language,
     metaText: '开源收藏',
-    starsNum: parseFloat(s.starsText) || 0,
+    starsNum: s.stars ?? 0,
     starsText: s.starsText,
     showStarBadge: true,
   });
@@ -242,6 +240,19 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     return currentUrl.replace(/\/+$/, '') === url.replace(/\/+$/, '');
   };
 
+  const activeSource = activeTab === 'activity' ? 'activity' : activeTab === 'stars' ? 'stars' : 'repos';
+  const sourceStatus = sourceStates[activeSource];
+  const sourceLabel = { repos: '仓库', stars: '星标', activity: '动态' }[activeSource];
+  const hasSourceItems = (activeSource === 'activity' ? events : activeSource === 'stars' ? stars : repos).length > 0;
+  const confirmedEmpty = sourceStatus === 'complete' && !hasSourceItems && !query;
+  const noReliableSnapshot = sourceStatus === 'failed' && !hasSourceItems;
+  const viewState = sourceStatus === 'loading' ? 'loading'
+    : sourceStatus === 'complete' ? (hasSourceItems ? 'ready' : 'empty')
+    : noReliableSnapshot ? 'unavailable' : sourceStatus === 'failed' ? 'stale' : sourceStatus;
+  const showConnectionNotice = noReliableSnapshot && (activeSource === 'repos' ||
+    Object.values(sourceStates).every(status => status === 'failed'));
+  const sourceNotice = showConnectionNotice ? connectionNotice : null;
+
   const renderKpiGrid = () => (
     <div className="wb-kpi-grid">
       <button
@@ -273,8 +284,8 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         className={`wb-kpi-btn${activeTab === 'stars' ? ' is-active' : ''}`}
         onClick={() => onTabChange('stars')}
       >
-        <span className="wb-kpi-num">{summary?.recentStarsCount ?? '—'}</span>
-        <span className="wb-kpi-label">星标</span>
+        <span className="wb-kpi-num">{summary?.recentStarsCount ?? '—'}{summary?.starsTruncated ? '+' : ''}</span>
+        <span className="wb-kpi-label">{summary?.starsTruncated ? '近期星标（部分）' : '星标'}</span>
       </button>
     </div>
   );
@@ -326,10 +337,11 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             </button>
           )}
         </div>
-        <span className="wb-meta">
-          {dataError ? '部分数据或历史缓存，数量未完整确认' : includeActivityTab && activeTab === 'activity'
-            ? `${visibleEvents.length} 条动态`
-            : `${allSortedCards.length} 项`}
+        <span className="wb-meta wb-source-status">
+          {sourceStatus === 'loading' ? '正在读取'
+            : sourceStatus !== 'complete' ? sourceLabel + '数量未确认'
+            : activeSource === 'activity' ? visibleEvents.length + ' 条动态'
+            : allSortedCards.length + ' 项'}
         </span>
       </div>
     </>
@@ -343,22 +355,10 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       </> : repoMetaPhase !== 'ready' ? '正在加载仓库备注，暂不能编辑或置顶。' : null}
     </div>
   );
-  const renderMainList = (showActivity: boolean, useGridInOverview = false) => {
-    if (syncState === 'unavailable' || (dataError && allSortedCards.length === 0)) {
-      return (
-        <EmptyState
-          title={connectionNotice?.title || 'GitHub 数据读取失败'}
-          description={connectionNotice ? [connectionNotice.message, connectionNotice.command].filter(Boolean).join(' ') : dataError || '同步未完成，请重试。'}
-          isCompact
-          actions={<Button label="重试同步" variant="primary" size="sm" onClick={onRetry} />}
-        />
-      );
-    }
-
-    if (dataLoading && repos.length === 0) {
+  const renderMainList = (useGridInOverview = false) => {
+    if (sourceStatus === 'loading' && !hasSourceItems) {
       return (
         <div className="wb-scroll-list">
-          <Skeleton height={86} radius={3} />
           <Skeleton height={86} radius={3} />
           <Skeleton height={86} radius={3} />
           <Skeleton height={86} radius={3} />
@@ -366,12 +366,30 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       );
     }
 
-    if (showActivity && activeTab === 'activity') {
+    if (!hasSourceItems && sourceStatus !== 'complete') {
+      const title = sourceStatus === 'failed' ? sourceLabel + '读取失败' : sourceLabel + '尚未完整核实';
+      const description = sourceStatus === 'failed' ? '本次未能确认这个列表，请重试。'
+        : sourceStatus === 'stale' ? '本次回源失败，历史空列表不能代表当前结果。'
+        : '此次只拿到部分结果，不能确认当前列表为空。';
+      return (
+        <EmptyState
+          title={sourceNotice?.title || title}
+          description={sourceNotice?.message || description}
+          isCompact
+          actions={<div className="wb-connection-actions">
+            {sourceNotice?.command && <code className="wb-connection-command">{sourceNotice.command}</code>}
+            <Button label="重试同步" variant="primary" size="sm" onClick={onRetry} />
+          </div>}
+        />
+      );
+    }
+
+    if (activeSource === 'activity') {
       if (visibleEvents.length === 0) {
         return (
           <EmptyState
-            title="暂无匹配动态"
-            description="试试清空搜索关键词或切回全部仓库。"
+            title={confirmedEmpty ? '暂无 GitHub 动态' : sourceStatus === 'complete' ? '暂无匹配动态' : '已返回的动态中无匹配'}
+            description={confirmedEmpty ? '本次已成功读取动态，未返回记录。' : '试试清空搜索关键词或切回全部仓库。'}
             isCompact
             actions={
               query ? (
@@ -402,8 +420,10 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     if (allSortedCards.length === 0) {
       return (
         <EmptyState
-          title={syncState === 'empty' && !query && activeTab === 'all' ? 'CLI 账号个人名下没有仓库' : '没有匹配的仓库或零件'}
-          description="换个关键词试试，或点击下方按钮重置筛选。"
+          title={confirmedEmpty
+            ? activeSource === 'stars' ? '当前账号没有星标仓库' : 'CLI 账号个人名下没有仓库'
+            : sourceStatus === 'complete' ? '没有匹配的仓库或零件' : '已返回的仓库或零件中无匹配'}
+          description={confirmedEmpty ? '本次已成功读取列表，未返回记录。' : '换个关键词试试，或点击下方按钮重置筛选。'}
           isCompact
           actions={
             <Button
@@ -489,7 +509,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       <div className={`wb-overview ${overviewCols === 2 ? 'cols-2' : 'cols-3'}`}>
         <div className="wb-col">
           <Card padding={3} variant="default">
-            <Heading level={5}>CLI 账号概览</Heading>
+            <Heading level={5} className="wb-section-heading">CLI 账号概览</Heading>
             <div style={{ marginTop: 10 }}>{renderKpiGrid()}</div>
             <div style={{ marginTop: 10 }}>
               <Text type="supporting" size="sm" color="secondary">
@@ -499,7 +519,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
           </Card>
 
           <Card padding={3} variant="default">
-            <Heading level={5}>快捷入口</Heading>
+            <Heading level={5} className="wb-section-heading">快捷入口</Heading>
             <div className="wb-quick-list" style={{ marginTop: 8 }}>
               {quickLinks.map((link) => (
                 <button
@@ -517,17 +537,17 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         </div>
 
         <div className="wb-col">
-          <div className="wb-meta">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
+          <div className="wb-meta wb-scope-notice">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
           {renderSearchAndTabs(false)}
           {renderRepoMetaStatus()}
-          {dataError && syncState !== 'unavailable' && <div role="status">数据未完全更新：{dataError}</div>}
-          <div data-testid="beta-first-sync" data-state={syncState} style={{ display: 'contents' }}>{renderMainList(false, overviewCols === 2 && listLayout === 'card')}</div>
+          {dataError && !sourceNotice && <div role="status">同步告警：{dataError}</div>}
+          <div data-testid="beta-first-sync" data-state={viewState} style={{ display: 'contents' }}>{renderMainList(overviewCols === 2 && listLayout === 'card')}</div>
         </div>
 
         {overviewCols === 3 && (
           <div className="wb-col">
             <Card padding={3} variant="default">
-              <Heading level={5}>置顶与近期活跃</Heading>
+              <Heading level={5} className="wb-section-heading">置顶与近期活跃</Heading>
               <div className="wb-quick-list" style={{ marginTop: 8 }}>
                 {rightHighlightRepos.map((repo) => (
                   <button
@@ -537,7 +557,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
                     onClick={() => onOpenUrl(repo.url)}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div className="wb-repo-title" style={{ fontSize: 15 }}>
+                      <div className="wb-repo-title">
                         {repo.name}
                       </div>
                       <div className="wb-meta">
@@ -551,7 +571,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
             </Card>
 
             <Card padding={3} variant="default">
-              <Heading level={5}>最近 GitHub 动态</Heading>
+              <Heading level={5} className="wb-section-heading">最近 GitHub 动态</Heading>
               <div className="wb-scroll-list" style={{ marginTop: 8, maxHeight: 360 }}>
                 {events.map((ev, idx) => (
                   <button
@@ -560,10 +580,10 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
                     className="wb-activity-item"
                     onClick={() => onOpenUrl(ev.url)}
                   >
-                    <span className="wb-repo-title" style={{ fontSize: 14 }}>
+                    <span className="wb-repo-title">
                       {ev.repo}
                     </span>
-                    <span className="wb-repo-desc" style={{ fontSize: 13 }}>
+                    <span className="wb-repo-desc">
                       {ev.action}
                     </span>
                     <span className="wb-meta">{ev.timeText}</span>
@@ -579,12 +599,12 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
   return (
     <aside className="wb-sidebar">
-      <div className="wb-meta">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
+      <div className="wb-meta wb-scope-notice">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
       {renderKpiGrid()}
       {renderSearchAndTabs(true)}
       {renderRepoMetaStatus()}
-      {dataError && syncState !== 'unavailable' && <div role="status">数据未完全更新：{dataError}</div>}
-      <div data-testid="beta-first-sync" data-state={syncState} style={{ display: 'contents' }}>{renderMainList(true, false)}</div>
+      {dataError && !sourceNotice && <div role="status">同步告警：{dataError}</div>}
+      <div data-testid="beta-first-sync" data-state={viewState} style={{ display: 'contents' }}>{renderMainList()}</div>
       <footer className="wb-kbd-footer">
         <span className="wb-kbd-pair">
           <Kbd keys="Ctrl+K" /> 搜索

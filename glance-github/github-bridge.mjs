@@ -179,7 +179,7 @@ export function createBridge(options = {}) {
         ? String(process.env.WORKBENCH_USER_DATA).trim()
         : '';
   const dualGateEngine =
-    options.dualGateEngine || (userDataDir ? new DualGateEngine(userDataDir, null) : null);
+    options.dualGateEngine || (beta.allowModels && userDataDir ? new DualGateEngine(userDataDir, null) : null);
   const auditLog = options.auditLog || (userDataDir ? new AuditLog(join(userDataDir, 'audit-beta-safety')) : null);
   const effectiveToken =
     options.sessionToken !== undefined
@@ -208,20 +208,23 @@ export function createBridge(options = {}) {
 
   async function executeAuditedBridgeWrite(request, remoteExecutor) {
     if (!beta.allowGitHubWrites) {
-      recordWriteAudit({ action: request.action, repo: request.repo || request.fullName || '',
+      const auditError = recordWriteAudit({ action: request.action, repo: request.repo || request.fullName || '',
         number: request.number ?? null, kind: request.kind || null, ok: false, blocked: true,
         error: '只读 Beta 不提供 GitHub 业务写入', detail: 'Beta 固定只读策略拦截' });
-      throw new WriteAuthorizationError('只读 Beta 不提供 GitHub 业务写入');
+      const error = new WriteAuthorizationError('只读 Beta 不提供 GitHub 业务写入');
+      error.auditedByBridge = !auditError;
+      if (auditError) error.auditWarning = '本地审计日志写入失败';
+      throw error;
     }
     try {
       const res = await bridgeWriteGateway.executeWrite(request, remoteExecutor);
       return {
         ...res,
-        auditedByBridge: Boolean(bridgeWriteGateway.auditLog),
+        auditedByBridge: res.auditRecorded === true,
       };
     } catch (err) {
-      if (err && typeof err === 'object' && bridgeWriteGateway.auditLog) {
-        err.auditedByBridge = true;
+      if (err && typeof err === 'object') {
+        err.auditedByBridge = err.auditRecorded === true;
       }
       throw err;
     }
@@ -293,8 +296,8 @@ export function createBridge(options = {}) {
             return {
               data: latest.data,
               fetchedAt: latest.fetchedAt,
-              stale: false,
-              staleError: null,
+              stale: Boolean(latest.lastError),
+              staleError: latest.lastError || null,
               superseded: true,
             };
           }
@@ -330,8 +333,8 @@ export function createBridge(options = {}) {
           return {
             data: latest.data,
             fetchedAt: latest.fetchedAt,
-            stale: false,
-            staleError: null,
+            stale: Boolean(latest.lastError),
+            staleError: latest.lastError || null,
             superseded: true,
           };
         }
@@ -428,16 +431,21 @@ export function createBridge(options = {}) {
     return getCachedWithMeta(
       'stars',
       async () => {
-        const raw = await runGhJson(['api', `users/${owner}/starred?per_page=60`]);
+        // One look-ahead row distinguishes a complete 60-row response from a capped list.
+        const limit = 60;
+        const raw = await runGhJson(['api', `users/${owner}/starred?per_page=${limit + 1}`]);
         if (!Array.isArray(raw)) throw new Error('GitHub 星标列表格式错误');
-        return raw.map((r) => ({
+        const truncated = raw.length > limit;
+        const items = raw.slice(0, limit).map((r) => ({
           id: canonicalId(r.id),
           fullName: r.full_name,
           description: r.description || '开源项目',
           language: r.language || '通用',
+          stars: Number(r.stargazers_count) || 0,
           starsText: formatCount(r.stargazers_count),
           url: r.html_url,
         }));
+        return { items, truncated, truncationWarning: truncated ? `星标仅加载最近 ${limit} 个，更多收藏未核验` : null };
       },
       { forceRefresh },
     );
@@ -445,7 +453,7 @@ export function createBridge(options = {}) {
 
   async function loadStars(opts) {
     const meta = await loadStarsMeta(opts);
-    return meta.data;
+    return meta.data.items;
   }
 
   function mapEventZh(ev, owner) {
@@ -501,7 +509,7 @@ export function createBridge(options = {}) {
       includeStars ? loadStarsMeta({ forceRefresh }).catch((err) => ({ data: null, partialError: err.message })) : { data: null },
     ]);
     const repos = reposMeta.data.items;
-    const stars = starsMeta.data;
+    const stars = starsMeta.data?.items;
     const publicCount = repos.filter((r) => !r.isPrivate).length;
     const privateCount = repos.filter((r) => r.isPrivate).length;
     const stale = Boolean(reposMeta.stale || starsMeta.stale);
@@ -512,14 +520,15 @@ export function createBridge(options = {}) {
       publicCount,
       privateCount,
       recentStarsCount: stars ? stars.length : null,
+      starsTruncated: Boolean(starsMeta.data?.truncated),
       partial: includeStars && !stars,
       partialError: starsMeta.partialError || null,
       latestUpdate: repos[0]?.updatedText || '未知',
       fetchedAt: reposMeta.fetchedAt,
       stale,
       staleError,
-      truncated: reposMeta.data.truncated,
-      truncationWarning: reposMeta.data.truncationWarning,
+      truncated: Boolean(reposMeta.data.truncated || starsMeta.data?.truncated),
+      truncationWarning: [reposMeta.data.truncationWarning, starsMeta.data?.truncationWarning].filter(Boolean).join('；') || null,
     };
   }
 
@@ -1040,9 +1049,11 @@ export function createBridge(options = {}) {
       ? staleTimes[0] || freshTimes[0]
       : freshTimes[freshTimes.length - 1] || new Date(now()).toISOString();
 
-    const truncated = Boolean(reposMeta.data.truncated || inbox.truncated);
+    const findingsTruncated = findings.length > 24;
+    const truncated = Boolean(reposMeta.data.truncated || inbox.truncated || findingsTruncated);
     const truncationWarning =
-      [inbox.truncationWarning, reposMeta.data.truncationWarning].filter(Boolean).join('；') || null;
+      [inbox.truncationWarning, reposMeta.data.truncationWarning,
+        findingsTruncated ? `巡检仅展示前 24 条（共 ${findings.length} 条）` : null].filter(Boolean).join('；') || null;
 
     const urgentCount = findings.filter((f) => f.priority === 'P0').length;
     return {
@@ -1055,6 +1066,8 @@ export function createBridge(options = {}) {
       openPrs: inbox.prTotalCount ?? inbox.prCount,
       openIssues: inbox.issueTotalCount ?? inbox.issueCount,
       urgentCount,
+      totalFindingsCount: findings.length,
+      returnedFindingsCount: Math.min(24, findings.length),
       findings: findings.slice(0, 24),
     };
   }
@@ -1093,8 +1106,10 @@ export function createBridge(options = {}) {
     }
     if (raw.length === 0) return { query, effectiveQuery, items: [] };
 
-    const starred = await loadStars();
-    const starredSet = new Set(starred.map((s) => s.fullName.toLowerCase()));
+    const starredMeta = await loadStarsMeta().catch(() => null);
+    const starredSet = new Set((starredMeta?.data.items || []).map((s) => s.fullName.toLowerCase()));
+    const starsIncomplete = !starredMeta || Boolean(starredMeta.stale || starredMeta.data.truncated);
+    const searchTruncated = raw.length >= 12;
 
     const items = raw.map((r) => {
       const licenseKey = (r.license?.key || '').toLowerCase();
@@ -1109,12 +1124,15 @@ export function createBridge(options = {}) {
         activeRecently: ageDays <= 365,
         licenseName: r.license?.name || '未标明协议',
         safeLicense: SAFE_LICENSES.has(licenseKey),
-        alreadyStarred: starredSet.has(String(r.fullName || '').toLowerCase()),
+        alreadyStarred: starredMeta?.stale ? null : starredSet.has(String(r.fullName || '').toLowerCase()) ? true : starsIncomplete ? null : false,
         url: r.url,
       };
     });
 
-    return { query, effectiveQuery, items };
+    return { query, effectiveQuery, items,
+      truncated: Boolean(searchTruncated || starsIncomplete),
+      truncationWarning: [searchTruncated ? '配件检索仅显示前 12 项' : null,
+        starsIncomplete ? '收藏状态未完整核验；未匹配项目的收藏状态未知' : null].filter(Boolean).join('；') || null };
   }
 
   async function refreshAll() {
@@ -1260,7 +1278,7 @@ export function startBridgeServer(
     } catch {
       body = {};
     }
-    bridge.recordWriteAudit?.({
+    return bridge.recordWriteAudit?.({
       action: mapWritePathToAction(pathname, body),
       repo: String(body?.repo || body?.fullName || ''),
       number: body?.number ?? null,
@@ -1286,11 +1304,11 @@ export function startBridgeServer(
 
     if (req.headers.origin) {
       const reason = '本地桥禁止浏览器跨源访问';
-      if (isWritePath && req.method === 'POST') {
-        await auditBlockedWriteRequest(req, reqUrl.pathname, reason);
-      }
+      const auditError = isWritePath && req.method === 'POST'
+        ? await auditBlockedWriteRequest(req, reqUrl.pathname, reason) : null;
       res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: reason, code: 'SESSION_FORBIDDEN', auditedByBridge: isWritePath }));
+      res.end(JSON.stringify({ error: reason, code: 'SESSION_FORBIDDEN', auditedByBridge: isWritePath && req.method === 'POST' && auditError === null,
+        ...(auditError ? { auditWarning: '本地审计日志写入失败' } : {}) }));
       return;
     }
 
@@ -1302,15 +1320,15 @@ export function startBridgeServer(
       if (enforceSessionToken) {
         if (!cleanSessionToken || !timingSafeMatch(cleanSessionToken, reqToken)) {
           const reason = '缺少或无效的本地桥会话令牌（X-Workbench-Session-Token）';
-          if (isWritePath && req.method === 'POST') {
-            await auditBlockedWriteRequest(req, reqUrl.pathname, reason);
-          }
+          const auditError = isWritePath && req.method === 'POST'
+            ? await auditBlockedWriteRequest(req, reqUrl.pathname, reason) : null;
           res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(
             JSON.stringify({
               error: reason,
               code: 'SESSION_FORBIDDEN',
-              auditedByBridge: isWritePath,
+              auditedByBridge: isWritePath && req.method === 'POST' && auditError === null,
+              ...(auditError ? { auditWarning: '本地审计日志写入失败' } : {}),
             }),
           );
           return;
@@ -1354,8 +1372,10 @@ export function startBridgeServer(
         } else if (reqUrl.pathname === '/api/stars') {
           const starsMeta = await bridge.loadStarsMeta({ forceRefresh });
           payload = {
-            count: starsMeta.data.length,
-            items: starsMeta.data,
+            count: starsMeta.data.items.length,
+            items: starsMeta.data.items,
+            truncated: starsMeta.data.truncated,
+            truncationWarning: starsMeta.data.truncationWarning,
             fetchedAt: starsMeta.fetchedAt,
             stale: starsMeta.stale,
             staleError: starsMeta.staleError,
@@ -1427,7 +1447,8 @@ export function startBridgeServer(
       res.end(
         JSON.stringify({
           ...(errStatus === 403 ? { error: '只读 Beta 不允许此操作', code: 'WRITE_FORBIDDEN' } : publicBridgeFailure(err)),
-          ...(err?.auditedByBridge ? { auditedByBridge: true } : {}),
+          ...(typeof err?.auditedByBridge === 'boolean' ? { auditedByBridge: err.auditedByBridge } : {}),
+          ...(err?.auditWarning ? { auditWarning: err.auditWarning } : {}),
         }),
       );
     }

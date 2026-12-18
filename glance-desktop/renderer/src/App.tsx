@@ -9,7 +9,6 @@ import { InboxPane } from './components/InboxPane';
 import { LegacyRepoRecovery } from './components/LegacyRepoRecovery';
 import { PartsHunterPane } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
-import { firstSyncState } from './first-sync-state.mjs';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
@@ -24,6 +23,9 @@ import type {
   RepoMetaPatch,
   RepoMetaPhase,
   RepoMetaMap,
+  DashboardSourceStates,
+  DashboardSourceStatus,
+  SourceMeta,
   StarItem,
   SummaryData,
   UiPrefs,
@@ -34,6 +36,15 @@ interface ToastItem {
   id: number;
   body: string;
   type: 'info' | 'error';
+}
+
+const unavailableSources: DashboardSourceStates = { repos: 'failed', stars: 'failed', activity: 'failed' };
+
+function sourceStatus(source: SourceMeta | null): DashboardSourceStatus {
+  if (!source) return 'failed';
+  if (source.stale) return 'stale';
+  if (source.partial || source.truncated) return 'partial';
+  return 'complete';
 }
 
 export const App: React.FC = () => {
@@ -77,11 +88,9 @@ export const App: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [dataLoading, setDataLoading] = useState(true);
   const [refreshingData, setRefreshingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
-  const [syncState, setSyncState] = useState<'loading' | 'complete' | 'partial' | 'stale' | 'failed'>('loading');
-  const [confirmedRepoCount, setConfirmedRepoCount] = useState<number | null>(null);
+  const [sourceStates, setSourceStates] = useState<DashboardSourceStates>({ repos: 'loading', stars: 'loading', activity: 'loading' });
   const [connectionNotice, setConnectionNotice] = useState<FirstRunNotice | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -94,6 +103,7 @@ export const App: React.FC = () => {
   const repoMetaLoadSeq = useRef(0);
   const repoMetaSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const warnedPrefs = useRef<string | null>(null);
+  const warnedBackground = useRef<string | null>(null);
 
   const showToast = useCallback((body: string, type: 'info' | 'error' = 'info') => {
     if (accountStopped.current) return;
@@ -109,21 +119,17 @@ export const App: React.FC = () => {
     if (accountStopped.current) return;
     accountStopped.current = true;
     dashboardSeq.current++;
-    setSummary(null); setRepos([]); setConfirmedRepoCount(null); setStars([]); setFeatured([]); setEvents([]);
+    setSummary(null); setRepos([]); setStars([]); setFeatured([]); setEvents([]);
     repoMetaPhaseRef.current = 'idle';
     setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setInboxCount(null); setInboxError(null); setSearchQuery(''); setToasts([]);
-    setLeftSection('repos'); setAppearanceOpen(false); setSyncState('failed');
-    setDataError(notice.title); setConnectionNotice(notice); setDataLoading(false); setRefreshingData(false);
+    setLeftSection('repos'); setAppearanceOpen(false); setSourceStates(unavailableSources);
+    setDataError(notice.title); setConnectionNotice(notice); setRefreshingData(false);
   }, []);
 
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
     if (accountStopped.current) return;
     const requestId = ++dashboardSeq.current;
-    if (forceRefresh) {
-      setRefreshingData(true);
-    } else {
-      setDataLoading(true);
-    }
+    if (forceRefresh) setRefreshingData(true);
 
     try {
       const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
@@ -136,11 +142,11 @@ export const App: React.FC = () => {
       const inboxJson = data.inbox;
 
       if (sumJson) setSummary(sumJson);
-      if (reposJson) { setRepos(reposJson.items); setConfirmedRepoCount(reposJson.items.length); }
+      if (reposJson) setRepos(reposJson.items);
       if (starsJson) setStars(starsJson.items);
       if (actJson) { setFeatured(actJson.featured); setEvents(actJson.events); }
       setDataError(data.dataError);
-      setSyncState(data.state);
+      setSourceStates({ repos: sourceStatus(reposJson), stars: sourceStatus(starsJson), activity: sourceStatus(actJson) });
       setConnectionNotice(data.connectionNotice);
 
       if (data.inboxError || !inboxJson) {
@@ -171,14 +177,13 @@ export const App: React.FC = () => {
       if (requestId !== dashboardSeq.current) return;
       const msg = '无法连接本地工作台服务';
       setDataError(msg);
-      setSyncState('failed');
+      setSourceStates(unavailableSources);
       setConnectionNotice({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
       if (forceRefresh) {
         showToast(msg, 'error');
       }
     } finally {
       if (requestId === dashboardSeq.current) {
-        setDataLoading(false);
         setRefreshingData(false);
       }
     }
@@ -188,19 +193,21 @@ export const App: React.FC = () => {
     const unsubRepos = window.workbenchAPI.onDashboardRepos(({ requestId, data }) => {
       if (requestId !== dashboardSeq.current) return;
       setRepos(data.items);
-      setConfirmedRepoCount(data.items.length);
-      setSyncState((prior) => data.stale ? 'stale' : data.truncated ? 'partial' : prior === 'loading' ? 'loading' : prior);
-      setDataLoading(false);
-      if (data.stale || data.truncated) setDataError(data.staleError || data.truncationWarning || '仓库列表不完整');
+      setSourceStates(prior => ({ ...prior, repos: sourceStatus(data) }));
+      if (data.stale || data.partial || data.truncated) setDataError(data.staleError || data.partialError || data.truncationWarning || '仓库列表不完整');
     });
     fetchBridgeData(false);
-    window.workbenchAPI.getModelConfig().then(setModelConfig).catch(() => {});
+    window.workbenchAPI.getModelConfig().then(setModelConfig).catch(() => {
+      showToast('本地巡检设置无法读取；原文件未改动。', 'error');
+    });
 
     const unsubState = window.workbenchAPI.onState((next) => {
       setWbState(next);
       if (next.accountNotice) stopForAccountChange(next.accountNotice);
       if (next.prefsReadError && next.prefsReadError !== warnedPrefs.current) showToast(next.prefsReadError, 'error');
       warnedPrefs.current = next.prefsReadError || null;
+      if (next.backgroundError && next.backgroundError !== warnedBackground.current) showToast(next.backgroundError, 'error');
+      warnedBackground.current = next.backgroundError || null;
     });
     const unsubSearch = window.workbenchAPI.onFocusSearch(() => {
       setAppearanceOpen(false);
@@ -303,7 +310,7 @@ export const App: React.FC = () => {
     try {
       const next = await window.workbenchAPI.updateAgentSettings({ autoPatrolHours: hours });
       setModelConfig(next);
-      showToast(hours === 0 ? '已设为仅手动巡检' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
+      showToast(hours === 0 ? '已关闭定时巡检；打开巡检页时仍会扫描' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '配置保存失败，原文件未改动', 'error');
     }
@@ -342,7 +349,7 @@ export const App: React.FC = () => {
         : {};
 
   const effectiveColorMode: ColorMode =
-    wbState.themeSlug === 'gothic' ? 'dark' : wbState.colorMode;
+    ASTRYX_THEMES[wbState.themeSlug]?.darkOnly ? 'dark' : wbState.colorMode;
 
   useEffect(() => {
     document.documentElement.style.colorScheme = effectiveColorMode;
@@ -454,9 +461,8 @@ export const App: React.FC = () => {
         activeTab={activeTab}
         searchQuery={searchQuery}
         currentUrl={wbState.url}
-        dataLoading={dataLoading}
         dataError={dataError}
-        syncState={firstSyncState(syncState, confirmedRepoCount)}
+        sourceStates={sourceStates}
         connectionNotice={connectionNotice}
         searchInputRef={searchContainerRef}
         onTabChange={setActiveTab}

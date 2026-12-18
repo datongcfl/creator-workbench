@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -49,6 +49,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const [reviewLoading, setReviewLoading] = useState(false);
   const [detail, setDetail] = useState<InboxDetail | null>(null);
   const [review, setReview] = useState<ReviewCard | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const reviewRequest = useRef(0);
+  const inboxRequest = useRef(0);
 
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -57,6 +60,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditItems, setAuditItems] = useState<AuditLogEntry[]>([]);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditNotice, setAuditNotice] = useState('仅显示当前账号绑定的本地记录；不是防篡改日志。');
   const [inboxMeta, setInboxMeta] = useState<{
     stale?: boolean;
     staleError?: string | null;
@@ -67,21 +71,37 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
     totalCount?: number;
   }>({});
 
+  const resetReview = useCallback(() => {
+    reviewRequest.current++;
+    setSelectedId(null);
+    setDetail(null);
+    setReview(null);
+    setReviewError(null);
+    setReplyDraft('');
+    setReviewLoading(false);
+    setConfirmApprove(false);
+    setRejectOpen(false);
+  }, []);
+
   const loadAuditLog = useCallback(async () => {
     try {
       const res = await window.workbenchAPI.getAuditLog({ limit: 20 });
       setAuditItems(res.items || []);
       setAuditError(res.readError || null);
+      setAuditNotice(res.notice || '仅显示当前账号绑定的本地记录；不是防篡改日志。');
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : '审计日志读取失败');
     }
   }, []);
 
   const loadInbox = useCallback(async () => {
+    const requestId = ++inboxRequest.current;
+    resetReview();
     setLoading(true);
     setError(null);
     try {
       const res = await window.workbenchAPI.getInbox();
+      if (requestId !== inboxRequest.current) return;
       setItems(res.items || []);
       setPrCount(res.prCount || 0);
       setIssueCount(res.issueCount || 0);
@@ -96,20 +116,31 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       });
       onCountChange(res.stale || res.truncated ? null : res.totalCount);
     } catch (err) {
+      if (requestId !== inboxRequest.current) return;
       onCountChange(null);
       setError(err instanceof Error ? err.message : '无法获取待审动态');
     } finally {
-      setLoading(false);
+      if (requestId === inboxRequest.current) setLoading(false);
     }
-  }, [onCountChange]);
+  }, [onCountChange, resetReview]);
 
   useEffect(() => {
     loadInbox();
     loadAuditLog();
+    return () => { inboxRequest.current++; reviewRequest.current++; };
   }, [loadAuditLog, loadInbox]);
 
+  useEffect(() => {
+    if (selectedId && !items.some(item => item.id === selectedId)) resetReview();
+  }, [items, selectedId, resetReview]);
+
   const handleSelectItem = async (item: InboxItem, forceAi = false) => {
+    const requestId = ++reviewRequest.current;
     setSelectedId(item.id);
+    setDetail(null);
+    setReview(null);
+    setReviewError(null);
+    setReplyDraft('');
     setConfirmApprove(false);
     setRejectOpen(false);
     onOpenUrl(item.url);
@@ -122,13 +153,20 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         kind: item.kind,
         forceAi,
       });
+      if (requestId !== reviewRequest.current) return;
+      if (res.detail.repo !== item.repo || res.detail.number !== item.number || res.detail.kind !== item.kind) {
+        throw new Error('审片详情与当前条目不一致，请重试。');
+      }
       setDetail(res.detail);
       setReview(res.review);
       setReplyDraft(res.review.draftReply || '');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '读取审片详情失败', 'error');
+      if (requestId !== reviewRequest.current) return;
+      const message = err instanceof Error ? err.message : '读取审片详情失败';
+      setReviewError(message);
+      onNotify(message, 'error');
     } finally {
-      setReviewLoading(false);
+      if (requestId === reviewRequest.current) setReviewLoading(false);
     }
   };
 
@@ -204,7 +242,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
     <div className="wb-pane">
       <div className="wb-pane-head">
         <div>
-          <Heading level={5}>审片收件箱</Heading>
+          <Heading level={5} className="wb-section-heading">审片收件箱</Heading>
           <span className="wb-meta">
             待审 PR {error ? '未知' : prCount ?? '—'} 个 · 待办 Issue {error ? '未知' : issueCount ?? '—'} 个
           </span>
@@ -234,12 +272,13 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         <Card padding={3} variant="default">
           <div className="wb-gate-ctx-box">
             <div className="wb-repo-head">
-              <span className="wb-gate-label">GitHub 写操作审计账本</span>
+              <span className="wb-gate-label">当前账号可见的本地审计记录</span>
               <Button label="刷新" variant="ghost" size="sm" onClick={loadAuditLog} />
             </div>
+            <div className="wb-meta wb-source-status">{auditNotice}</div>
             {auditError && <div className="wb-gate-note">{auditError}</div>}
             {auditItems.length === 0 ? (
-              <div className="wb-gate-note">暂无写操作记录（合并、关单、打回、建 Issue 均会记录）。</div>
+              <div className="wb-gate-note">当前可见范围没有记录；不等于所有操作都未发生。</div>
             ) : (
               <div className="wb-gate-history-list">
                 {auditItems.slice(0, 6).map((a) => (
@@ -329,7 +368,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault();
                     handleSelectItem(item, false);
                   }
@@ -366,6 +405,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                             <Skeleton height={18} radius={2} />
                             <Skeleton height={44} radius={2} />
                           </>
+                        ) : reviewError ? (
+                          <Banner status="error" title="审片详情未加载" description={reviewError} />
                         ) : review && detail ? (
                           <>
                             <div className="wb-repo-head">

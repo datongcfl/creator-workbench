@@ -16,6 +16,9 @@ const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = requi
 const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./bridge-startup');
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
+const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
+const { launchVSCode } = require('./local-launch');
+const { readBetaSettings, saveBetaSettings } = require('./beta-settings');
 
 const BRIDGE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
@@ -51,6 +54,7 @@ let dualGateEngine = null;
 let auditLog = null;
 let writeGateway = null;
 let patrolTimer = null;
+let backgroundError = null;
 
 const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
 const VALID_FONTS = ['sans', 'wenkai', 'serif', 'mono'];
@@ -332,6 +336,7 @@ function pushState() {
   const wc = githubView && !githubView.webContents.isDestroyed() ? githubView.webContents : null;
   const navHist = wc ? wc.navigationHistory : null;
   mainWindow.webContents.send('workbench:state', {
+    backgroundError,
     mode: prefs.mode,
     splitWidth: prefs.splitWidth,
     themeSlug: prefs.themeSlug,
@@ -521,12 +526,9 @@ function registerIpc() {
   const on = (channel, callback) => ipcMain.on(channel, (event, ...args) => {
     if (trusted(event)) callback(event, ...args);
   });
-  const unavailable = new Set(['workbench:run-gate', 'workbench:get-gate-config', 'workbench:get-mcp-config',
-    'workbench:save-mcp-server', 'workbench:delete-mcp-server', 'workbench:probe-mcp-server',
-    'workbench:call-mcp-tool', 'workbench:probe-workbench-mcp']);
   const handle = (channel, callback) => ipcMain.handle(channel, (event, ...args) => {
     if (!trusted(event)) throw new Error('仅可信桌面会话可访问本地工作台');
-    if (unavailable.has(channel)) throw new Error('只读 Beta 首发未启用模型、CLI 或 MCP');
+    if (!isBetaInvokeAllowed(channel)) throw new Error('只读 Beta 首发未启用模型、CLI 或 MCP');
     return callback(event, ...args);
   });
   on('workbench:set-mode', (_ev, mode) => {
@@ -734,17 +736,7 @@ function registerIpc() {
   handle('workbench:open-vscode', async (_ev, folderPath) => {
     await checkedAccountId();
     if (typeof folderPath !== 'string' || !folderPath) return false;
-    try {
-      const child = spawn('cmd.exe', ['/c', 'code', folderPath], {
-        windowsHide: true,
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
-      return true;
-    } catch {
-      return false;
-    }
+    return launchVSCode(folderPath);
   });
 
   handle('workbench:load-dashboard-data', async (event, forceRefresh, requestId) => {
@@ -782,11 +774,12 @@ function registerIpc() {
     return { detail, review };
   });
 
-  const getWriteGateway = () => {
+  const getWriteGateway = async () => {
+    const id = await checkedAccountId();
     if (!writeGateway) {
       writeGateway = new WriteGateway({
         dualGateEngine,
-        auditLog,
+        auditLog: new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)),
         getOwner: () => currentOwner,
         allowWrites: beta.allowGitHubWrites,
       });
@@ -795,10 +788,10 @@ function registerIpc() {
   };
 
   async function executeMainBridgeWrite(request, pathname, buildPayload) {
-    const gw = getWriteGateway();
+    const gw = await getWriteGateway();
     const auth = gw.authorize(request);
     if (!auth.allowed) {
-      gw.safeAppendAudit({
+      const auditError = gw.safeAppendAudit({
         action: request.action,
         owner: currentOwner,
         repo: String(request.repo || request.fullName || ''),
@@ -811,7 +804,7 @@ function registerIpc() {
         error: auth.reason,
         detail: request.detail || '主进程写入网关拦截',
       });
-      throw new Error(auth.reason);
+      throw new Error(auth.reason + (auditError ? '；本地日志未能记录：' + auditError : ''));
     }
 
     const gateRecordId = String(auth.gateRecordId || request.gateRecordId || '');
@@ -967,7 +960,11 @@ function registerIpc() {
     );
   });
 
-  handle('workbench:get-model-config', () => agentEngine.getPublicModelConfig());
+  const currentBetaConfig = () => {
+    const config = agentEngine.getPublicModelConfig();
+    return { ...config, ...readBetaSettings(app.getPath('userData'), config.autoPatrolHours), providers: [], activeId: null };
+  };
+  handle('workbench:get-model-config', currentBetaConfig);
 
   handle('workbench:save-model-provider', (_ev, provider) =>
     agentEngine.saveModelProvider(provider),
@@ -985,9 +982,10 @@ function registerIpc() {
     agentEngine.testProvider(id),
   );
 
-  handle('workbench:update-agent-settings', (_ev, patch) =>
-    agentEngine.updateAgentSettings(patch),
-  );
+  handle('workbench:update-agent-settings', (_ev, patch) => {
+    saveBetaSettings(app.getPath('userData'), betaSchedulePatch(patch));
+    return currentBetaConfig();
+  });
 
   handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
 
@@ -1039,7 +1037,8 @@ function registerIpc() {
 
   handle('workbench:get-audit-log', async (_ev, { limit, repo } = {}) => {
     const id = await checkedAccountId();
-    return new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)).read(limit, repo);
+    const result = new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)).read(limit, repo);
+    return { ...result, notice: '仅显示当前账号已绑定的本地记录，不含未绑定会话的安全事件；本地 JSONL 可被本机用户修改，不是防篡改凭证。' };
   });
 }
 
@@ -1297,15 +1296,23 @@ function startAutoPatrolScheduler() {
     try {
       if (!agentEngine) return;
       const cfg = agentEngine.readModelsConfig();
-      if (!cfg.autoPatrolHours || cfg.autoPatrolHours <= 0) return;
+      const { autoPatrolHours } = readBetaSettings(app.getPath('userData'), cfg.autoPatrolHours);
+      if (!autoPatrolHours) return;
       const usage = agentEngine.readUsage();
       const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;
-      if (elapsedMs >= cfg.autoPatrolHours * 3600 * 1000) {
+      if (elapsedMs >= autoPatrolHours * 3600 * 1000) {
         const report = validateBridgePayload('patrol', await bridgeJson('/api/patrol'));
-        if (!report.stale && !report.truncated) agentEngine.recordPatrolTime();
+        if (!report.stale && !report.truncated) {
+          agentEngine.recordPatrolTime();
+          backgroundError = null;
+        } else {
+          backgroundError = '定时巡检只取得部分或历史数据，未更新成功时间；请打开巡检页重试。';
+        }
+        pushState();
       }
     } catch {
-      // Ignore background patrol errors
+      backgroundError = '定时巡检未完成，未更新成功时间；请打开巡检页重试。';
+      pushState();
     }
   }, 30 * 60 * 1000);
 }
@@ -1315,14 +1322,11 @@ app.whenReady().then(async () => {
   const isLegacySmoke = process.argv.includes('--smoke-test');
   isSmokeMode = isLegacySmoke || Boolean(betaSmokeDir);
   const userDataDir = app.getPath('userData');
-  try {
-    fs.mkdirSync(userDataDir, { recursive: true });
-    // The live token stays in process memory; MCP is disabled in this distribution.
-  } catch {
-    // Ignore session token file write error
-  }
+  // The live token stays in process memory; no token file is created.
+  try { fs.mkdirSync(userDataDir, { recursive: true }); }
+  catch { dialog.showErrorBox('无法打开本地数据目录', '请检查目录权限后重试；原数据未改动。'); app.quit(); return; }
   agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
-  dualGateEngine = new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
+  dualGateEngine = beta.allowModels ? new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN) : null;
   auditLog = new AuditLog(path.join(userDataDir, 'audit-beta-safety'));
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();

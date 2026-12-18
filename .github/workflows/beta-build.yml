@@ -23,7 +23,7 @@ jobs:
           cache-dependency-path: glance-desktop/package-lock.json
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run test:beta
+      - run: npm test
       - run: npm run package:win -- "${{ runner.temp }}/workbench-beta"
       - uses: actions/upload-artifact@v4
         with:

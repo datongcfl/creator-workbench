@@ -38,7 +38,7 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
   onClose,
 }) => {
   const effectiveColorMode: ColorMode =
-    prefs.themeSlug === 'gothic' ? 'dark' : prefs.colorMode;
+    ASTRYX_THEMES[prefs.themeSlug]?.darkOnly ? 'dark' : prefs.colorMode;
 
   return (
     <div className="wb-appearance-panel">
@@ -90,7 +90,7 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
           label="明暗模式"
           size="sm"
           layout="fill"
-          isDisabled={prefs.themeSlug === 'gothic'}
+          isDisabled={ASTRYX_THEMES[prefs.themeSlug]?.darkOnly}
           disabledMessage="深蓝灰主题仅支持暗色模式"
         >
           <SegmentedControlItem value="dark" label="暗色模式（同步 GitHub）" />

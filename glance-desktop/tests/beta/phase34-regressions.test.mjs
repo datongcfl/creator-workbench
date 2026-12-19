@@ -16,7 +16,7 @@ const scratch = (t, prefix = 'wb-phase34-') => {
   return dir;
 };
 
-test('command resolution refuses non-whitelisted batch shims and PowerShell scripts', (t) => {
+test('command resolution refuses non-whitelisted batch shims and PowerShell scripts', { skip: process.platform !== 'win32' }, (t) => {
   const dir = scratch(t);
   const evil = path.join(dir, 'evil-tool.cmd');
   fs.writeFileSync(evil, '@"%~dp0node_modules\\evil\\index.js" %*\r\n');
@@ -49,7 +49,7 @@ test('command resolution refuses non-whitelisted batch shims and PowerShell scri
   assert.equal(selectExecutableCandidate(['/usr/bin/foo', '/usr/local/bin/foo'], 'linux'), '/usr/bin/foo');
 });
 
-test('whitelisted Windows batch shim resolves to a direct Node entry without shell execution', (t) => {
+test('whitelisted Windows batch shim resolves to a direct Node entry without shell execution', { skip: process.platform !== 'win32' }, (t) => {
   const dir = scratch(t);
   const shim = path.join(dir, 'codex.cmd');
   fs.writeFileSync(shim, '@"%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
@@ -64,7 +64,7 @@ test('whitelisted Windows batch shim resolves to a direct Node entry without she
   assert.equal(launch.resolvedPath, shim);
 });
 
-test('whitelisted Windows batch shim resolves sibling node_modules path but rejects traversal', (t) => {
+test('whitelisted Windows batch shim resolves sibling node_modules path but rejects traversal', { skip: process.platform !== 'win32' }, (t) => {
   const dir = scratch(t);
   const bin = path.join(dir, 'bin');
   const shim = path.join(bin, 'codex.cmd');

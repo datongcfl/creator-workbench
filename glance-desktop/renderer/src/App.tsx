@@ -43,6 +43,13 @@ interface ToastItem {
 
 const unavailableSources: DashboardSourceStates = { repos: 'failed', stars: 'failed', activity: 'failed' };
 
+const THEME_FONT_LOADERS: Partial<Record<WorkbenchState['themeSlug'], () => Promise<unknown>>> = {
+  stone: () => import('@astryxdesign/theme-stone/fonts.css'),
+  chocolate: () => import('@astryxdesign/theme-chocolate/fonts.css'),
+  gothic: () => import('@astryxdesign/theme-gothic/fonts.css'),
+  matcha: () => import('@astryxdesign/theme-matcha/fonts.css'),
+};
+
 function sourceStatus(source: SourceMeta | null): DashboardSourceStatus {
   if (!source) return 'failed';
   if (source.stale) return 'stale';
@@ -90,6 +97,19 @@ export const App: React.FC = () => {
   const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, latestTrace: null });
   const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
   const [focusToken, setFocusToken] = useState(0);
+
+  useEffect(() => {
+    const loader = THEME_FONT_LOADERS[wbState.themeSlug];
+    if (loader) void loader().catch(() => {});
+  }, [wbState.themeSlug]);
+
+  useEffect(() => {
+    if (wbState.fontPreset === 'wenkai') {
+      void import('lxgw-wenkai-screen-webfont/style.css').catch(() => {});
+    } else if (wbState.fontPreset === 'mono') {
+      void THEME_FONT_LOADERS.stone?.().catch(() => {});
+    }
+  }, [wbState.fontPreset]);
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');

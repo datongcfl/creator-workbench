@@ -280,8 +280,8 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     <>
       <div className="wb-ai-engine-bar" data-testid="ai-engine-bar">
         <div className="wb-ai-engine-bar-main">
-          <span className="wb-ai-engine-caption">
-            <Sparkles size={13} /> 当前 AI 引擎
+          <span className="wb-ai-engine-icon" aria-hidden="true" title="当前 AI 引擎">
+            <Sparkles size={13} />
           </span>
           {usableProviders.length === 0 ? (
             <button
@@ -297,6 +297,7 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
               className="wb-select wb-ai-engine-select"
               data-testid="ai-engine-select"
               aria-label="当前 AI 引擎"
+              title={activeProvider ? providerLabel(activeProvider) : '请选择 AI 引擎'}
               value={activeProvider?.id || ''}
               disabled={switching}
               onChange={(e) => { void handleSwitchEngine(e.target.value); }}
@@ -309,24 +310,23 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
               ))}
             </select>
           )}
-          {activeProvider && (
-            <span className="wb-meta wb-ai-engine-active">
-              当前：{providerLabel(activeProvider)}
-            </span>
-          )}
         </div>
         <div className="wb-ai-engine-actions">
           {latestTrace && !activeRun && (
             <button
               type="button"
               className="wb-ai-latest-trace"
-              title="查看最近一次 AI 调用详情"
+              title={`最近一次调用：${STATUS_LABEL[latestTrace.status]} · ${latestTrace.taskLabel}`}
+              aria-label={`最近一次调用：${STATUS_LABEL[latestTrace.status]} · ${latestTrace.taskLabel}`}
               onClick={() => {
                 setDrawerOpen(true);
                 void openTraceDetail(latestTrace.id);
               }}
             >
-              最近：{STATUS_LABEL[latestTrace.status]} · {latestTrace.taskLabel}
+              <span className={`wb-ai-trace-dot is-${latestTrace.status}`} aria-hidden="true" />
+              <span className="wb-ai-latest-trace-label">
+                {STATUS_LABEL[latestTrace.status]} · {latestTrace.taskLabel}
+              </span>
             </button>
           )}
           <Button
@@ -407,11 +407,11 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
                     {traceEngineLabel(detail)} · 耗时 {formatDuration(detail.durationMs)}
                   </span>
                 </div>
-                <div className="wb-meta">
+                <div className="wb-meta-wrap">
                   开始：{formatTime(detail.startedAt)} · 结束：{formatTime(detail.finishedAt)}
                   {detail.repoName ? ` · 仓库：${detail.repoName}` : ''}
                 </div>
-                <div className="wb-meta">
+                <div className="wb-meta-wrap">
                   调用目标：{detail.providerTarget || '—'} · 记录 ID：{detail.id}
                 </div>
                 {detail.parsedSummary && (

@@ -58,7 +58,7 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
       <Divider variant="subtle" />
 
       <div className="wb-panel-section">
-        <div className="wb-panel-label">主题配色（Meta Astryx 官方）</div>
+        <div className="wb-panel-label">主题配色</div>
         <div className="wb-theme-swatches">
           {(Object.keys(ASTRYX_THEMES) as ThemeSlug[]).map((slug) => {
             const meta = ASTRYX_THEMES[slug];
@@ -129,77 +129,78 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
 
       <Divider variant="subtle" />
 
-      <div className="wb-panel-section">
-        <div className="wb-panel-label">列表布局与表面风格</div>
-        <SegmentedControl
-          value={prefs.listLayout}
-          onChange={(v) => onUpdatePrefs({ listLayout: v as ListLayout })}
-          label="列表布局"
-          size="sm"
-          layout="fill"
-        >
-          <SegmentedControlItem value="card" label="卡片视图" />
-          <SegmentedControlItem value="compact" label="紧凑清单（高密度）" />
-        </SegmentedControl>
+      <details className="wb-panel-details">
+        <summary className="wb-panel-details-summary">
+          <span className="wb-panel-label">布局与列表偏好</span>
+          <span className="wb-panel-sublabel">密度、布局、概览列数与默认排序</span>
+        </summary>
+        <div className="wb-panel-section wb-panel-details-body">
+          <SegmentedControl
+            value={prefs.listLayout}
+            onChange={(v) => onUpdatePrefs({ listLayout: v as ListLayout })}
+            label="列表布局"
+            size="sm"
+            layout="fill"
+          >
+            <SegmentedControlItem value="card" label="卡片视图" />
+            <SegmentedControlItem value="compact" label="紧凑清单（高密度）" />
+          </SegmentedControl>
 
-        <SegmentedControl
-          value={prefs.surfaceStyle}
-          onChange={(v) => onUpdatePrefs({ surfaceStyle: v as SurfaceStyle })}
-          label="表面风格"
-          size="sm"
-          layout="fill"
-          isDisabled={prefs.listLayout === 'compact'}
-          disabledMessage="紧凑清单模式下固定使用轻量行样式"
-        >
-          <SegmentedControlItem value="card" label="实底卡片" />
-          <SegmentedControlItem value="flat" label="极简分隔线" />
-        </SegmentedControl>
+          <SegmentedControl
+            value={prefs.surfaceStyle}
+            onChange={(v) => onUpdatePrefs({ surfaceStyle: v as SurfaceStyle })}
+            label="表面风格"
+            size="sm"
+            layout="fill"
+            isDisabled={prefs.listLayout === 'compact'}
+            disabledMessage="紧凑清单模式下固定使用轻量行样式"
+          >
+            <SegmentedControlItem value="card" label="实底卡片" />
+            <SegmentedControlItem value="flat" label="极简分隔线" />
+          </SegmentedControl>
 
-        <SegmentedControl
-          value={prefs.density}
-          onChange={(v) => onUpdatePrefs({ density: v as Density })}
-          label="界面密度"
-          size="sm"
-          layout="fill"
-        >
-          {DENSITY_OPTIONS.map((item) => (
-            <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
-          ))}
-        </SegmentedControl>
+          <SegmentedControl
+            value={prefs.density}
+            onChange={(v) => onUpdatePrefs({ density: v as Density })}
+            label="界面密度"
+            size="sm"
+            layout="fill"
+          >
+            {DENSITY_OPTIONS.map((item) => (
+              <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
+            ))}
+          </SegmentedControl>
 
-        <SegmentedControl
-          value={String(prefs.overviewCols)}
-          onChange={(v) => onUpdatePrefs({ overviewCols: Number(v) as OverviewCols })}
-          label="概览页列数"
-          size="sm"
-          layout="fill"
-        >
-          <SegmentedControlItem value="3" label="概览：三栏全览" />
-          <SegmentedControlItem value="2" label="概览：双栏专注" />
-        </SegmentedControl>
-      </div>
+          <SegmentedControl
+            value={String(prefs.overviewCols)}
+            onChange={(v) => onUpdatePrefs({ overviewCols: Number(v) as OverviewCols })}
+            label="概览页列数"
+            size="sm"
+            layout="fill"
+          >
+            <SegmentedControlItem value="3" label="概览：三栏全览" />
+            <SegmentedControlItem value="2" label="概览：双栏专注" />
+          </SegmentedControl>
 
-      <Divider variant="subtle" />
-
-      <div className="wb-panel-section">
-        <div className="wb-panel-label">默认排序方式</div>
-        <SegmentedControl
-          value={prefs.sortBy}
-          onChange={(v) => onUpdatePrefs({ sortBy: v as SortBy })}
-          label="默认排序"
-          size="sm"
-          layout="fill"
-        >
-          {SORT_OPTIONS.map((item) => (
-            <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
-          ))}
-        </SegmentedControl>
-      </div>
+          <div className="wb-panel-label" style={{ marginTop: 4 }}>默认排序方式</div>
+          <SegmentedControl
+            value={prefs.sortBy}
+            onChange={(v) => onUpdatePrefs({ sortBy: v as SortBy })}
+            label="默认排序"
+            size="sm"
+            layout="fill"
+          >
+            {SORT_OPTIONS.map((item) => (
+              <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
+            ))}
+          </SegmentedControl>
+        </div>
+      </details>
 
       <Divider variant="subtle" />
 
       <div className="wb-panel-head" style={{ paddingBottom: 8 }}>
-        <span className="wb-panel-sublabel">快捷键：Ctrl+, 快速开关本面板</span>
+        <span className="wb-panel-sublabel">快捷键：Ctrl+K 搜索 · ↑↓ 切换 · Enter 打开 · Ctrl+, 外观</span>
         <Button
           label="恢复默认外观"
           variant="ghost"

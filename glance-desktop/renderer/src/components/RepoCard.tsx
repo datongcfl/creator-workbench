@@ -234,10 +234,12 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         <div className="wb-compact-main">
           <div className="wb-repo-title-wrap">
             {currentStatus && (
-              <StatusDot
-                variant={STATUS_VARIANT[currentStatus]}
-                label={REPO_STATUS_LABELS[currentStatus]}
-              />
+              <span title={REPO_STATUS_LABELS[currentStatus]} style={{ display: 'inline-flex' }}>
+                <StatusDot
+                  variant={STATUS_VARIANT[currentStatus]}
+                  label={REPO_STATUS_LABELS[currentStatus]}
+                />
+              </span>
             )}
             <span className="wb-repo-title" title={item.description ? `${item.title} — ${item.description}` : item.title}>
               {item.title}
@@ -294,10 +296,12 @@ export const RepoCard: React.FC<RepoCardProps> = ({
       <div className="wb-repo-head">
         <div className="wb-repo-title-wrap">
           {currentStatus && (
-            <StatusDot
-              variant={STATUS_VARIANT[currentStatus]}
-              label={REPO_STATUS_LABELS[currentStatus]}
-            />
+            <span title={REPO_STATUS_LABELS[currentStatus]} style={{ display: 'inline-flex' }}>
+              <StatusDot
+                variant={STATUS_VARIANT[currentStatus]}
+                label={REPO_STATUS_LABELS[currentStatus]}
+              />
+            </span>
           )}
           <span className="wb-repo-title" title={item.title}>
             {item.title}
@@ -305,9 +309,6 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         </div>
 
         <div className="wb-repo-badges">
-          {currentStatus && (
-            <Badge label={REPO_STATUS_LABELS[currentStatus]} variant="neutral" />
-          )}
           {item.visibilityLabel && (
             <span className="wb-vis-tag">{item.visibilityLabel}</span>
           )}
@@ -328,7 +329,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
       )}
 
       <div className="wb-repo-foot">
-        <div className="wb-meta">
+        <div className="wb-meta-row" title={`${item.language} · ${item.metaText}`}>
           <span>{item.language}</span>
           <span>·</span>
           <span>{item.metaText}</span>

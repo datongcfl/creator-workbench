@@ -79,8 +79,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [lastAiResult, setLastAiResult] = useState<GeneratePatrolJobsResult | null>(null);
   const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
+  const [expandedContracts, setExpandedContracts] = useState<Record<string, boolean>>({});
   const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
   const [jobActionId, setJobActionId] = useState<string | null>(null);
+  const [moreOpenJobId, setMoreOpenJobId] = useState<string | null>(null);
   const [rejectOpenId, setRejectOpenId] = useState<string | null>(null);
   const [rejectNote, setRejectNote] = useState('');
   const [rejectPromote, setRejectPromote] = useState(false);
@@ -113,6 +115,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     try {
       const next = await window.workbenchAPI.getPatrolWorkspace();
       if (requestId !== workspaceRequest.current) return;
+      policiesRef.current = next?.policies || {};
       setWorkspace(next);
       setWorkspaceError(null);
     } catch (err) {
@@ -678,68 +681,70 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             </Card>
           )}
 
-          <div className="wb-kpi-grid">
-            <div className="wb-kpi-btn">
-              <span className="wb-kpi-num">{newCount}</span>
-              <span className="wb-kpi-label">新增变化</span>
-            </div>
-            <div className="wb-kpi-btn">
-              <span className="wb-kpi-num">{activeJobs.length}</span>
-              <span className="wb-kpi-label">待派发工单</span>
-            </div>
-            <div className="wb-kpi-btn">
-              <span className="wb-kpi-num">{managedRepoCount}</span>
-              <span className="wb-kpi-label">托管仓库数</span>
-            </div>
-            <div className="wb-kpi-btn">
-              <span className="wb-kpi-num">{suppressedCount}</span>
-              <span className="wb-kpi-label">已降噪条数</span>
-            </div>
+          <div className="wb-patrol-summary" data-testid="patrol-summary-strip">
+            <span>托管 {managedRepoCount} 仓</span>
+            <span aria-hidden="true">·</span>
+            <span>新增变化 {newCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>待派发 {activeJobs.length}</span>
+            <span aria-hidden="true">·</span>
+            <span>已降噪 {suppressedCount}</span>
           </div>
 
-          <SegmentedControl
-            value={jobListMode}
-            onChange={(value) => setJobListMode(value as 'active' | 'history')}
-            label="维护工单列表状态"
-            size="sm"
-            layout="fill"
-          >
-            <SegmentedControlItem value="active" label={`待处理 (${activeJobs.length})`} data-testid="patrol-jobs-active-tab" />
-            <SegmentedControlItem value="history" label={`历史记录 (${historyJobs.length})`} data-testid="patrol-jobs-history-tab" />
-          </SegmentedControl>
-
-          <div className="wb-chip-row">
-            {JOB_ORIGIN_FILTERS.map((filter) => (
+          <div className="wb-chip-row wb-patrol-filter-bar">
+            <div className="wb-chip-row">
+              {JOB_ORIGIN_FILTERS.map((filter) => (
+                <button
+                  key={filter.value}
+                  type="button"
+                  className={`wb-sort-chip${jobOriginFilter === filter.value ? ' is-active' : ''}`}
+                  aria-pressed={jobOriginFilter === filter.value}
+                  onClick={() => setJobOriginFilter(filter.value)}
+                >
+                  {filter.label}
+                </button>
+              ))}
+            </div>
+            <div className="wb-patrol-mode-switch">
               <button
-                key={filter.value}
                 type="button"
-                className={`wb-sort-chip${jobOriginFilter === filter.value ? ' is-active' : ''}`}
-                aria-pressed={jobOriginFilter === filter.value}
-                onClick={() => setJobOriginFilter(filter.value)}
+                className={`wb-sort-chip${jobListMode === 'active' ? ' is-active' : ''}`}
+                data-testid="patrol-jobs-active-tab"
+                aria-pressed={jobListMode === 'active'}
+                onClick={() => setJobListMode('active')}
               >
-                {filter.label}
+                待处理 ({activeJobs.length})
               </button>
-            ))}
-            <Button
-              label="+ 新建工单"
-              variant="secondary"
-              size="sm"
-              icon={<Plus size={13} />}
-              onClick={() => {
-                if (newJobOpen) {
-                  setNewJobOpen(false);
-                  return;
-                }
-                setNewJobRepoKey(newJobRepoOptions[0] ? `repo:${newJobRepoOptions[0].id}` : '');
-                setNewJobCategory('feature');
-                setNewJobPriority('P1');
-                setNewJobGate('standard');
-                setNewJobTitle('');
-                setNewJobRationale('');
-                setNewJobSteps('');
-                setNewJobOpen(true);
-              }}
-            />
+              <button
+                type="button"
+                className={`wb-sort-chip${jobListMode === 'history' ? ' is-active' : ''}`}
+                data-testid="patrol-jobs-history-tab"
+                aria-pressed={jobListMode === 'history'}
+                onClick={() => setJobListMode('history')}
+              >
+                历史 ({historyJobs.length})
+              </button>
+              <Button
+                label="新建工单"
+                variant="secondary"
+                size="sm"
+                icon={<Plus size={13} />}
+                onClick={() => {
+                  if (newJobOpen) {
+                    setNewJobOpen(false);
+                    return;
+                  }
+                  setNewJobRepoKey(newJobRepoOptions[0] ? `repo:${newJobRepoOptions[0].id}` : '');
+                  setNewJobCategory('feature');
+                  setNewJobPriority('P1');
+                  setNewJobGate('standard');
+                  setNewJobTitle('');
+                  setNewJobRationale('');
+                  setNewJobSteps('');
+                  setNewJobOpen(true);
+                }}
+              />
+            </div>
           </div>
 
           {newJobOpen && (
@@ -857,6 +862,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                 job,
                 mode: jobListMode,
                 expanded: Boolean(expandedJobIds[job.id]),
+                moreOpen: moreOpenJobId === job.id,
                 actionBusy: jobActionId === job.id,
                 rejectOpen: rejectOpenId === job.id,
                 rejectNote,
@@ -866,10 +872,19 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                 providers,
                 onOpenUrl,
                 onToggleExpanded: toggleJobExpanded,
+                onToggleMore: (jobId) => {
+                  setMoreOpenJobId((prev) => (prev === jobId ? null : jobId));
+                },
                 onCopyHandoff: (target) => { void handleCopyHandoff(target); },
                 onAccept: handleAcceptJob,
-                onToggleReject: toggleReject,
-                onDismiss: (target, action) => { void handleRuleDismiss(target, action); },
+                onToggleReject: (target) => {
+                  setMoreOpenJobId(null);
+                  toggleReject(target);
+                },
+                onDismiss: (target, action) => {
+                  setMoreOpenJobId(null);
+                  void handleRuleDismiss(target, action);
+                },
                 onRejectNoteChange: setRejectNote,
                 onRejectPromoteChange: setRejectPromote,
                 onRejectMarkAvoidChange: setRejectMarkAvoid,
@@ -892,6 +907,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         policies,
         providers,
         verifyDrafts,
+        expandedContracts,
+        onToggleContractExpanded: (repoKey) => {
+          setExpandedContracts((prev) => ({ ...prev, [repoKey]: !prev[repoKey] }));
+        },
         savePolicyPatch,
         onVerifyDraftChange: (repoKey, value) => {
           setVerifyDrafts((prev) => ({ ...prev, [repoKey]: value }));

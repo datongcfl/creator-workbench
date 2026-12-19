@@ -20,19 +20,19 @@ interface LastTestResult {
   at: string;
 }
 
-const OUTBOUND_MCP_TOOLS = [
-  'workbench_get_diagnostics',
-  'workbench_list_ai_traces',
-  'workbench_get_ai_trace_detail',
-  'workbench_list_work_orders',
-  'workbench_get_guardrails_and_rules',
-  'workbench_list_parts_catalog',
-  'workbench_list_repos_meta',
-  'workbench_get_audit_log',
-  'workbench_search_parts',
-  'workbench_save_part_catalog_item',
-  'workbench_create_work_order',
-  'workbench_add_guardrail',
+const OUTBOUND_MCP_TOOLS: Array<{ name: string; desc: string }> = [
+  { name: 'workbench_get_diagnostics', desc: '读取工作台健康与同步诊断快照' },
+  { name: 'workbench_list_ai_traces', desc: '列出近期 AI 调用过程摘要' },
+  { name: 'workbench_get_ai_trace_detail', desc: '查看单次 AI 调用输入与原始输出' },
+  { name: 'workbench_list_work_orders', desc: '读取待处理与历史维护工单' },
+  { name: 'workbench_get_guardrails_and_rules', desc: '读取全局与单仓红线及降噪规则' },
+  { name: 'workbench_list_parts_catalog', desc: '读取个人开源配件库记录' },
+  { name: 'workbench_list_repos_meta', desc: '读取仓库中文备注、状态与本地路径' },
+  { name: 'workbench_get_audit_log', desc: '读取当前账号可见的本地审计日志' },
+  { name: 'workbench_search_parts', desc: '按关键词检索 GitHub 开源配件候选' },
+  { name: 'workbench_save_part_catalog_item', desc: '受控写入/更新个人配件库标注' },
+  { name: 'workbench_create_work_order', desc: '受控创建待审 L0 维护工单草稿' },
+  { name: 'workbench_add_guardrail', desc: '受控新增全局或指定仓库维护红线' },
 ];
 
 interface ModelSettingsPaneProps {
@@ -460,10 +460,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     <div className="wb-repo-card-inner">
                       <div className="wb-repo-head">
                         <div className="wb-repo-title-wrap">
-                          <StatusDot
-                            variant={isActive ? 'success' : 'neutral'}
-                            label={isActive ? '默认引擎' : '备用'}
-                          />
                           <span className="wb-repo-title">{p.name}</span>
                         </div>
                         {isActive && <Badge label="当前默认" variant="success" />}
@@ -573,7 +569,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                           </div>
                           <Badge label={c.command} variant="info" />
                         </div>
-                        <div className="wb-meta" title={c.resolvedPath}>
+                        <div className="wb-meta-wrap wb-cli-cmd" title={c.resolvedPath}>
                           路径：{c.resolvedPath}
                         </div>
                         <div className="wb-editor-row">
@@ -621,12 +617,11 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     <div className="wb-repo-card-inner">
                       <div className="wb-repo-head">
                         <div className="wb-repo-title-wrap">
-                          <StatusDot variant={isActive ? 'success' : 'neutral'} label={isActive ? '默认' : '备用'} />
                           <span className="wb-repo-title">{p.name}</span>
                         </div>
                         {isActive && <Badge label="当前默认" variant="success" />}
                       </div>
-                      <div className="wb-meta">
+                      <div className="wb-meta-wrap wb-cli-cmd" title={`${p.command} ${p.args.join(' ')}`}>
                         命令：{p.command} {p.args.join(' ')}
                       </div>
                       <div className="wb-editor-row">
@@ -696,7 +691,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                 />
               </div>
               <div className="wb-repo-card-inner" style={{ gap: 6 }} data-testid="mcp-local-actions-panel">
-                <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, cursor: 'pointer' }}>
+                <label className="wb-checkbox-label">
                   <input
                     type="checkbox"
                     data-testid="mcp-local-actions-toggle"
@@ -704,9 +699,9 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     disabled={mcpSaving}
                     onChange={() => { void handleToggleMcpLocalActions(); }}
                   />
-                  允许外部 MCP 执行受控本地动作
+                  <span>允许外部 MCP 执行受控本地动作</span>
                 </label>
-                <div className="wb-meta" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                <div className="wb-meta-wrap">
                   当前模式：{mcpLocalActionsEnabled ? '已授权受控本地动作（可一键撤销）' : '纯只读'}
                 </div>
                 {mcpLocalActionsEnabled && (
@@ -720,23 +715,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
               </div>
               {outboundError && (
                 <Banner status="error" title="对外只读 MCP 配置读取失败" description={outboundError} collapsible={false} />
-              )}
-              <div className="wb-ai-mcp-tool-list">
-                {OUTBOUND_MCP_TOOLS.map((tool) => (
-                  <div key={tool} className="wb-ai-mcp-tool-row">
-                    <code>{tool}</code>
-                  </div>
-                ))}
-              </div>
-              {outboundInfo?.scriptPath && (
-                <div className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
-                  脚本：{outboundInfo.scriptPath}
-                </div>
-              )}
-              {outboundInfo?.userDataDir && (
-                <div className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
-                  用户数据目录：{outboundInfo.userDataDir}
-                </div>
               )}
               <div className="wb-panel-label">mcpServers 配置（直接复制到外部 Agent）</div>
               <pre className="wb-ai-pre wb-ai-mcp-config" data-testid="outbound-mcp-config">
@@ -762,6 +740,31 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                   onClick={() => { void handleProbeMcp(); }}
                 />
               </div>
+              <details className="wb-mcp-details">
+                <summary className="wb-mcp-details-summary">
+                  查看已暴露的 {OUTBOUND_MCP_TOOLS.length} 个 MCP 工具与路径
+                </summary>
+                <div className="wb-mcp-details-body">
+                  <div className="wb-ai-mcp-tool-list">
+                    {OUTBOUND_MCP_TOOLS.map((tool) => (
+                      <div key={tool.name} className="wb-ai-mcp-tool-row">
+                        <code>{tool.name}</code>
+                        <span className="wb-meta-wrap">{tool.desc}</span>
+                      </div>
+                    ))}
+                  </div>
+                  {outboundInfo?.scriptPath && (
+                    <div className="wb-meta-wrap wb-cli-cmd">
+                      脚本：{outboundInfo.scriptPath}
+                    </div>
+                  )}
+                  {outboundInfo?.userDataDir && (
+                    <div className="wb-meta-wrap wb-cli-cmd">
+                      用户数据目录：{outboundInfo.userDataDir}
+                    </div>
+                  )}
+                </div>
+              </details>
               {mcpProbe && (
                 <div
                   className={`wb-ai-test-result${mcpProbe.ok ? ' is-ok' : ' is-error'}`}

@@ -84,6 +84,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const homeLabel = owner ? `回到我的 GitHub 主页 (@${owner})` : '回到我的 GitHub 主页';
   const compactFallback = owner ? `github.com/${owner}` : 'github.com';
+  const showBrowserControls = mode !== 'overview';
 
   return (
     <header className={`wb-topbar${loading ? ' is-loading' : ''}`}>
@@ -110,45 +111,53 @@ export const TopBar: React.FC<TopBarProps> = ({
         </SegmentedControl>
       </div>
 
-      <div className="wb-topbar-center">
-        <span title="后退 (Alt+←)" style={{ display: 'inline-flex' }}>
-          <IconButton
-            label="后退"
-            icon={<ArrowLeft size={15} />}
-            variant="ghost"
-            size="sm"
-            isDisabled={!canGoBack}
-            onClick={onBack}
-          />
-        </span>
-        <span title="前进 (Alt+→)" style={{ display: 'inline-flex' }}>
-          <IconButton
-            label="前进"
-            icon={<ArrowRight size={15} />}
-            variant="ghost"
-            size="sm"
-            isDisabled={!canGoForward}
-            onClick={onForward}
-          />
-        </span>
-        <span title="刷新当前 GitHub 页面" style={{ display: 'inline-flex' }}>
-          <IconButton
-            label="刷新页面"
-            icon={<RotateCw size={15} />}
-            variant="ghost"
-            size="sm"
-            onClick={onReload}
-          />
-        </span>
-        <div className="wb-path-pill" title={url || githubHome || 'https://github.com'}>
-          {formatCompactUrl(url, compactFallback)}
-        </div>
+      <div className={`wb-topbar-center${showBrowserControls ? '' : ' is-overview'}`}>
+        {showBrowserControls ? (
+          <>
+            <span title="后退 (Alt+←)" style={{ display: 'inline-flex' }}>
+              <IconButton
+                label="后退"
+                icon={<ArrowLeft size={15} />}
+                variant="ghost"
+                size="sm"
+                isDisabled={!canGoBack}
+                onClick={onBack}
+              />
+            </span>
+            <span title="前进 (Alt+→)" style={{ display: 'inline-flex' }}>
+              <IconButton
+                label="前进"
+                icon={<ArrowRight size={15} />}
+                variant="ghost"
+                size="sm"
+                isDisabled={!canGoForward}
+                onClick={onForward}
+              />
+            </span>
+            <span title="刷新当前 GitHub 页面" style={{ display: 'inline-flex' }}>
+              <IconButton
+                label="刷新页面"
+                icon={<RotateCw size={15} />}
+                variant="ghost"
+                size="sm"
+                onClick={onReload}
+              />
+            </span>
+            <div className="wb-path-pill" title={url || githubHome || 'https://github.com'}>
+              {formatCompactUrl(url, compactFallback)}
+            </div>
+          </>
+        ) : (
+          <div className="wb-overview-context" title={owner ? `@${owner} · GitHub 工作台` : 'GitHub 工作台'}>
+            {owner ? `@${owner} · GitHub 工作台` : 'GitHub 工作台'}
+          </div>
+        )}
       </div>
 
       <div className="wb-topbar-right">
-        <span title="外观、字体与布局设置 (Ctrl+,)" style={{ display: 'inline-flex' }}>
+        <span title={`外观、字体与布局（当前：${themeLabel}）(Ctrl+,)`} style={{ display: 'inline-flex' }}>
           <Button
-            label={`外观 · ${themeLabel}`}
+            label="外观"
             variant={appearanceOpen ? 'secondary' : 'ghost'}
             size="sm"
             icon={<SlidersHorizontal size={14} />}
@@ -176,15 +185,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onRefreshData}
           />
         </span>
-        <span title="在系统默认浏览器中打开当前页面" style={{ display: 'inline-flex' }}>
-          <Button
-            label="浏览器"
-            variant="secondary"
-            size="sm"
-            icon={<ExternalLink size={14} />}
-            onClick={onOpenExternal}
-          />
-        </span>
+        {showBrowserControls && (
+          <span title="在系统默认浏览器中打开当前页面" style={{ display: 'inline-flex' }}>
+            <Button
+              label="浏览器"
+              variant="secondary"
+              size="sm"
+              icon={<ExternalLink size={14} />}
+              onClick={onOpenExternal}
+            />
+          </span>
+        )}
       </div>
 
       <div className="wb-loading-line" />

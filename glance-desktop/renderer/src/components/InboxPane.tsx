@@ -318,14 +318,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                 key={item.id}
                 className={`wb-repo-card wb-inbox-item${isSelected ? ' is-current' : ''}`}
                 onClick={() => handleSelectItem(item, false)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                    e.preventDefault();
-                    handleSelectItem(item, false);
-                  }
-                }}
               >
                 <Card padding={3} variant="default">
                   <div className="wb-repo-card-inner">
@@ -339,11 +331,18 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                       />
                     </div>
 
-                    <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
+                    <button
+                      type="button"
+                      className="wb-inbox-title-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSelectItem(item, false);
+                      }}
+                    >
                       {item.title}
-                    </div>
+                    </button>
 
-                    <div className="wb-meta">
+                    <div className="wb-meta-row">
                       <span>@{item.author}</span>
                       <span>·</span>
                       <span>{item.updatedText}</span>

@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
-import { Kbd } from '@astryxdesign/core/Kbd';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -249,8 +249,8 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     Object.values(sourceStates).every(status => status === 'failed'));
   const sourceNotice = showConnectionNotice ? connectionNotice : null;
 
-  const renderKpiGrid = () => (
-    <div className="wb-kpi-grid">
+  const renderKpiGrid = (nested = false) => (
+    <div className={`wb-kpi-grid${nested ? ' is-nested' : ''}`}>
       <button
         type="button"
         className={`wb-kpi-btn${activeTab === 'all' ? ' is-active' : ''}`}
@@ -344,7 +344,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   );
 
   const renderRepoMetaStatus = () => (repos.length > 0 || stars.length > 0) && (
-    <div data-testid="beta-repo-meta" data-meta-state={repoMetaPhase} className="wb-meta" role="status">
+    <div data-testid="beta-repo-meta" data-meta-state={repoMetaPhase} className="wb-meta-row" role="status">
       {repoMetaPhase === 'failed' ? <>
         <span>备注未加载，暂不能编辑或置顶。{repoMetaError}</span>
         <Button label="重试加载仓库备注" variant="secondary" size="sm" onClick={onRetryRepoMeta} />
@@ -506,7 +506,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         <div className="wb-col">
           <Card padding={3} variant="default">
             <Heading level={5} className="wb-section-heading">CLI 账号概览</Heading>
-            <div style={{ marginTop: 10 }}>{renderKpiGrid()}</div>
+            <div style={{ marginTop: 10 }}>{renderKpiGrid(true)}</div>
             <div style={{ marginTop: 10 }}>
               <Text type="supporting" size="sm" color="secondary">
                 最近活跃：{summary?.latestUpdate ?? '—'} · @{summary?.owner ?? '—'}
@@ -535,7 +535,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         <div className="wb-col">
           {renderSearchAndTabs(false)}
           {renderRepoMetaStatus()}
-          {dataError && !sourceNotice && <div role="status">同步告警：{dataError}</div>}
+          {dataError && !sourceNotice && <Banner status="warning" title="同步告警" description={dataError} collapsible={false} />}
           <div data-testid="beta-first-sync" data-state={viewState} style={{ display: 'contents' }}>{renderMainList(overviewCols === 2 && listLayout === 'card')}</div>
         </div>
 
@@ -597,22 +597,8 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       {renderKpiGrid()}
       {renderSearchAndTabs(true)}
       {renderRepoMetaStatus()}
-      {dataError && !sourceNotice && <div role="status">同步告警：{dataError}</div>}
+      {dataError && !sourceNotice && <Banner status="warning" title="同步告警" description={dataError} collapsible={false} />}
       <div data-testid="beta-first-sync" data-state={viewState} style={{ display: 'contents' }}>{renderMainList()}</div>
-      <footer className="wb-kbd-footer">
-        <span className="wb-kbd-pair">
-          <Kbd keys="Ctrl+K" /> 搜索
-        </span>
-        <span className="wb-kbd-pair">
-          <Kbd keys="↑↓" /> 切换
-        </span>
-        <span className="wb-kbd-pair">
-          <Kbd keys="Enter" /> 打开
-        </span>
-        <span className="wb-kbd-pair">
-          <Kbd keys="Ctrl+," /> 外观
-        </span>
-      </footer>
     </aside>
   );
 };

@@ -61,8 +61,8 @@ export function renderPatrolGuardrailsView({
   const scopeOptions = guardrailScopeOptions(guardrails, policies, sortContractRepos(repos, repoMeta));
   const renderGuardrailGroup = (scopeKey: string, entries: GuardrailMap['global']) => (
     <div key={scopeKey} className="wb-panel-section" style={{ gap: 6 }}>
-      <div className="wb-panel-label">
-        {scopeKey === 'global' ? '全局红线' : `${repoNameByKey(scopeKey, repos)}（${scopeKey}）`}
+      <div className="wb-panel-label" title={scopeKey === 'global' ? undefined : scopeKey}>
+        {scopeKey === 'global' ? '全局红线' : repoNameByKey(scopeKey, repos)}
       </div>
       {entries.length === 0 ? (
         <span className="wb-meta">暂无维护红线</span>
@@ -144,39 +144,42 @@ export function renderPatrolGuardrailsView({
           <Shield size={14} />
         </div>
         {rules.length === 0 ? (
-          <span className="wb-meta">暂无降噪规则。对维护工单点「暂缓 7 天」或「忽略此类」后会出现在这里。</span>
-        ) : rules.map((rule) => (
-          <Card key={rule.id} padding={3} variant="default">
-            <div className="wb-repo-card-inner">
-              <div className="wb-repo-head">
-                <span className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
-                  {rule.repoKey === '*' ? '全局' : repoNameByKey(rule.repoKey, repos)} · {rule.category === '*' ? '全部类别' : CATEGORY_LABELS[rule.category]}
-                </span>
-                <Badge
-                  label={rule.action === 'ignore'
-                    ? '永久忽略'
-                    : (rule.until && Date.parse(rule.until) > Date.now() ? '暂缓中' : '已到期')}
-                  variant={rule.action === 'ignore' || !(rule.until && Date.parse(rule.until) > Date.now()) ? 'neutral' : 'info'}
-                />
+          <span className="wb-meta-wrap">暂无降噪规则。对维护工单点「暂缓 7 天」或「忽略此类」后会出现在这里。</span>
+        ) : rules.map((rule) => {
+          const fingerprintLabel = rule.fingerprint === '*' ? '全部（此类）' : rule.fingerprint;
+          return (
+            <Card key={rule.id} padding={3} variant="default">
+              <div className="wb-repo-card-inner">
+                <div className="wb-repo-head">
+                  <span className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
+                    {rule.repoKey === '*' ? '全局' : repoNameByKey(rule.repoKey, repos)} · {rule.category === '*' ? '全部类别' : CATEGORY_LABELS[rule.category]}
+                  </span>
+                  <Badge
+                    label={rule.action === 'ignore'
+                      ? '永久忽略'
+                      : (rule.until && Date.parse(rule.until) > Date.now() ? '暂缓中' : '已到期')}
+                    variant={rule.action === 'ignore' || !(rule.until && Date.parse(rule.until) > Date.now()) ? 'neutral' : 'info'}
+                  />
+                </div>
+                <div className="wb-meta-wrap" title={`匹配指纹：${fingerprintLabel}`}>
+                  {rule.action === 'snooze' && rule.until ? `暂缓至 ${new Date(rule.until).toLocaleString('zh-CN')}` : '已忽略此类提醒'}
+                  {rule.reason ? ` · ${rule.reason}` : ''}
+                </div>
+                <div className="wb-editor-row">
+                  <span className="wb-meta" title={`匹配指纹：${fingerprintLabel}`}>
+                    范围：{rule.fingerprint === '*' ? '同类别全部提醒' : '指定规则指纹'}
+                  </span>
+                  <Button
+                    label="恢复提醒"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onRestoreRule(rule.id)}
+                  />
+                </div>
               </div>
-              <div className="wb-meta">
-                {rule.action === 'snooze' && rule.until ? `暂缓至 ${new Date(rule.until).toLocaleString('zh-CN')}` : '已忽略此类提醒'}
-                {rule.reason ? ` · ${rule.reason}` : ''}
-              </div>
-              <div className="wb-editor-row">
-                <span className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
-                  指纹：{rule.fingerprint === '*' ? '全部（此类）' : rule.fingerprint}
-                </span>
-                <Button
-                  label="恢复提醒"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => onRestoreRule(rule.id)}
-                />
-              </div>
-            </div>
-          </Card>
-        ))}
+            </Card>
+          );
+        })}
       </div>
     </div>
   );

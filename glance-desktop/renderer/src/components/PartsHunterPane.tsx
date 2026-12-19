@@ -588,36 +588,42 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               size="sm"
               data-testid="parts-query-input"
             />
-            <Button
-              label="找配件"
-              variant="primary"
-              size="sm"
-              data-testid="parts-search-rule-btn"
-              isLoading={loadingMode === 'rule'}
-              onClick={() => handleHunt(undefined, false)}
-            />
-            <Button
-              label="AI 选型推荐"
-              variant="secondary"
-              size="sm"
-              icon={<Sparkles size={13} />}
-              data-testid="parts-search-ai-btn"
-              isLoading={loadingMode === 'ai'}
-              onClick={() => handleHunt(undefined, true)}
-            />
+            <div className="wb-parts-search-actions">
+              <Button
+                label="找配件"
+                variant="primary"
+                size="sm"
+                data-testid="parts-search-rule-btn"
+                isLoading={loadingMode === 'rule'}
+                onClick={() => handleHunt(undefined, false)}
+              />
+              <Button
+                label="AI 选型推荐"
+                variant="secondary"
+                size="sm"
+                icon={<Sparkles size={13} />}
+                data-testid="parts-search-ai-btn"
+                isLoading={loadingMode === 'ai'}
+                onClick={() => handleHunt(undefined, true)}
+              />
+            </div>
           </div>
 
           <div className="wb-chip-row">
-            {QUICK_NEEDS.map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                className="wb-sort-chip is-active"
-                onClick={() => handleHunt(tag, false)}
-              >
-                {tag}
-              </button>
-            ))}
+            {QUICK_NEEDS.map((tag) => {
+              const isSelected = query.trim() === tag;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`wb-sort-chip${isSelected ? ' is-active' : ''}`}
+                  aria-pressed={isSelected}
+                  onClick={() => handleHunt(tag, false)}
+                >
+                  {tag}
+                </button>
+              );
+            })}
           </div>
 
           {!searchError && result && showAiConclusion && loadingMode !== 'rule' && (
@@ -636,7 +642,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                   </span>
                 </div>
                 {typeof result.evaluatedCount === 'number' && result.items.length > result.evaluatedCount && (
-                  <div className="wb-meta" data-testid="parts-ai-evaluated-note">
+                  <div className="wb-meta-wrap" data-testid="parts-ai-evaluated-note">
                     本次 AI 评估了前 {result.evaluatedCount} 个候选（共 {result.items.length} 个）；其余候选保留规则排序，未纳入评分。
                   </div>
                 )}
@@ -714,7 +720,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 />
               )}
               {result.localContextSummary && (
-                <div className="wb-meta">本地只读上下文：{result.localContextSummary}</div>
+                <div className="wb-meta-wrap">本地只读上下文：{result.localContextSummary}</div>
               )}
               {result.items.map((item) => {
                 const unevaluated = result.mode === 'ai' && typeof item.fitScore !== 'number';
@@ -722,6 +728,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 const liveCatalogEntry = catalogView(liveEntry);
                 const stance = liveEntry?.stance;
                 const stanceMeta = stance ? STANCE_META[stance] : null;
+                const hasFitScore = typeof item.fitScore === 'number';
+                const starInTags = hasFitScore && Boolean(stanceMeta);
                 const defaultAvoidCaution = '你此前已将该配件标为淘汰/避坑';
                 const oldAvoid = item.catalogEntry?.stance === 'avoid';
                 const staleAvoidCaution = oldAvoid && stance !== 'avoid'
@@ -738,24 +746,35 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                             {item.fullName}
                           </span>
                           <div className="wb-repo-badges">
-                            <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
-                            {item.safeLicense && <Badge label="许可初筛" variant="success" />}
-                            {item.alreadyInDeps && <Badge label="已在依赖中" variant="info" />}
-                            {stanceMeta && <Badge label={stanceMeta.label} variant={stanceMeta.variant} />}
-                            {typeof item.fitScore === 'number' && (
+                            {stanceMeta && (
+                              <Badge label={stanceMeta.label} variant={stanceMeta.variant} />
+                            )}
+                            {hasFitScore && (
                               <Badge label={`匹配 ${item.fitScore}`} variant="info" />
+                            )}
+                            {!starInTags && (
+                              <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
                             )}
                           </div>
                         </div>
+                        {(item.safeLicense || item.alreadyInDeps || starInTags) && (
+                          <div className="wb-part-tags">
+                            {starInTags && (
+                              <span className="wb-part-tag">★ {item.starsText}</span>
+                            )}
+                            {item.safeLicense && <span className="wb-part-tag">许可初筛</span>}
+                            {item.alreadyInDeps && <span className="wb-part-tag">已在依赖中</span>}
+                          </div>
+                        )}
                         {item.starState === 'unknown' || item.alreadyStarred == null ? (
                           <div className="wb-meta wb-source-status">收藏状态未完整核验</div>
                         ) : null}
                         <div className="wb-repo-desc">{item.description}</div>
                         {liveCatalogEntry?.note && (
-                          <div className="wb-meta">我的配件库备注：{liveCatalogEntry.note}</div>
+                          <div className="wb-meta-wrap">我的配件库备注：{liveCatalogEntry.note}</div>
                         )}
                         {unevaluated ? (
-                          <div className="wb-meta">
+                          <div className="wb-meta-wrap">
                             未纳入本次 AI 评估（超出前 {result.evaluatedCount} 个候选上限），保留规则排序。
                           </div>
                         ) : (
@@ -886,7 +905,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                           {entry.safeLicense ? ' · 许可初筛' : ''}
                         </div>
                         <div className="wb-repo-memo">我的备注：{entry.note || '（暂无备注）'}</div>
-                        <div className="wb-meta">
+                        <div className="wb-meta-wrap">
                           {entry.stance === 'avoid' && entry.adoptedInRepos.length > 0
                             ? `曾采用仓库（当前已标淘汰）：${adoptedNames}`
                             : `已采用仓库：${adoptedNames || '尚未记录'}`}

@@ -291,7 +291,7 @@ for (const { activeTab, source, empty, failed, unknown, noMatch, status } of sou
       const view = component('WorkspacePane');
       let tree = view.render(props);
       assert.equal(emptyState(tree).props.title, empty);
-      assert.match(text(tree), /同步告警： 收件箱暂不可用/);
+      assert.ok(nodes(tree).some(n => n.type === 'Banner' && n.props.status === 'warning' && n.props.title === '同步告警' && n.props.description === '收件箱暂不可用'));
       assert.ok(nodes(tree).some(n => n.props.className === 'wb-meta wb-source-status' && text(n) === status));
       assert.equal(emptyState(view.render({ ...props, searchQuery: 'filter' })).props.title, noMatch);
 
@@ -571,12 +571,14 @@ test('inbox has no dormant write UI and keyboard scrolling stays in an effect', 
 test('default and small typography retain the agreed minimums and narrow notices are not ellipsized', () => {
   const css = readFileSync(new URL('../../renderer/src/styles/app.css', import.meta.url), 'utf8');
   const scale = name => css.match(new RegExp('\\.wb-shell\\[data-font-scale="' + name + '"\\] \\{([^}]+)\\}'))?.[1];
-  for (const name of ['sm', 'md']) {
-    assert.match(scale(name), /--wb-size-kpi: 24px;/);
-    assert.match(scale(name), /--wb-size-title: 16px;/);
-    assert.match(scale(name), /--wb-size-desc: 14px;/);
-    assert.match(scale(name), /--wb-size-meta: 12px;/);
-  }
+  assert.match(scale('sm'), /--wb-size-kpi: 20px;/);
+  assert.match(scale('sm'), /--wb-size-title: 14\.5px;/);
+  assert.match(scale('sm'), /--wb-size-desc: 13px;/);
+  assert.match(scale('sm'), /--wb-size-meta: 12px;/);
+  assert.match(scale('md'), /--wb-size-kpi: 24px;/);
+  assert.match(scale('md'), /--wb-size-title: 15\.5px;/);
+  assert.match(scale('md'), /--wb-size-desc: 14px;/);
+  assert.match(scale('md'), /--wb-size-meta: 12px;/);
   assert.match(css, /\.wb-source-status \{[\s\S]*?white-space: normal;/);
   assert.match(css, /\.wb-connection-command \{[^}]*white-space: nowrap;[^}]*word-break: normal;/);
 });
@@ -662,9 +664,9 @@ test('patrol shows deleted provider wording, expired snooze, accurate KPI and op
   let tree = view.render(props);
   assert.match(text(tree), /原指派引擎已删除（请重新指派）/);
   assert.equal(text(tree).includes('p_deleted'), false);
-  const kpi = nodes(tree).find((node) => node.props?.className === 'wb-kpi-btn' && text(node).includes('已降噪条数'));
-  assert.ok(kpi);
-  assert.match(text(kpi), /(^|\s)0(\s|$)/);
+  const summaryStrip = nodes(tree).find((node) => node.props?.['data-testid'] === 'patrol-summary-strip');
+  assert.ok(summaryStrip);
+  assert.match(text(summaryStrip), /已降噪\s*0/);
   const repoButton = nodes(tree).find((node) => node.type === 'button' && text(node).includes('alpha'));
   assert.ok(repoButton);
   repoButton.props.onClick();
@@ -796,6 +798,10 @@ test('patrol dismiss keeps saved rules visible when the job update fails', async
   view.render(props);
   await view.effects();
   let tree = view.render(props);
+  const moreBtn = nodes(tree).find((node) => node.props?.['data-testid'] === 'patrol-job-more-btn');
+  assert.ok(moreBtn, 'more actions trigger should be rendered on active job card');
+  moreBtn.props.onClick();
+  tree = view.render(props);
   button(tree, '暂缓 7 天').props.onClick();
   await tick();
   await tick();
@@ -834,14 +840,15 @@ test('patrol merged job card keeps active actions and history-only terminal feed
   assert.ok(activeCard);
   assert.ok(nodes(activeCard).some((node) => node.props.label === '标记完成'));
   assert.equal(nodes(activeCard).some((node) => node.type === 'Badge' && node.props.label === '已打回'), false);
-  const seg = nodes(tree).find((node) => node.type === 'SegmentedControl' && node.props.label === '维护工单列表状态');
-  seg.props.onChange('history');
+  const historyTab = nodes(tree).find((node) => node.props?.['data-testid'] === 'patrol-jobs-history-tab');
+  assert.ok(historyTab);
+  historyTab.props.onClick();
   tree = view.render(props);
   const historyCard = nodes(tree).find((node) => node.props?.['data-testid'] === 'patrol-history-job-card');
   assert.ok(historyCard);
   assert.ok(nodes(historyCard).some((node) => node.type === 'Badge' && node.props.label === '已打回'));
   assert.equal(nodes(historyCard).some((node) => node.props.label === '标记完成'), false);
-  assert.equal(nodes(historyCard).some((node) => node.props.label === '打回 / 记红线'), false);
+  assert.equal(nodes(historyCard).some((node) => node.props.label === '打回' || node.props.label === '打回 / 记红线'), false);
   assert.equal(nodes(historyCard).some((node) => node.props['data-testid'] === 'patrol-job-feedback-note'), true);
 });
 

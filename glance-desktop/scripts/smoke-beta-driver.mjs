@@ -211,8 +211,7 @@ export async function runBetaSmoke(mainWindow, dir) {
     const log = document.querySelector('[data-testid="ai-process-log-button"]');
     const banner = document.querySelector('[data-testid="patrol-no-managed-banner"]');
     return Boolean(bar
-      && bar.textContent.includes('当前 AI 引擎')
-      && (bar.querySelector('[data-testid="ai-engine-select"]') || bar.textContent.includes('尚未接入 AI 引擎'))
+      && (bar.querySelector('[data-testid="ai-engine-select"][aria-label="当前 AI 引擎"]') || bar.textContent.includes('尚未接入 AI 引擎'))
       && log && log.textContent.includes('过程记录')
       && banner
       && banner.textContent.includes('尚未开启任何仓库的托管契约，AI 维护规划只会针对已开启契约的非归档仓库生成工单')
@@ -354,7 +353,8 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(`(() => {
     const latest = document.querySelector('.wb-ai-latest-trace');
     return Boolean(latest
-      && latest.textContent.includes('最近：成功 · AI 巡检总结')
+      && latest.textContent.includes('成功 · AI 巡检总结')
+      && (latest.getAttribute('aria-label') || '').includes('最近一次调用：成功 · AI 巡检总结')
       && !document.querySelector('[data-testid="ai-activity-banner"]'));
   })()`, 'M4 latest CLI trace summary after run finishes');
 
@@ -418,7 +418,7 @@ export async function runBetaSmoke(mainWindow, dir) {
       && text.includes(${JSON.stringify(alphaJob.brief.handoffPrompt)});
   })()`, 'M4 expanded job brief shows contextSummary, proposedSteps and full handoff prompt');
   await waitFor(cardButton(alphaTitle, '收起详情'), 'M4 collapse job brief control');
-  await waitFor(cardButton(alphaTitle, '打回 / 记红线'), 'open reject form');
+  await waitFor(cardButton(alphaTitle, '打回'), 'open reject form');
   await waitFor(`(() => {
     const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(alphaTitle)}));
     const input = card?.querySelector('input[placeholder="写下你否决的原因或必须遵守的约束..."]');
@@ -443,6 +443,13 @@ export async function runBetaSmoke(mainWindow, dir) {
     const job = jobs.find(item => item.fingerprint === alphaFingerprint);
     return job?.status === 'rejected' && (guardrails.byRepo?.['repo:1010'] || []).some(entry => entry.rule === '不要删除兼容层');
   }, 'reject status and guardrail');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(secondaryTitle)}));
+    const more = card?.querySelector('[data-testid="patrol-job-more-btn"]');
+    if (!more) return false;
+    more.click();
+    return true;
+  })()`, 'open secondary job more actions bar');
   await waitFor(cardButton(secondaryTitle, '暂缓 7 天'), 'snooze secondary job');
   await waitForDisk(() => {
     const jobs = readJsonFile(jobsFile).jobs || [];
@@ -471,7 +478,7 @@ export async function runBetaSmoke(mainWindow, dir) {
     return select.value === 'repo:1010';
   })()`, 'M3 select alpha target repo');
   await waitFor(`(() => {
-    const input = document.querySelector('input[placeholder="输入需求，如：暗色 Markdown 编辑器"]');
+    const input = document.querySelector('[data-testid="parts-query-input"]');
     if (!input) return false;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     setter.call(input, 'dark markdown editor');
@@ -541,7 +548,7 @@ export async function runBetaSmoke(mainWindow, dir) {
     return Boolean(entry && entry.stance === 'preferred' && entry.adoptedInRepos.includes('repo:1010'));
   }, 'M3 accepted parts job updates adoptedInRepos');
   await waitFor(`document.body.textContent.includes('已标记完成，并已将该配件沉淀至个人配件库')`, 'M3 parts completion toast');
-  await waitFor(activate('+ 新建工单'), 'M3 open manual work order form');
+  await waitFor(activate('新建工单'), 'M3 open manual work order form');
   await waitFor(`(() => {
     const repoSelect = document.querySelector('select[aria-label="新建工单目标仓库"]');
     const gateSelect = document.querySelector('select[aria-label="新建工单把关等级"]');
@@ -698,7 +705,7 @@ export async function runBetaSmoke(mainWindow, dir) {
     chip.click();
     return true;
   })()`, 'M3.6 filter parts jobs before reject');
-  await waitFor(secondaryJobCardButton('打回 / 记红线'), 'M3.6 open reject form for parts job');
+  await waitFor(secondaryJobCardButton('打回'), 'M3.6 open reject form for parts job');
   await waitFor(`(() => {
     const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)})
       && el.textContent.includes(${JSON.stringify(secondaryRepo)}));
@@ -755,6 +762,7 @@ export async function runBetaSmoke(mainWindow, dir) {
     const noTerminalActions = cards.every(card => {
       const labels = [...card.querySelectorAll('button')].map(el => el.textContent.trim());
       return !labels.includes('标记完成')
+        && !labels.includes('打回')
         && !labels.includes('打回 / 记红线')
         && !labels.includes('暂缓 7 天')
         && !labels.includes('忽略此类');

@@ -157,3 +157,27 @@ test('M3.6 bridge caches parts search for 3 minutes and clears it when the accou
   await bridge.searchParts({ query: 'dashboard charts', language: 'TypeScript' });
   assert.equal(searchCalls, 3, 'account stop must clear the parts search cache');
 });
+
+test('M3.6 parts search route post-checks identity after work and refuses stopped accounts', async () => {
+  let identity = { id: 101, login: 'sample' };
+  const bridge = createBridge({
+    initialOwner: '',
+    runGhRaw: async () => JSON.stringify(identity),
+    runGhJson: async (args) => {
+      if (String(args[1] || '').startsWith('search/repositories?')) return { items: [repoRow('one'), repoRow('two'), repoRow('three')] };
+      if (String(args[1] || '').startsWith('users/sample/starred')) return [];
+      throw new Error(`unexpected mocked command: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual(await bridge.verifyAccount(), { id: '101', login: 'sample' });
+  identity = { id: 202, login: 'other' };
+  await assert.rejects(
+    bridge.withAccountPartsRead(() => bridge.searchParts({ query: 'dashboard charts', language: 'TypeScript' })),
+    { code: 'GH_ACCOUNT_CHANGED' },
+  );
+  assert.equal(bridge.cache.size, 0);
+  await assert.rejects(
+    bridge.withAccountPartsRead(() => bridge.searchParts({ query: 'dashboard charts', language: 'TypeScript' })),
+    { code: 'GH_ACCOUNT_CHANGED' },
+  );
+});

@@ -57,7 +57,21 @@ function createAccountSession(readIdentity, onStop) {
     if (failure) throw failure;
     return result;
   }
-  return { get current() { return pinned; }, assertActive, stop, initial, verify, read };
+  // Public parts search still refuses stopped accounts and rechecks identity after
+  // the work completes (discarding the result on account switch), but avoids a
+  // redundant pre-request gh spawn when the account is already pinned.
+  async function readSearch(work) {
+    assertActive();
+    const identity = pinned || await initial();
+    let result;
+    let failure;
+    try { result = await work(identity); } catch (err) { failure = err; }
+    const completedAt = tick();
+    await verify({ since: completedAt });
+    if (failure) throw failure;
+    return result;
+  }
+  return { get current() { return pinned; }, assertActive, stop, initial, verify, read, readSearch };
 }
 async function pickFolderForAccount(check, showDialog) {
   const before = await check();

@@ -226,6 +226,7 @@ export function createBridge(options = {}) {
     options.onAccountStopped?.();
   });
   const withAccountRead = (work) => account.read(work);
+  const withAccountPartsRead = (work) => account.readSearch(work);
 
   const userDataDir =
     options.userDataDir !== undefined
@@ -1331,6 +1332,7 @@ export function createBridge(options = {}) {
   return {
     cache,
     withAccountRead,
+    withAccountPartsRead,
     verifyAccount: account.verify,
     recordWriteAudit,
     resolveOwner,
@@ -1565,11 +1567,13 @@ export function startBridgeServer(
         return true;
       };
       const accountReadRoutes = new Set(['/api/recovery-owned-repos', '/api/summary', '/api/repos', '/api/stars', '/api/activity',
-        '/api/refresh', '/api/inbox', '/api/inbox/detail', '/api/patrol', '/api/parts/search', '/api/repo/context']);
+        '/api/refresh', '/api/inbox', '/api/inbox/detail', '/api/patrol', '/api/repo/context']);
       // whoami does no additional work or data read beyond this single identity check.
       const sent = reqUrl.pathname === '/api/whoami'
         ? await dispatch(await bridge.verifyAccount())
-        : await (accountReadRoutes.has(reqUrl.pathname) ? bridge.withAccountRead(dispatch) : dispatch());
+        : reqUrl.pathname === '/api/parts/search'
+          ? await bridge.withAccountPartsRead(dispatch)
+          : await (accountReadRoutes.has(reqUrl.pathname) ? bridge.withAccountRead(dispatch) : dispatch());
       if (!sent) return;
 
       res.writeHead(statusCode, {

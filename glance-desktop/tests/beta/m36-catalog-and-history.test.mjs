@@ -197,3 +197,16 @@ test('M3.6 PatrolPane exposes active/history tabs, MCP source badges and feedbac
   assert.match(parts, /testId="parts-tab-catalog"/);
   assert.match(parts, /data-testid="parts-retry-ai-btn"/);
 });
+
+test('M3.6 desktop parts cache and dashboard repo cache are wired to the real dashboard payload shape', () => {
+  const main = fs.readFileSync(fileURLToPath(new URL('../../main.js', import.meta.url)), 'utf8');
+  assert.match(main, /const partsSearchCache = new Map\(\);/);
+  assert.match(main, /const PARTS_SEARCH_CACHE_TTL_MS = 3 \* 60 \* 1000;/);
+  assert.match(main, /const dashboardRepos = data\.repos\?\.items;/);
+  assert.match(main, /cacheAccountRepos\(accountId, dashboardRepos\);/);
+  assert.match(main, /refreshReposIndex\(accountId, dashboardRepos\);/);
+  assert.match(main, /const cached = getCachedAccountRepo\(accountId, repoKey\);/);
+  assert.match(main, /const cached = getCachedPartsSearch\(cacheKey\);/);
+  assert.match(main, /setCachedPartsSearch\(cacheKey, validated\);/);
+  assert.match(main, /partsSearchCache\.clear\(\);/);
+});

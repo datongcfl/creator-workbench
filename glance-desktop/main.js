@@ -1080,12 +1080,13 @@ function registerIpc() {
       },
     });
     if (!accountStopped && data.summary) updateBridgeOwner(data.summary.owner);
-    if (!accountStopped && Array.isArray(data.repos)) {
+    const dashboardRepos = data.repos?.items;
+    if (!accountStopped && Array.isArray(dashboardRepos)) {
       try {
         const accountId = currentAccountId || await checkedAccountId();
         if (!accountStopped && accountId) {
-          cacheAccountRepos(accountId, data.repos);
-          refreshReposIndex(accountId, data.repos);
+          cacheAccountRepos(accountId, dashboardRepos);
+          refreshReposIndex(accountId, dashboardRepos);
         }
       } catch {
         // Identity verification failures surface through the regular bridge error path.

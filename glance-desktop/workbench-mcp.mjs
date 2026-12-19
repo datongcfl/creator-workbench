@@ -70,17 +70,26 @@ function redactDeep(value) {
   return value;
 }
 
-function readDiagnosticsFile() {
+function readDiagnosticsSnapshot() {
+  const missingNotice = '运行态诊断快照尚未生成：工作台可能尚未启动，或 WORKBENCH_USER_DATA 指向了未初始化的数据目录。';
   try {
     const parsed = readJson(runtimeDiagnosticsPath(USER_DATA_DIR), null, validDiagnostics);
-    if (parsed) return parsed;
+    if (parsed) return { diagnostics: parsed, status: 'ok', notice: null };
   } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      if (err?.code === 'CONFIG_READ_FAILED') throw new Error(BOUND_ACCOUNT_ERROR);
-      throw err;
+    if (err?.code === 'CONFIG_READ_FAILED') {
+      return {
+        diagnostics: emptyRuntimeDiagnostics(PACKAGE_VERSION),
+        status: 'corrupt',
+        notice: '运行态诊断快照文件损坏或结构无效，已拒绝读取；请重启工作台，或检查并备份 runtime-diagnostics.json。',
+      };
     }
+    if (err?.code !== 'ENOENT') throw err;
   }
-  return emptyRuntimeDiagnostics(PACKAGE_VERSION);
+  return {
+    diagnostics: emptyRuntimeDiagnostics(PACKAGE_VERSION),
+    status: 'missing',
+    notice: missingNotice,
+  };
 }
 
 function resolveBoundAccountId() {
@@ -147,6 +156,7 @@ const TOOLS = [
         status: { type: 'string', description: 'Optional work order status filter' },
         repoKey: { type: 'string', description: 'Optional repository key filter, e.g. repo:123' },
         category: { type: 'string', enum: ['deps', 'bugfix', 'feature', 'hygiene'], description: 'Optional category filter' },
+        origin: { type: 'string', enum: ['patrol', 'parts', 'manual'], description: 'Optional work order origin filter' },
         limit: { type: 'number', description: 'Maximum entries to return (1-300, default 100)' },
       },
       additionalProperties: false,
@@ -155,7 +165,13 @@ const TOOLS = [
   {
     name: 'workbench_get_guardrails_and_rules',
     description: 'Read active repository guardrails and noise-suppression rules from the bound account local memory.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoKey: { type: 'string', description: 'Optional repository key filter, e.g. repo:123 (includes global guardrails and wildcard rules)' },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: 'workbench_list_parts_catalog',
@@ -172,11 +188,12 @@ const TOOLS = [
   },
   {
     name: 'workbench_list_repos_meta',
-    description: 'Read local repository notes, statuses, pinned flags and bound local folder paths for the bound account.',
+    description: 'Read local repository notes, statuses, pinned flags, bound local folder paths and managed patrol policies for the bound account.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Optional keyword filter over repo key, note and local path' },
+        query: { type: 'string', description: 'Optional keyword filter over repo key, note, local path, status and policy' },
+        onlyManaged: { type: 'boolean', description: 'Only return repositories whose managed patrol contract is enabled' },
       },
       additionalProperties: false,
     },
@@ -207,9 +224,12 @@ async function executeTool(name, args = {}) {
   const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
 
   if (name === 'workbench_get_diagnostics') {
-    const diagnostics = readDiagnosticsFile();
+    const snapshot = readDiagnosticsSnapshot();
     return {
-      ...diagnostics,
+      ...snapshot.diagnostics,
+      appRunning: snapshot.status === 'ok' ? snapshot.diagnostics.appRunning : false,
+      snapshotStatus: snapshot.status,
+      snapshotNotice: snapshot.notice,
       mcp: {
         serverName: 'creator-workbench-mcp',
         serverVersion: PACKAGE_VERSION,
@@ -257,12 +277,17 @@ async function executeTool(name, args = {}) {
     if (category !== null && !['deps', 'bugfix', 'feature', 'hygiene'].includes(category)) {
       throw new Error('category 无效');
     }
+    const origin = typeof input.origin === 'string' && input.origin.trim() ? input.origin.trim() : null;
+    if (origin !== null && !['patrol', 'parts', 'manual'].includes(origin)) {
+      throw new Error('origin 无效');
+    }
     const envelope = readMemoryFile(USER_DATA_DIR, accountId, 'jobs');
     const all = Array.isArray(envelope.jobs) ? envelope.jobs : [];
     const filtered = all
       .filter((job) => !status || job.status === status)
       .filter((job) => !repoKey || job.repoKey === repoKey)
       .filter((job) => !category || job.category === category)
+      .filter((job) => !origin || (job.origin || 'patrol') === origin)
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     const limit = parseLimit(input.limit, 100, 300);
     return {
@@ -275,9 +300,19 @@ async function executeTool(name, args = {}) {
 
   if (name === 'workbench_get_guardrails_and_rules') {
     const accountId = resolveBoundAccountId();
+    const repoKey = assertRepoKey(input.repoKey);
     const memory = readAccountMemory(USER_DATA_DIR, accountId);
-    const guardrails = memory.guardrails || { global: [], byRepo: {} };
-    const rules = Array.isArray(memory.rules?.rules) ? memory.rules.rules : [];
+    let guardrails = memory.guardrails || { global: [], byRepo: {} };
+    let rules = Array.isArray(memory.rules?.rules) ? memory.rules.rules : [];
+    if (repoKey) {
+      const global = Array.isArray(guardrails.global) ? guardrails.global : [];
+      const repoGuardrails = Array.isArray(guardrails.byRepo?.[repoKey]) ? guardrails.byRepo[repoKey] : [];
+      guardrails = {
+        global,
+        byRepo: repoGuardrails.length ? { [repoKey]: repoGuardrails } : {},
+      };
+      rules = rules.filter((rule) => rule && (rule.repoKey === repoKey || rule.repoKey === '*'));
+    }
     let guardrailCount = 0;
     for (const entry of guardrails.global || []) if (entry?.active) guardrailCount += 1;
     for (const list of Object.values(guardrails.byRepo || {})) {
@@ -326,13 +361,31 @@ async function executeTool(name, args = {}) {
 
   if (name === 'workbench_list_repos_meta') {
     const accountId = resolveBoundAccountId();
-    const byRepo = readAccountRepoMeta(USER_DATA_DIR, accountId);
+    if (input.onlyManaged !== undefined && typeof input.onlyManaged !== 'boolean') {
+      throw new Error('onlyManaged 必须为布尔值');
+    }
+    const onlyManaged = input.onlyManaged === true;
+    const byRepo = readAccountRepoMeta(USER_DATA_DIR, accountId) || {};
+    const policies = readMemoryFile(USER_DATA_DIR, accountId, 'policies');
+    const policiesByRepo = policies && policies.byRepo && typeof policies.byRepo === 'object' ? policies.byRepo : {};
+    const repoKeys = new Set([...Object.keys(byRepo), ...Object.keys(policiesByRepo)]);
     const q = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
-    const entries = Object.entries(byRepo || {})
-      .map(([repoKey, meta]) => ({ repoKey, ...(meta || {}) }))
+    const entries = [...repoKeys]
+      .map((repoKey) => ({
+        repoKey,
+        ...(byRepo[repoKey] || {}),
+        policy: policiesByRepo[repoKey] || null,
+      }))
+      .filter((entry) => !onlyManaged || (entry.policy && entry.policy.enabled === true))
       .filter((entry) => {
         if (!q) return true;
-        const haystack = [entry.repoKey, entry.note, entry.localPath, entry.status].join('\n').toLowerCase();
+        const haystack = [
+          entry.repoKey,
+          entry.note,
+          entry.localPath,
+          entry.status,
+          entry.policy ? JSON.stringify(entry.policy) : '',
+        ].join('\n').toLowerCase();
         return haystack.includes(q);
       });
     return {

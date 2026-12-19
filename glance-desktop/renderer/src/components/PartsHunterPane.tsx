@@ -11,6 +11,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { ExternalLink, Search, Sparkles, Star, Trash2 } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
 import type {
+  AiActivityPayload,
   GateLevel,
   ModelConfigPublic,
   PartCandidate,
@@ -22,6 +23,7 @@ import type {
 } from '../types';
 
 interface PartsHunterPaneProps {
+  aiActivity?: AiActivityPayload;
   repos: RepoItem[];
   repoMeta?: RepoMetaMap;
   hasActiveModel?: boolean;
@@ -104,6 +106,7 @@ function catalogView(entry: PartCatalogEntry | null | undefined): PartCandidate[
 }
 
 export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
+  aiActivity,
   repos,
   repoMeta = {},
   hasActiveModel = false,
@@ -431,6 +434,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       </div>
 
       <AiEngineBar
+        aiActivity={aiActivity}
         config={modelConfig}
         onConfigChange={onConfigChange}
         onOpenAccess={onOpenAccess}
@@ -535,7 +539,12 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 <div className="wb-ai-conclusion-head">
                   <Badge label="AI 选型结论" variant="info" />
                   <span className="wb-meta">
-                    由 {result.providerName || 'AI 引擎'} 提炼检索词「{result.effectiveQuery}」
+                    {result.mode === 'ai'
+                      ? `由 ${result.providerName || 'AI 引擎'} 提炼检索词「${result.effectiveQuery}」`
+                      : result.aiError
+                        ? `AI 选型已回退规则检索「${result.effectiveQuery}」`
+                        : `规则检索「${result.effectiveQuery}」`}
+                    {result.providerKind ? ` · ${result.providerKind === 'cli' ? '本机 CLI' : '云端 API'}` : ''}
                     {typeof result.durationMs === 'number' ? ` · 耗时 ${(result.durationMs / 1000).toFixed(1)}s` : ''}
                   </span>
                 </div>
@@ -558,6 +567,15 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 )}
               </div>
             </Card>
+          )}
+
+          {!loading && !searchError && result?.aiError && (
+            <Banner
+              status="warning"
+              title="AI 选型已回退规则检索"
+              description={result.aiError}
+              collapsible={false}
+            />
           )}
 
           {loading ? (
@@ -591,14 +609,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                   status="warning"
                   title="结果未完整核验"
                   description={result.truncationWarning || '仅展示已返回的候选与收藏状态。'}
-                />
-              )}
-              {result.aiError && (
-                <Banner
-                  status="warning"
-                  title="AI 选型已回退规则检索"
-                  description={result.aiError}
-                  collapsible={false}
                 />
               )}
               {result.localContextSummary && (

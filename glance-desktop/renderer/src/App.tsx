@@ -14,6 +14,7 @@ import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
   ActivityEvent,
+  AiActivityPayload,
   ColorMode,
   FilterTab,
   FirstRunNotice,
@@ -85,6 +86,7 @@ export const App: React.FC = () => {
   const [inboxCount, setInboxCount] = useState<number | null>(null);
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfigPublic | null>(null);
+  const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, latestTrace: null });
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -123,6 +125,7 @@ export const App: React.FC = () => {
     repoMetaPhaseRef.current = 'idle';
     setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setInboxCount(null); setInboxError(null); setSearchQuery(''); setToasts([]);
     setLeftSection('repos'); setAppearanceOpen(false); setSourceStates(unavailableSources);
+    setAiActivity({ activeRun: null, latestTrace: null });
     setDataError(notice.title); setConnectionNotice(notice); setRefreshingData(false);
   }, []);
 
@@ -202,6 +205,25 @@ export const App: React.FC = () => {
       showToast('本地巡检设置无法读取；原文件未改动。', 'error');
     });
 
+    const unsubAiActivity = typeof window.workbenchAPI.onAiActivity === 'function'
+      ? window.workbenchAPI.onAiActivity((payload: AiActivityPayload) => {
+          if (accountStopped.current) {
+            setAiActivity({ activeRun: null, latestTrace: null });
+            return;
+          }
+          const nextActiveRun = payload?.activeRun || null;
+          const nextTrace = payload?.latestTrace || null;
+          setAiActivity((prev) => ({
+            activeRun: nextActiveRun,
+            latestTrace: nextTrace || (nextActiveRun ? prev.latestTrace : null),
+          }));
+          if (nextTrace && typeof window.workbenchAPI.getModelConfig === 'function') {
+            window.workbenchAPI.getModelConfig()
+              .then((next) => { if (!accountStopped.current) setModelConfig(next); })
+              .catch(() => { /* callsToday refresh is best-effort */ });
+          }
+        })
+      : () => {};
     const unsubState = window.workbenchAPI.onState((next) => {
       setWbState(next);
       if (next.accountNotice) stopForAccountChange(next.accountNotice);
@@ -226,6 +248,7 @@ export const App: React.FC = () => {
 
     return () => {
       unsubRepos();
+      unsubAiActivity();
       unsubState();
       unsubSearch();
       unsubAppearance();
@@ -422,6 +445,7 @@ export const App: React.FC = () => {
     if (leftSection === 'inbox') {
       return (
         <InboxPane
+          aiActivity={aiActivity}
           hasActiveModel={hasActiveModel}
           modelConfig={modelConfig}
           onConfigChange={setModelConfig}
@@ -435,6 +459,7 @@ export const App: React.FC = () => {
     if (leftSection === 'patrol') {
       return (
         <PatrolPane
+          aiActivity={aiActivity}
           autoPatrolHours={modelConfig?.autoPatrolHours ?? 0}
           hasActiveModel={hasActiveModel}
           modelConfig={modelConfig}
@@ -452,6 +477,7 @@ export const App: React.FC = () => {
     if (leftSection === 'parts') {
       return (
         <PartsHunterPane
+          aiActivity={aiActivity}
           repos={repos}
           repoMeta={repoMeta}
           hasActiveModel={hasActiveModel}

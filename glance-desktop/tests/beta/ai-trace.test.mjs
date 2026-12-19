@@ -69,10 +69,19 @@ test('redactSensitiveText replaces every secret pattern and truncates with the r
   assert.match(redacted, /\[REDACTED\]/);
   assert.match(redacted, /结尾中文/);
   assert.equal(redacted.includes('github_pat_SECRET'), false);
-  assert.equal(redactSensitiveText('abcdefghijklmnopqrstuvwxyz', 10), 'abcdefghij…（已截断）');
+  assert.equal(redactSensitiveText('abcdefghijklmnopqrstuvwxyz', 10), 'abcd…（已截断）');
+  assert.equal(redactSensitiveText('abcdefghijklmnopqrstuvwxyz', 10).length, 10);
   const shortened = redactSensitiveText('x'.repeat(1500), 1000);
-  assert.equal(shortened.length, '…（已截断）'.length + 1000);
+  assert.equal(shortened.length, 1000);
   assert.ok(shortened.endsWith('…（已截断）'));
+  const jsonSecret = '{"apiKey":"raw_secret_123456","authorization":"Bearer raw_token_123456"}';
+  const jsonRedacted = redactSensitiveText(jsonSecret, 8000);
+  assert.equal(jsonRedacted.includes('raw_secret_123456'), false);
+  assert.equal(jsonRedacted.includes('raw_token_123456'), false);
+  assert.match(jsonRedacted, /\[REDACTED\]/);
+  for (const maxLen of [0, 1, 6, 7, 50]) {
+    assert.ok(redactSensitiveText('长'.repeat(200), maxLen).length <= maxLen, `maxLen ${maxLen}`);
+  }
 });
 
 test('AiTraceStore redacts all persisted fields, caps field sizes and keeps account/machine files isolated', (t) => {
@@ -119,12 +128,12 @@ test('AiTraceStore redacts all persisted fields, caps field sizes and keeps acco
     assert.ok(typeof stored[key] === 'string');
     assert.ok(stored[key].endsWith('…（已截断）') || stored[key].includes('[REDACTED]') || stored[key].length < 200, key);
   }
-  assert.ok(stored.systemPromptPreview.length <= LIMITS.systemPromptPreview + '…（已截断）'.length);
-  assert.ok(stored.inputSummary.length <= LIMITS.inputSummary + '…（已截断）'.length);
-  assert.ok(stored.rawOutput.length <= LIMITS.rawOutput + '…（已截断）'.length);
-  assert.ok(stored.stderrPreview.length <= LIMITS.stderrPreview + '…（已截断）'.length);
-  assert.ok(stored.parsedSummary.length <= LIMITS.parsedSummary + '…（已截断）'.length);
-  assert.ok(stored.error.length <= LIMITS.error + '…（已截断）'.length);
+  assert.ok(stored.systemPromptPreview.length <= LIMITS.systemPromptPreview);
+  assert.ok(stored.inputSummary.length <= LIMITS.inputSummary);
+  assert.ok(stored.rawOutput.length <= LIMITS.rawOutput);
+  assert.ok(stored.stderrPreview.length <= LIMITS.stderrPreview);
+  assert.ok(stored.parsedSummary.length <= LIMITS.parsedSummary);
+  assert.ok(stored.error.length <= LIMITS.error);
 
   AiTraceStore.appendTrace(dir, {
     id: 'tr_test_202_1',
@@ -330,4 +339,62 @@ test('runtime diagnostics redacts secrets and clears account binding plus memory
   assert.equal(validDiagnostics(recovered), true);
   assert.equal(fs.existsSync(`${file}.corrupt.bak`), true);
   assert.equal(validDiagnostics(readRuntimeDiagnostics(dir)), true);
+});
+
+test('runtime diagnostics hard-clips >1200-char secret-bearing errors, readError and provider.target before validation', (t) => {
+  const dir = scratch(t);
+  const longSecret = `开头 ${SECRETS.join(' ')} ${'错'.repeat(1400)} 结尾`;
+  const input = {
+    ...emptyRuntimeDiagnostics('1.2.5-beta.3'),
+    appRunning: true,
+    policy: emptyPolicy(),
+    account: { bound: true, accountId: '101', owner: `octocat ${SECRETS[1]}`, stopped: false },
+    models: {
+      activeId: `p1-${'x'.repeat(300)}`,
+      activeName: `DeepSeek ${'名'.repeat(300)}`,
+      activeKind: 'api',
+      callsToday: 3,
+      dailyLimit: 40,
+      lastPatrolAt: null,
+      readError: longSecret,
+      providers: [{
+        id: `p1-${'x'.repeat(300)}`,
+        name: `DeepSeek ${'名'.repeat(300)}`,
+        kind: 'api',
+        preset: `deepseek-${'y'.repeat(300)}`,
+        model: `model-${'z'.repeat(300)}`,
+        command: `cmd-${'c'.repeat(300)}`,
+        target: `https://api.example.com/v1 / model ${longSecret}`,
+        hasKey: true,
+      }],
+    },
+    memorySummary: {
+      managedRepoCount: 1,
+      activeJobCount: 2,
+      guardrailCount: 0,
+      activeRuleCount: 0,
+      partsCatalogCount: 0,
+      baselineCapturedAt: null,
+    },
+    recentErrors: [{ at: '2026-12-19T00:00:00.000Z', source: `source-${'s'.repeat(200)}`, message: longSecret }],
+  };
+  const written = writeRuntimeDiagnostics(dir, input);
+  assert.equal(validDiagnostics(written), true);
+  const stored = readRuntimeDiagnostics(dir);
+  assert.equal(validDiagnostics(stored), true);
+  assert.equal(stored.recentErrors[0].message.length <= 500, true);
+  assert.equal(stored.recentErrors[0].source.length <= 80, true);
+  assert.equal(stored.models.readError.length <= 1000, true);
+  assert.equal(stored.models.providers[0].target.length <= 300, true);
+  assert.equal(stored.models.providers[0].id.length <= 128, true);
+  assert.equal(stored.models.providers[0].name.length <= 160, true);
+  assert.equal(stored.models.providers[0].preset.length <= 80, true);
+  assert.equal(stored.models.providers[0].model.length <= 160, true);
+  assert.equal(stored.models.providers[0].command.length <= 200, true);
+  assert.equal(stored.account.owner.length <= 100, true);
+  assert.ok(stored.recentErrors[0].message.endsWith('…（已截断）'));
+  assert.ok(stored.models.readError.endsWith('…（已截断）'));
+  assert.ok(stored.models.providers[0].target.endsWith('…（已截断）'));
+  const raw = fs.readFileSync(runtimeDiagnosticsPath(dir), 'utf8');
+  assertNoFragment(raw);
 });

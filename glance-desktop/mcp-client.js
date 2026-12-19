@@ -117,8 +117,11 @@ function runMcpSession(serverConfig, actionFn, timeoutMs = 12000) {
       return;
     }
 
+    const childEnv = { ...process.env, ...extraEnv, ...launch.env };
+    // Never forward the bridge session token to MCP child processes.
+    delete childEnv.WORKBENCH_SESSION_TOKEN;
     const child = spawn(launch.command, launch.args, {
-      env: { ...process.env, ...extraEnv, ...launch.env },
+      env: childEnv,
       windowsHide: true,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],

@@ -188,6 +188,13 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     verifyCommands: ['npm test'],
     notes: 'contract',
   });
+  memory.savePatrolPolicy(dir, 101, 'repo:1011', {
+    enabled: false,
+    scopes: ['deps'],
+    cadenceDays: 14,
+    verifyCommands: [],
+    notes: 'disabled contract for union test',
+  });
   memory.saveRepoGuardrail(dir, 101, 'repo:1010', { rule: 'Do not break public API', source: 'manual' });
   memory.savePatrolRule(dir, 101, {
     repoKey: 'repo:1010', category: 'hygiene', fingerprint: '*', action: 'ignore', reason: 'skip docs noise',
@@ -359,6 +366,8 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     assert.equal(diagnostics.data.mcp.serverVersion, '1.2.5-beta.3');
     assert.equal(diagnostics.data.mcp.readOnly, true);
     assert.equal(diagnostics.data.mcp.toolCount, 8);
+    assert.equal(diagnostics.data.snapshotStatus, 'ok');
+    assert.equal(diagnostics.data.snapshotNotice, null);
 
     const traceList = await callTool(client, 'workbench_list_ai_traces', { limit: 30 });
     assert.equal(traceList.error, undefined);
@@ -392,6 +401,13 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     assert.equal(workOrders.data.items[0].title, 'Synthetic work order');
     assert.match(workOrders.data.items[0].rationale, /\[REDACTED\]/);
     assert.equal(workOrders.data.items[0].generatedBy.mode, 'rule');
+    const manualOrders = await callTool(client, 'workbench_list_work_orders', { origin: 'manual' });
+    assert.equal(manualOrders.data.count, 1);
+    assert.equal(manualOrders.data.items[0].origin, 'manual');
+    const patrolOrders = await callTool(client, 'workbench_list_work_orders', { origin: 'patrol' });
+    assert.equal(patrolOrders.data.count, 0);
+    const badOrigin = await callTool(client, 'workbench_list_work_orders', { origin: 'bogus' });
+    assert.ok(badOrigin.error);
 
     const guardrails = await callTool(client, 'workbench_get_guardrails_and_rules', {});
     assert.equal(guardrails.error, undefined);
@@ -401,6 +417,14 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     assert.ok(guardrails.data.rules.some((rule) => rule.reason === 'skip docs noise'));
     assert.equal(guardrails.data.counts.guardrailCount, 1);
     assert.equal(guardrails.data.counts.ruleCount, 1);
+    const scopedGuardrails = await callTool(client, 'workbench_get_guardrails_and_rules', { repoKey: 'repo:1010' });
+    assert.equal(scopedGuardrails.data.counts.guardrailCount, 1);
+    assert.equal(scopedGuardrails.data.counts.ruleCount, 1);
+    assert.ok(scopedGuardrails.data.guardrails.byRepo['repo:1010']);
+    const otherGuardrails = await callTool(client, 'workbench_get_guardrails_and_rules', { repoKey: 'repo:1011' });
+    assert.equal(otherGuardrails.data.counts.guardrailCount, 0);
+    assert.equal(otherGuardrails.data.counts.ruleCount, 0);
+    assert.deepEqual(otherGuardrails.data.guardrails.byRepo, {});
 
     const parts = await callTool(client, 'workbench_list_parts_catalog', {});
     assert.equal(parts.error, undefined);
@@ -415,11 +439,25 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     assert.equal(repos.error, undefined);
     outputs.push(repos.text);
     assert.equal(repos.data.accountId, '101');
-    assert.equal(repos.data.count, 1);
-    assert.equal(repos.data.items[0].repoKey, 'repo:1010');
+    assert.equal(repos.data.count, 2);
+    const repo1010 = repos.data.items.find((entry) => entry.repoKey === 'repo:1010');
+    const repo1011 = repos.data.items.find((entry) => entry.repoKey === 'repo:1011');
+    assert.ok(repo1010 && repo1011);
+    assert.equal(repo1010.status, 'active');
+    assert.equal(repo1010.policy.enabled, true);
+    assert.equal(repo1011.policy.enabled, false);
+    assert.equal(repo1011.note, undefined);
     assert.equal(repos.data.byRepo['repo:1010'].status, 'active');
-    assert.match(repos.data.items[0].note, /\[REDACTED\]/);
-    assert.equal(repos.data.items[0].note.includes('MCPAPISECRET'), false);
+    assert.equal(repos.data.byRepo['repo:1010'].policy.enabled, true);
+    assert.match(repo1010.note, /\[REDACTED\]/);
+    assert.equal(repo1010.note.includes('MCPAPISECRET'), false);
+    const managedRepos = await callTool(client, 'workbench_list_repos_meta', { onlyManaged: true });
+    assert.equal(managedRepos.data.count, 1);
+    assert.equal(managedRepos.data.items[0].repoKey, 'repo:1010');
+    assert.equal(managedRepos.data.items[0].policy.enabled, true);
+    const disabledRepos = await callTool(client, 'workbench_list_repos_meta', { query: 'disabled contract' });
+    assert.equal(disabledRepos.data.count, 1);
+    assert.equal(disabledRepos.data.items[0].repoKey, 'repo:1011');
 
     const auditLog = await callTool(client, 'workbench_get_audit_log', { limit: 20 });
     assert.equal(auditLog.error, undefined);
@@ -477,6 +515,50 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     assert.deepEqual(stoppedClient.unexpected, []);
   } finally {
     const exit = await stoppedClient.close();
+    assert.equal(exit.code, 0);
+  }
+});
+
+test('MCP diagnostics distinguishes a missing snapshot and a corrupt snapshot instead of reporting running or account stop', async (t) => {
+  const missingDir = scratch(t);
+  const missingClient = startMcpClient(missingDir);
+  try {
+    await missingClient.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'outbound-mcp-missing-test', version: '1.0.0' },
+    });
+    const diagnostics = await callTool(missingClient, 'workbench_get_diagnostics');
+    assert.equal(diagnostics.error, undefined);
+    assert.equal(diagnostics.data.appRunning, false);
+    assert.equal(diagnostics.data.snapshotStatus, 'missing');
+    assert.match(diagnostics.data.snapshotNotice, /尚未生成/);
+    assert.equal(diagnostics.data.mcp.toolCount, 8);
+    const trace = await missingClient.request('tools/call', { name: 'workbench_list_ai_traces', arguments: {} });
+    assert.equal(trace.error?.message, BOUND_ACCOUNT_ERROR);
+  } finally {
+    const exit = await missingClient.close();
+    assert.equal(exit.code, 0);
+  }
+
+  const corruptDir = scratch(t);
+  fs.writeFileSync(path.join(corruptDir, 'runtime-diagnostics.json'), '{broken diagnostics', 'utf8');
+  const corruptClient = startMcpClient(corruptDir);
+  try {
+    await corruptClient.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'outbound-mcp-corrupt-test', version: '1.0.0' },
+    });
+    const diagnostics = await callTool(corruptClient, 'workbench_get_diagnostics');
+    assert.equal(diagnostics.error, undefined);
+    assert.equal(diagnostics.data.appRunning, false);
+    assert.equal(diagnostics.data.snapshotStatus, 'corrupt');
+    assert.match(diagnostics.data.snapshotNotice, /损坏/);
+    assert.equal(diagnostics.data.snapshotNotice.includes('切号'), false);
+    assert.equal(diagnostics.data.mcp.toolCount, 8);
+  } finally {
+    const exit = await corruptClient.close();
     assert.equal(exit.code, 0);
   }
 });

@@ -424,15 +424,16 @@ function beginAiRun({ taskType, taskLabel, provider = null, accountId = null, re
   return run;
 }
 
-function updateAiRunStep(stepLabel) {
-  if (!activeAiRun) return;
+function updateAiRunStep(runId, stepLabel) {
+  if (!activeAiRun || activeAiRun.id !== runId) return;
   activeAiRun = { ...activeAiRun, stepLabel: redactSensitiveText(stepLabel || activeAiRun.stepLabel, 160) };
   emitAiActivity({ activeRun: activeAiRun, latestTrace: null });
 }
 
-function finishAiRun(latestTrace = null) {
-  activeAiRun = null;
-  emitAiActivity({ activeRun: null, latestTrace: latestTrace ? toTraceSummary(latestTrace) : null });
+function finishAiRun(runId, latestTrace = null) {
+  if (activeAiRun && activeAiRun.id === runId) activeAiRun = null;
+  const trace = (!accountStopped && !quitting && latestTrace) ? toTraceSummary(latestTrace) : null;
+  emitAiActivity({ activeRun: accountStopped ? null : activeAiRun, latestTrace: trace });
 }
 
 function makeTraceRecorder(defaults) {
@@ -1024,7 +1025,7 @@ function registerIpc() {
         repoName,
         provider,
       });
-      beginAiRun({ taskType: 'inbox_review', taskLabel, provider, accountId, repoName });
+      const aiRun = beginAiRun({ taskType: 'inbox_review', taskLabel, provider, accountId, repoName });
       const startedAt = new Date().toISOString();
       try {
         const review = await agentEngine.reviewInboxItem(detail, true, {
@@ -1034,7 +1035,8 @@ function registerIpc() {
           onTrace: traceRec.record,
           isCancelled: () => Boolean(accountStopped || quitting),
         });
-        finishAiRun(traceRec.getLatest());
+        if (accountStopped || quitting) throw accountChangedError();
+        finishAiRun(aiRun.id, traceRec.getLatest());
         refreshRuntimeDiagnostics();
         return { detail, review };
       } catch (err) {
@@ -1051,7 +1053,7 @@ function registerIpc() {
             });
           } catch { /* ignore */ }
         }
-        finishAiRun(traceRec.getLatest());
+        finishAiRun(aiRun.id, traceRec.getLatest());
         refreshRuntimeDiagnostics();
         if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
           stopForAccountChange();
@@ -1210,9 +1212,52 @@ function registerIpc() {
   });
 
   handle('workbench:run-patrol', async (_ev, deep, forceRefresh) => {
-    const patrolPath = forceRefresh ? '/api/patrol?refresh=1' : '/api/patrol';
-    const patrolData = validateBridgePayload('patrol', await bridgeJson(patrolPath));
-    return agentEngine.runDeepPatrol(patrolData, Boolean(deep));
+    try {
+      if (accountStopped || quitting) throw accountChangedError();
+      const patrolPath = forceRefresh ? '/api/patrol?refresh=1' : '/api/patrol';
+      const patrolData = validateBridgePayload('patrol', await bridgeJson(patrolPath));
+      if (accountStopped || quitting) throw accountChangedError();
+      const isDeep = Boolean(deep);
+      if (!isDeep) return agentEngine.runDeepPatrol(patrolData, false);
+      const accountId = await checkedAccountId();
+      const provider = resolveAiProvider();
+      const aiRun = beginAiRun({
+        taskType: 'patrol_summary',
+        taskLabel: 'AI 巡检总结',
+        provider,
+        accountId,
+      });
+      try {
+        const result = await agentEngine.runDeepPatrol(patrolData, true, {
+          accountId,
+          provider,
+          isCancelled: () => Boolean(accountStopped || quitting),
+        });
+        if (accountStopped || quitting) throw accountChangedError();
+        let latest = null;
+        if (result.traceId) {
+          try {
+            latest = AiTraceStore.getTraceDetail(app.getPath('userData'), result.traceId, {
+              accountId,
+              includeMachine: true,
+            });
+          } catch { /* ignore */ }
+        }
+        finishAiRun(aiRun.id, latest);
+        refreshRuntimeDiagnostics();
+        return result;
+      } catch (err) {
+        finishAiRun(aiRun.id, null);
+        refreshRuntimeDiagnostics();
+        throw err;
+      }
+    } catch (err) {
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'PATROL_DEEP_FAILED');
+      }
+      throw toSerializableIpcError(err, 'PATROL_DEEP_FAILED');
+    }
   });
 
   handle('workbench:create-github-issue', (_ev, params) =>
@@ -1287,9 +1332,9 @@ function registerIpc() {
             provider,
           })
         : null;
-      if (useAi) {
-        beginAiRun({ taskType: 'parts_search_terms', taskLabel: firstStepLabel, provider, accountId, repoKey, repoName });
-      }
+      const aiRun = useAi
+        ? beginAiRun({ taskType: 'parts_search_terms', taskLabel: firstStepLabel, provider, accountId, repoKey, repoName })
+        : null;
       try {
         const result = await huntPartsWithMemory({
           userDataDir,
@@ -1304,7 +1349,7 @@ function registerIpc() {
             ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
                 agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
             : null,
-          onStep: useAi ? (label) => updateAiRunStep(label) : null,
+          onStep: useAi ? (label) => updateAiRunStep(aiRun.id, label) : null,
           onTrace: traceRec ? traceRec.record : null,
           searchBridge: async ({ query, searchTerms, language }) => {
             const raw = await bridgeJson('/api/parts/search', 'POST', {
@@ -1318,7 +1363,7 @@ function registerIpc() {
           isCancelled: () => Boolean(accountStopped || quitting),
         });
         if (accountStopped || quitting) throw accountChangedError();
-        finishAiRun(traceRec ? traceRec.getLatest() : null);
+        finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
         refreshRuntimeDiagnostics();
         return result;
       } catch (err) {
@@ -1335,7 +1380,7 @@ function registerIpc() {
             });
           } catch { /* ignore */ }
         }
-        if (useAi) finishAiRun(traceRec ? traceRec.getLatest() : null);
+        if (useAi) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
         refreshRuntimeDiagnostics();
         throw err;
       }
@@ -1540,7 +1585,7 @@ function registerIpc() {
 
   handle('workbench:test-model-provider', async (_ev, id) => {
     const provider = typeof id === 'string' ? agentEngine.getProviderById(id) : null;
-    beginAiRun({
+    const aiRun = beginAiRun({
       taskType: 'model_test',
       taskLabel: provider ? `测通模型：${provider.name}` : '模型测通',
       provider,
@@ -1558,12 +1603,12 @@ function registerIpc() {
         } catch { /* ignore */ }
       }
       if (!result.ok) addRecentRuntimeError('model_test', result.error || '模型测通失败');
-      finishAiRun(latest);
+      finishAiRun(aiRun.id, latest);
       refreshRuntimeDiagnostics();
       return result;
     } catch (err) {
       addRecentRuntimeError('model_test', err?.message || '模型测通失败');
-      finishAiRun(null);
+      finishAiRun(aiRun.id, null);
       refreshRuntimeDiagnostics();
       throw toSerializableIpcError(err, 'MODEL_TEST_FAILED');
     }
@@ -1628,6 +1673,7 @@ function registerIpc() {
 
   handle('workbench:generate-patrol-jobs', async (_ev, params) => {
     let traceRec = null;
+    let aiRun = null;
     let runStarted = false;
     try {
       const options = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
@@ -1681,7 +1727,7 @@ function registerIpc() {
           repoName,
           provider,
         });
-        beginAiRun({ taskType: 'patrol_plan', taskLabel: 'AI 维护规划', provider, accountId, repoKey: policyRepoKey, repoName });
+        aiRun = beginAiRun({ taskType: 'patrol_plan', taskLabel: 'AI 维护规划', provider, accountId, repoKey: policyRepoKey, repoName });
         runStarted = true;
       }
       const result = await generatePatrolJobs({
@@ -1709,7 +1755,7 @@ function registerIpc() {
           console.error('记录巡检时间失败:', err?.message || err);
         }
       }
-      if (runStarted) finishAiRun(traceRec.getLatest());
+      if (runStarted) finishAiRun(aiRun.id, traceRec.getLatest());
       refreshRuntimeDiagnostics();
       return {
         report: result.report,
@@ -1739,7 +1785,7 @@ function registerIpc() {
           });
         } catch { /* ignore */ }
       }
-      if (runStarted) finishAiRun(traceRec ? traceRec.getLatest() : null);
+      if (runStarted) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
       refreshRuntimeDiagnostics();
       throw toSerializableIpcError(err, 'PATROL_GENERATE_FAILED');
     }
@@ -1809,7 +1855,10 @@ function registerIpc() {
       if (taskType !== null && !TASK_TYPES.includes(taskType)) throw new Error('过程记录任务类型无效');
       const status = params.status == null || params.status === '' ? null : params.status;
       if (status !== null && !TRACE_STATUSES.includes(status)) throw new Error('过程记录状态无效');
-      const accountId = accountStopped ? null : currentAccountId;
+      let accountId = accountStopped ? null : currentAccountId;
+      if (!accountStopped && accountId === null) {
+        try { accountId = await checkedAccountId(); } catch { accountId = null; }
+      }
       return AiTraceStore.listTraces(app.getPath('userData'), {
         accountId,
         limit,
@@ -1827,7 +1876,10 @@ function registerIpc() {
       if (typeof id !== 'string' || !id.trim() || id.trim().length > 100) {
         throw new Error('过程记录 ID 无效');
       }
-      const accountId = accountStopped ? null : currentAccountId;
+      let accountId = accountStopped ? null : currentAccountId;
+      if (!accountStopped && accountId === null) {
+        try { accountId = await checkedAccountId(); } catch { accountId = null; }
+      }
       return AiTraceStore.getTraceDetail(app.getPath('userData'), id.trim(), {
         accountId,
         includeMachine: true,

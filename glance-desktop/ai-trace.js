@@ -30,8 +30,9 @@ const TRIM_KEEP_ENTRIES = 60;
 
 const ACCOUNT_ID_RE = /^[1-9][0-9]*$/;
 const REPO_KEY_RE = /^repo:[1-9][0-9]*$/;
+const TRUNCATION_SUFFIX = '…（已截断）';
 
-function redactSensitiveText(value, maxLen = 8000) {
+function redactAndClip(value, maxLen = 8000) {
   let text = value == null ? '' : String(value);
   const patterns = [
     [/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]'],
@@ -39,15 +40,20 @@ function redactSensitiveText(value, maxLen = 8000) {
     [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/gi, '[REDACTED]'],
     [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/gi, '[REDACTED]'],
     [/\bAIza[A-Za-z0-9_-]{20,}\b/gi, '[REDACTED]'],
-    [/((?:api[_-]?key|session[_-]?token|write[_-]?token|authorization)\s*[:=]\s*["']?)[^\s"',;]{8,}/gi, '$1[REDACTED]'],
+    [/((?:api[_-]?key|session[_-]?token|write[_-]?token|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{8,}/gi, '$1[REDACTED]'],
   ];
   for (const [pattern, replacement] of patterns) {
     text = text.replace(pattern, replacement);
   }
   if (Number.isSafeInteger(maxLen) && maxLen >= 0 && text.length > maxLen) {
-    return `${text.slice(0, maxLen)}…（已截断）`;
+    if (maxLen <= TRUNCATION_SUFFIX.length) return TRUNCATION_SUFFIX.slice(0, maxLen);
+    return `${text.slice(0, maxLen - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
   }
   return text;
+}
+
+function redactSensitiveText(value, maxLen = 8000) {
+  return redactAndClip(value, maxLen);
 }
 
 function requireAccountId(accountId) {
@@ -392,7 +398,7 @@ function emptyRuntimeDiagnostics(appVersion = '') {
     version: DIAGNOSTICS_VERSION,
     updatedAt: new Date().toISOString(),
     appVersion: String(appVersion || 'unknown').slice(0, 80),
-    appRunning: true,
+    appRunning: false,
     policy: emptyPolicy(),
     account: { bound: false, accountId: null, owner: '', stopped: false },
     models: {
@@ -421,28 +427,94 @@ function readRuntimeDiagnostics(userDataDir) {
 }
 
 function writeRuntimeDiagnostics(userDataDir, diagnostics) {
-  const copy = {
-    ...diagnostics,
+  const input = isRecord(diagnostics) ? diagnostics : {};
+  const clip = (value, maxLen, fallback = '') => {
+    const text = redactAndClip(value == null ? '' : String(value), maxLen);
+    return text || fallback;
+  };
+  const isoOr = (value, fallback) =>
+    typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : fallback;
+  const countOr = (value, fallback = 0) =>
+    isNonNegativeInt(value) ? value : fallback;
+  const policyDefaults = emptyPolicy();
+  const inputPolicy = isRecord(input.policy) ? input.policy : {};
+  const policy = {};
+  for (const key of POLICY_KEYS) {
+    policy[key] = typeof inputPolicy[key] === 'boolean' ? inputPolicy[key] : policyDefaults[key];
+  }
+  const inputAccount = isRecord(input.account) ? input.account : {};
+  const stopped = inputAccount.stopped === true;
+  const rawAccountId = inputAccount.accountId == null ? null : String(inputAccount.accountId);
+  const accountId = rawAccountId && ACCOUNT_ID_RE.test(rawAccountId) ? rawAccountId : null;
+  const account = stopped
+    ? { bound: false, accountId: null, owner: '', stopped: true }
+    : {
+        bound: inputAccount.bound === true,
+        accountId,
+        owner: clip(inputAccount.owner, 100),
+        stopped: false,
+      };
+  const inputModels = isRecord(input.models) ? input.models : {};
+  const activeKind = inputModels.activeKind === 'api' || inputModels.activeKind === 'cli'
+    ? inputModels.activeKind
+    : null;
+  const providers = [];
+  for (const rawProvider of Array.isArray(inputModels.providers) ? inputModels.providers.slice(0, 50) : []) {
+    if (!isRecord(rawProvider)) continue;
+    const id = clip(rawProvider.id, 128);
+    const kind = rawProvider.kind === 'cli' ? 'cli' : (rawProvider.kind === 'api' ? 'api' : null);
+    if (!id || !kind) continue;
+    providers.push({
+      id,
+      name: clip(rawProvider.name, 160),
+      kind,
+      preset: clip(rawProvider.preset, 80),
+      model: clip(rawProvider.model, 160),
+      command: clip(rawProvider.command, 200),
+      target: clip(rawProvider.target, 300),
+      hasKey: rawProvider.hasKey === true,
+    });
+  }
+  const models = {
+    activeId: inputModels.activeId == null ? null : clip(inputModels.activeId, 128),
+    activeName: inputModels.activeName == null ? null : clip(inputModels.activeName, 160),
+    activeKind,
+    callsToday: countOr(inputModels.callsToday),
+    dailyLimit: countOr(inputModels.dailyLimit),
+    lastPatrolAt: isoOr(inputModels.lastPatrolAt, null),
+    readError: inputModels.readError == null ? null : clip(inputModels.readError, 1000),
+    providers,
+  };
+  const inputMemory = isRecord(input.memorySummary) ? input.memorySummary : {};
+  const memorySummary = stopped ? emptyMemorySummary() : {
+    managedRepoCount: countOr(inputMemory.managedRepoCount),
+    activeJobCount: countOr(inputMemory.activeJobCount),
+    guardrailCount: countOr(inputMemory.guardrailCount),
+    activeRuleCount: countOr(inputMemory.activeRuleCount),
+    partsCatalogCount: countOr(inputMemory.partsCatalogCount),
+    baselineCapturedAt: isoOr(inputMemory.baselineCapturedAt, null),
+  };
+  const recentErrors = [];
+  const rawErrors = Array.isArray(input.recentErrors) ? input.recentErrors.slice(-20) : [];
+  for (const entry of rawErrors) {
+    if (!isRecord(entry)) continue;
+    recentErrors.push({
+      at: isoOr(entry.at, new Date().toISOString()),
+      source: clip(entry.source, 80, 'runtime'),
+      message: clip(entry.message, 500),
+    });
+  }
+  const redacted = {
     version: DIAGNOSTICS_VERSION,
     updatedAt: new Date().toISOString(),
-    policy: { ...emptyPolicy(), ...(diagnostics?.policy || {}) },
-    account: {
-      bound: Boolean(diagnostics?.account?.bound),
-      accountId: diagnostics?.account?.accountId == null ? null : String(diagnostics.account.accountId),
-      owner: String(diagnostics?.account?.owner || ''),
-      stopped: Boolean(diagnostics?.account?.stopped),
-    },
-    memorySummary: { ...emptyMemorySummary(), ...(diagnostics?.memorySummary || {}) },
-    recentErrors: Array.isArray(diagnostics?.recentErrors) ? diagnostics.recentErrors : [],
+    appVersion: clip(input.appVersion, 80, 'unknown'),
+    appRunning: input.appRunning === true,
+    policy,
+    account,
+    models,
+    memorySummary,
+    recentErrors,
   };
-  const redacted = JSON.parse(JSON.stringify(copy, (key, val) => {
-    if (key === 'providers' || key === 'recentErrors') return val;
-    return typeof val === 'string' ? redactSensitiveText(val, 4000) : val;
-  }));
-  if (redacted.account.stopped) {
-    redacted.account = { bound: false, accountId: null, owner: '', stopped: true };
-    redacted.memorySummary = emptyMemorySummary();
-  }
   if (!validDiagnostics(redacted)) throw new Error('运行态诊断快照结构无效，已拒绝写入');
   const file = runtimeDiagnosticsPath(userDataDir);
   // writeJson validates the existing file before replacing it. A corrupt
@@ -451,7 +523,7 @@ function writeRuntimeDiagnostics(userDataDir, diagnostics) {
     readJson(file, null, validDiagnostics);
   } catch (err) {
     if (err?.code !== 'ENOENT') {
-      try { fs.renameSync(file, `${file}.corrupt.bak`); } catch { /* best effort */ }
+      try { renameWithRetry(file, `${file}.corrupt.bak`); } catch { /* best effort */ }
     }
   }
   writeJson(file, redacted, validDiagnostics);
@@ -460,6 +532,7 @@ function writeRuntimeDiagnostics(userDataDir, diagnostics) {
 
 module.exports = {
   redactSensitiveText,
+  redactAndClip,
   toTraceSummary,
   AiTraceStore,
   TASK_TYPES,

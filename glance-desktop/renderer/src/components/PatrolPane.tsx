@@ -14,6 +14,7 @@ import { patrolPresentation } from '../data-status.mjs';
 import { REPO_STATUS_LABELS } from '../repo-status';
 import { AiEngineBar } from './AiEngineBar';
 import type {
+  AiActivityPayload,
   GateLevel,
   GeneratePatrolJobsResult,
   GuardrailMap,
@@ -35,6 +36,7 @@ import type {
 } from '../types';
 
 interface PatrolPaneProps {
+  aiActivity?: AiActivityPayload;
   autoPatrolHours: number;
   hasActiveModel?: boolean;
   modelConfig?: ModelConfigPublic | null;
@@ -106,6 +108,7 @@ function defaultPolicy(): PatrolPolicy {
 }
 
 export const PatrolPane: React.FC<PatrolPaneProps> = ({
+  aiActivity,
   autoPatrolHours,
   hasActiveModel = false,
   modelConfig,
@@ -669,6 +672,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       </div>
 
       <AiEngineBar
+        aiActivity={aiActivity}
         config={modelConfig}
         onConfigChange={onConfigChange}
         onOpenAccess={onOpenAccess}
@@ -714,7 +718,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         />
       )}
 
-      {report?.aiSummary && view === 'jobs' && (
+      {report?.aiSummary && !aiConclusion && view === 'jobs' && (
         <Banner
           status="info"
           title={`AI 巡检参谋建议（${report.providerName || '默认模型'}）`}

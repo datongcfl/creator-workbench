@@ -9,6 +9,8 @@ const require = createRequire(import.meta.url);
 const memory = require('../../account-memory.js');
 const planner = require('../../patrol-planner.js');
 const { huntPartsWithMemory } = require('../../parts-advisor.js');
+const { AgentEngine } = require('../../agent-engine.js');
+const { AiTraceStore, accountTracesPath, machineTracesPath } = require('../../ai-trace.js');
 
 const FIXED_NOW = '2026-12-19T00:00:00.000Z';
 const provider = {
@@ -338,4 +340,228 @@ test('parts advisor emits two step traces, preserves raw non-JSON replies and su
   assert.equal(traces3[1].parsedSummary, '已评估 1 个候选：推荐 owner/kit，适配 Markdown 渲染需求，接入难度低。');
   assert.equal(traces3[1].rawOutput, rawEval);
   assert.equal(traces3[1].error, null);
+});
+
+test('AI planning upgrades an existing ready rule job with AI body and generatedBy, while a later rule scan preserves AI attribution', async (t) => {
+  const dir = scratch(t);
+  seedPatrolContract(dir);
+  const repo = { id: '1010', name: 'alpha' };
+  const repoMeta = { 'repo:1010': { status: 'active' } };
+  const report = {
+    checkedAt: FIXED_NOW,
+    stale: false,
+    sourceTruncated: false,
+    truncated: false,
+    findings: [{
+      repo: 'alpha',
+      title: '修复依赖升级后的构建问题',
+      reason: '依赖版本落后且构建警告累积',
+      suggestion: '核对依赖并补充回归测试',
+      priority: 'P1',
+    }],
+  };
+  const ruleResult = await planner.generatePatrolJobs({
+    userDataDir: dir,
+    accountId: 101,
+    report,
+    repos: [repo],
+    repoMeta,
+    useAi: false,
+    scanRepository: fakeScan,
+    now: () => new Date(FIXED_NOW),
+  });
+  const ruleJob = ruleResult.jobs.find((job) => job.title === '修复依赖升级后的构建问题');
+  assert.ok(ruleJob);
+  assert.equal(ruleJob.status, 'ready');
+  assert.equal(ruleJob.generatedBy.mode, 'rule');
+  const fingerprint = ruleJob.fingerprint;
+  const category = ruleJob.category;
+
+  const rawAi = JSON.stringify({
+    summary: 'AI 认为该维护项应升级并优先处理。',
+    jobs: [{
+      repoKey: 'repo:1010',
+      category,
+      priority: 'P0',
+      title: ruleJob.title,
+      rationale: 'AI 升级后的工单背景说明',
+      proposedSteps: ['AI 步骤一', 'AI 步骤二'],
+      contextSummary: 'AI 上下文摘要：依赖落后且构建告警累积。',
+    }],
+  });
+  const aiResult = await planner.generatePatrolJobs({
+    userDataDir: dir,
+    accountId: 101,
+    report,
+    repos: [repo],
+    repoMeta,
+    useAi: true,
+    provider,
+    callProvider: async () => rawAi,
+    scanRepository: fakeScan,
+    now: () => new Date('2026-12-19T00:01:00.000Z'),
+    onTrace: async () => ({ id: 'tr_upgrade_ai_1' }),
+  });
+  assert.equal(aiResult.aiUsed, true);
+  const upgraded = aiResult.jobs.find((job) => job.fingerprint === fingerprint);
+  assert.ok(upgraded);
+  assert.equal(upgraded.id, ruleJob.id);
+  assert.equal(upgraded.title, ruleJob.title);
+  assert.equal(upgraded.rationale, 'AI 升级后的工单背景说明');
+  assert.equal(upgraded.priority, 'P0');
+  assert.deepEqual(upgraded.brief.proposedSteps, ['AI 步骤一', 'AI 步骤二']);
+  assert.match(upgraded.brief.contextSummary, /AI 上下文摘要/);
+  assert.ok(upgraded.brief.handoffPrompt.includes('AI 升级后的工单背景说明'));
+  assert.deepEqual(upgraded.generatedBy, {
+    mode: 'ai',
+    providerName: 'OpenAI Codex CLI',
+    providerKind: 'cli',
+    traceId: 'tr_upgrade_ai_1',
+  });
+
+  const ruleAgain = await planner.generatePatrolJobs({
+    userDataDir: dir,
+    accountId: 101,
+    report,
+    repos: [repo],
+    repoMeta,
+    useAi: false,
+    scanRepository: fakeScan,
+    now: () => new Date('2026-12-19T00:02:00.000Z'),
+  });
+  const preserved = ruleAgain.jobs.find((job) => job.fingerprint === fingerprint);
+  assert.ok(preserved);
+  assert.equal(preserved.rationale, 'AI 升级后的工单背景说明');
+  assert.deepEqual(preserved.brief.proposedSteps, ['AI 步骤一', 'AI 步骤二']);
+  assert.equal(preserved.generatedBy.mode, 'ai');
+  assert.equal(preserved.generatedBy.traceId, 'tr_upgrade_ai_1');
+});
+
+test('deep patrol refuses missing accountId and keeps patrol content out of machine traces', async (t) => {
+  const dir = scratch(t);
+  const engine = new AgentEngine(dir);
+  engine.callProvider = async () => '重点建议：先处理 alpha 的 P0 巡检项。';
+  const patrolData = {
+    stale: true,
+    findings: [{ priority: 'P0', repo: 'alpha', title: 'private title', reason: 'private reason' }],
+  };
+  await assert.rejects(() => engine.runDeepPatrol(patrolData, true), /缺少有效账号 ID/);
+  assert.equal(fs.existsSync(machineTracesPath(dir)), false);
+  await assert.rejects(() => engine.runDeepPatrol(patrolData, true, { accountId: 'bad', provider }), /账号 ID 无效/);
+  assert.equal(fs.existsSync(machineTracesPath(dir)), false);
+  const result = await engine.runDeepPatrol(patrolData, true, { accountId: '101', provider });
+  assert.equal(result.aiSummary, '重点建议：先处理 alpha 的 P0 巡检项。');
+  assert.ok(result.traceId);
+  assert.equal(fs.existsSync(machineTracesPath(dir)), false);
+  const accountFile = accountTracesPath(dir, '101');
+  assert.equal(fs.existsSync(accountFile), true);
+  const stored = fs.readFileSync(accountFile, 'utf8');
+  assert.match(stored, /patrol_summary/);
+  assert.match(stored, /"accountId":"101"/);
+  assert.equal(stored.includes('ai-traces-machine'), false);
+});
+
+test('reviewInboxItem aborts the provider signal and never persists an ok trace after cancellation', async (t) => {
+  const dir = scratch(t);
+  const engine = new AgentEngine(dir);
+  const detail = {
+    kind: 'pr',
+    number: 12,
+    title: 'Add feature',
+    author: 'octocat',
+    repo: 'alpha',
+    owner: 'octocat',
+    body: 'body',
+    files: [{ path: 'src/a.js', additions: 3, deletions: 1 }],
+    changedFiles: 1,
+    additions: 3,
+    deletions: 1,
+    mergeable: 'MERGEABLE',
+    comments: [],
+  };
+  let seenSignal = null;
+  let releaseStart;
+  const started = new Promise((resolve) => { releaseStart = resolve; });
+  engine.callProvider = (p, s, u, m, signal) => new Promise((resolve, reject) => {
+    seenSignal = signal;
+    releaseStart();
+    signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+  });
+  let cancelled = false;
+  const traces = [];
+  const pending = engine.reviewInboxItem(detail, true, {
+    provider,
+    accountId: '101',
+    isCancelled: () => cancelled,
+    onTrace: async (payload) => {
+      traces.push(payload);
+      return { id: 'tr_review_abort_1' };
+    },
+  });
+  await started;
+  assert.ok(seenSignal && typeof seenSignal.aborted === 'boolean');
+  assert.equal(seenSignal.aborted, false);
+  cancelled = true;
+  await assert.rejects(pending, /GH_ACCOUNT_CHANGED|已中止/);
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0].status, 'aborted');
+  assert.notEqual(traces[0].status, 'ok');
+  assert.ok(seenSignal.aborted);
+
+  let called = 0;
+  engine.callProvider = async () => { called += 1; return '{}'; };
+  await assert.rejects(
+    engine.reviewInboxItem(detail, true, {
+      provider,
+      accountId: '101',
+      isCancelled: () => true,
+      onTrace: async (payload) => {
+        traces.push(payload);
+        return { id: 'tr_review_cancel_pre_1' };
+      },
+    }),
+    /GH_ACCOUNT_CHANGED|已中止/,
+  );
+  assert.equal(called, 0);
+  assert.equal(traces[traces.length - 1].status, 'aborted');
+});
+
+test('MCP self-check reports failure when diagnostics snapshot is missing and strips bridge token from child env', async (t) => {
+  const dir = scratch(t);
+  const engine = new AgentEngine(dir);
+  const result = await engine.probeWorkbenchMcp();
+  assert.equal(result.toolCount, 8);
+  assert.equal(result.diagnosticsOk, false);
+  assert.equal(result.ok, false);
+  const mcpClientText = fs.readFileSync(path.join(process.cwd(), 'mcp-client.js'), 'utf8');
+  assert.match(mcpClientText, /delete childEnv\.WORKBENCH_SESSION_TOKEN/);
+});
+
+test('M3.5 review regressions keep split trace drawer inside wb-body, lift AI activity to App and guard stop semantics', () => {
+  const css = fs.readFileSync(path.join(process.cwd(), 'renderer/src/styles/app.css'), 'utf8');
+  assert.match(css, /\.wb-pane \{[^}]*position: relative;/);
+  assert.match(css, /\.wb-ai-trace-overlay \{[^}]*position: absolute;[^}]*inset: 0;/);
+  assert.match(css, /\.wb-ai-trace-drawer \{[^}]*width: min\(640px, 100%\);/);
+  const app = fs.readFileSync(path.join(process.cwd(), 'renderer/src/App.tsx'), 'utf8');
+  assert.match(app, /const \[aiActivity, setAiActivity\]/);
+  assert.match(app, /window\.workbenchAPI\.onAiActivity\(\(payload: AiActivityPayload\)/);
+  assert.match(app, /setAiActivity\(\{ activeRun: null, latestTrace: null \}\)/);
+  assert.match(app, /<PatrolPane[\s\S]*?aiActivity=\{aiActivity\}/);
+  const bar = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/AiEngineBar.tsx'), 'utf8');
+  assert.match(bar, /aiActivity\?: AiActivityPayload/);
+  assert.match(bar, /aiActivity !== undefined \? aiActivity\.activeRun/);
+  const main = fs.readFileSync(path.join(process.cwd(), 'main.js'), 'utf8');
+  assert.match(main, /function finishAiRun\(runId, latestTrace = null\)/);
+  assert.match(main, /if \(activeAiRun && activeAiRun\.id === runId\) activeAiRun = null;/);
+  assert.match(main, /const trace = \(!accountStopped && !quitting && latestTrace\) \? toTraceSummary\(latestTrace\) : null;/);
+  const smoke = fs.readFileSync(path.join(process.cwd(), 'scripts/smoke-beta-driver.mjs'), 'utf8');
+  assert.match(smoke, /M4 split-mode trace drawer stays inside visible \.wb-body/);
+  const patrol = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/PatrolPane.tsx'), 'utf8');
+  assert.match(patrol, /report\?\.aiSummary && !aiConclusion/);
+  const parts = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/PartsHunterPane.tsx'), 'utf8');
+  assert.match(parts, /AI 选型已回退规则检索/);
+  assert.match(parts, /result\.mode === 'ai'/);
+  const inbox = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/InboxPane.tsx'), 'utf8');
+  assert.match(inbox, /review\.aiRawReply/);
+  assert.match(inbox, /review\.providerKind/);
 });

@@ -179,6 +179,39 @@ export async function runBetaSmoke(mainWindow, dir) {
       && (text.includes('上次扫描：') || text.includes('缓存时间'));
   })()`, 'M2 patrol workspace loaded without errors');
 
+  // Blocker 1 regression: in default split mode the native githubView covers the right
+  // side of the window, so the trace drawer must stay inside the left .wb-pane.
+  await waitFor(`(() => {
+    const btn = document.querySelector('[data-testid="ai-process-log-button"]');
+    if (!btn || btn.getClientRects().length === 0) return false;
+    btn.click();
+    return true;
+  })()`, 'M4 split-mode process log button');
+  await waitFor(`(() => {
+    const drawer = document.querySelector('[data-testid="ai-trace-drawer"]');
+    const overlay = drawer?.closest('.wb-ai-trace-overlay');
+    const body = document.querySelector('.wb-body');
+    const pane = drawer?.closest('.wb-pane');
+    if (!drawer || !overlay || !body || !pane) return false;
+    const d = drawer.getBoundingClientRect();
+    const b = body.getBoundingClientRect();
+    const p = pane.getBoundingClientRect();
+    const style = getComputedStyle(overlay);
+    return style.position === 'absolute'
+      && d.width > 0 && d.height > 0
+      && d.left >= b.left - 1 && d.right <= b.right + 1
+      && d.top >= b.top - 1 && d.bottom <= b.bottom + 1
+      && d.left >= p.left - 1 && d.right <= p.right + 1
+      && d.top >= p.top - 1 && d.bottom <= p.bottom + 1;
+  })()`, 'M4 split-mode trace drawer stays inside visible .wb-body');
+  await waitFor(`(() => {
+    const drawer = document.querySelector('[data-testid="ai-trace-drawer"]');
+    const btn = drawer && [...drawer.querySelectorAll('button')].find(el => el.textContent.trim() === '关闭');
+    if (!btn) return false;
+    btn.click();
+    return !document.querySelector('[data-testid="ai-trace-drawer"]');
+  })()`, 'M4 split-mode trace drawer closes');
+
   // M2 real interaction chain: enable contracts -> generate rule jobs -> verify disk -> reject/snooze -> rescan without resurrection.
   await waitFor(activate('前往开启托管契约'), 'M4 zero-managed banner opens contracts tab');
   const enableContract = name => `(() => {

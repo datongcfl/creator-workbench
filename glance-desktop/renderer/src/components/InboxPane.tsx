@@ -12,9 +12,10 @@ import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Check, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
-import type { AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
+import type { AiActivityPayload, AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
 
 interface InboxPaneProps {
+  aiActivity?: AiActivityPayload;
   hasActiveModel?: boolean;
   modelConfig?: ModelConfigPublic | null;
   onConfigChange?: (next: ModelConfigPublic) => void;
@@ -38,6 +39,7 @@ const VERDICT_VARIANT: Record<ReviewCard['verdict'], 'success' | 'warning' | 'er
 };
 
 export const InboxPane: React.FC<InboxPaneProps> = ({
+  aiActivity,
   hasActiveModel = false,
   modelConfig,
   onConfigChange,
@@ -291,6 +293,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       </div>
 
       <AiEngineBar
+        aiActivity={aiActivity}
         config={modelConfig}
         onConfigChange={onConfigChange}
         onOpenAccess={onOpenAccess}
@@ -454,6 +457,13 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                   }
                                   variant="neutral"
                                 />
+                                {review.mode === 'ai' && (review.providerKind || typeof review.durationMs === 'number') && (
+                                  <span className="wb-meta">
+                                    {review.providerKind === 'cli' ? '本机 CLI' : review.providerKind === 'api' ? '云端 API' : ''}
+                                    {review.providerKind && typeof review.durationMs === 'number' ? ' · ' : ''}
+                                    {typeof review.durationMs === 'number' ? `耗时 ${(review.durationMs / 1000).toFixed(1)}s` : ''}
+                                  </span>
+                                )}
                               </div>
                               <Button
                                 label={hasActiveModel
@@ -470,6 +480,12 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                             {review.aiError && (
                               <div className="wb-meta" style={{ whiteSpace: 'normal' }}>
                                 提示：{review.aiError}
+                              </div>
+                            )}
+                            {review.aiRawReply && (
+                              <div className="wb-ai-trace-section" data-testid="inbox-ai-raw-reply">
+                                <div className="wb-panel-label">模型原始回复（脱敏）</div>
+                                <pre className="wb-ai-pre">{review.aiRawReply}</pre>
                               </div>
                             )}
                             {review.traceId && (review.mode === 'ai' || review.aiError || review.aiRawReply) && (

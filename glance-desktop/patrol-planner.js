@@ -784,25 +784,70 @@ async function generatePatrolJobs(options = {}) {
     const verifyCommands = [...(policy.verifyCommands || [])].slice(0, 6);
     const existing = activeByFingerprint.get(candidate.fingerprint);
     if (existing) {
-      const brief = {
-        ...existing.brief,
-        guardrailsApplied,
-        verifyCommands,
-      };
-      brief.handoffPrompt = buildHandoffPrompt({ ...existing, brief });
+      // A ready job first created by the rule scan can be upgraded in place when
+      // AI planning returns the same fingerprint. Non-ready jobs and rule scans
+      // refreshing an AI job keep their original body and generatedBy.
+      const upgradeFromAi = aiUsed && candidate.source === 'ai' && existing.status === 'ready';
+      const brief = upgradeFromAi
+        ? {
+            ...existing.brief,
+            contextSummary: clip(candidate.contextSummary || candidate.rationale, 4000),
+            proposedSteps: (candidate.proposedSteps || [])
+              .map((step) => clip(step, 500)).filter(Boolean).slice(0, 12),
+            guardrailsApplied,
+            verifyCommands,
+          }
+        : {
+            ...existing.brief,
+            guardrailsApplied,
+            verifyCommands,
+          };
+      if (!Array.isArray(brief.proposedSteps) || !brief.proposedSteps.length) {
+        brief.proposedSteps = ['核查相关上下文并按红线完成维护项。'];
+      }
+      const nextTitle = upgradeFromAi ? clip(candidate.title, 200) : existing.title;
+      const nextRationale = upgradeFromAi ? clip(candidate.rationale, 2000) : existing.rationale;
+      const nextPriority = upgradeFromAi && PRIORITIES.includes(candidate.priority)
+        ? candidate.priority
+        : existing.priority;
+      const nextGeneratedBy = upgradeFromAi
+        ? {
+            mode: 'ai',
+            providerName: provider?.name || null,
+            providerKind,
+            traceId: aiTraceId || null,
+          }
+        : existing.generatedBy;
+      brief.handoffPrompt = buildHandoffPrompt({
+        ...existing,
+        title: nextTitle,
+        rationale: nextRationale,
+        priority: nextPriority,
+        generatedBy: nextGeneratedBy,
+        brief,
+      });
       const changed = JSON.stringify(brief) !== JSON.stringify(existing.brief) ||
         existing.assignedProviderId !== assigned.id ||
-        existing.assignedProviderName !== assigned.name;
-      // Keep the original generatedBy attribution when an existing job is refreshed.
+        existing.assignedProviderName !== assigned.name ||
+        (upgradeFromAi && (
+          existing.title !== nextTitle ||
+          existing.rationale !== nextRationale ||
+          existing.priority !== nextPriority ||
+          JSON.stringify(existing.generatedBy ?? null) !== JSON.stringify(nextGeneratedBy)
+        ));
       if (changed) {
         const index = jobs.findIndex((job) => job.id === existing.id);
         const updated = {
           ...existing,
+          title: nextTitle,
+          rationale: nextRationale,
+          priority: nextPriority,
           assignedProviderId: assigned.id,
           assignedProviderName: assigned.name,
           brief,
           updatedAt: nowIso,
         };
+        if (nextGeneratedBy !== undefined) updated.generatedBy = nextGeneratedBy;
         jobs[index] = updated;
         activeByFingerprint.set(candidate.fingerprint, updated);
         jobsChanged = true;

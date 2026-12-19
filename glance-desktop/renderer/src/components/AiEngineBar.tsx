@@ -18,6 +18,7 @@ interface AiEngineBarProps {
   onNotify?: (msg: string, type?: 'info' | 'error') => void;
   focusTraceId?: string | null;
   focusToken?: number;
+  aiActivity?: AiActivityPayload;
 }
 
 const STATUS_LABEL: Record<AiTraceSummary['status'], string> = {
@@ -83,11 +84,14 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
   onNotify,
   focusTraceId,
   focusToken,
+  aiActivity,
 }) => {
   const [localConfig, setLocalConfig] = useState<ModelConfigPublic | null>(config ?? null);
   const [switching, setSwitching] = useState(false);
-  const [activeRun, setActiveRun] = useState<AiActiveRun | null>(null);
-  const [latestTrace, setLatestTrace] = useState<AiTraceSummary | null>(null);
+  const [localActiveRun, setLocalActiveRun] = useState<AiActiveRun | null>(null);
+  const [localLatestTrace, setLocalLatestTrace] = useState<AiTraceSummary | null>(null);
+  const activeRun = aiActivity !== undefined ? aiActivity.activeRun : localActiveRun;
+  const latestTrace = aiActivity !== undefined ? aiActivity.latestTrace : localLatestTrace;
   const [nowTs, setNowTs] = useState(() => Date.now());
 
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -124,16 +128,19 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
   }, [config]);
 
   useEffect(() => {
+    // When mounted inside App the activity state is lifted to App so switching tabs
+    // does not unmount and lose live progress. Keep a local fallback for standalone mounts.
+    if (aiActivity !== undefined) return;
     if (typeof window.workbenchAPI?.onAiActivity !== 'function') return;
     const unsubscribe = window.workbenchAPI.onAiActivity((payload: AiActivityPayload) => {
-      setActiveRun(payload?.activeRun || null);
-      if (payload?.latestTrace) setLatestTrace(payload.latestTrace);
+      setLocalActiveRun(payload?.activeRun || null);
+      if (payload?.latestTrace) setLocalLatestTrace(payload.latestTrace);
       if (payload?.activeRun) setNowTs(Date.now());
     });
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, []);
+  }, [aiActivity]);
 
   useEffect(() => {
     if (!activeRun) return;

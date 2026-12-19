@@ -60,6 +60,7 @@ interface PatrolPaneProps {
 }
 
 type PatrolView = 'jobs' | 'contracts' | 'guardrails';
+const FINDINGS_PAGE_SIZE = 24;
 
 export const PatrolPane: React.FC<PatrolPaneProps> = ({
   aiActivity,
@@ -102,8 +103,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [localAiResult, setLastAiResult] = useState<GeneratePatrolJobsResult | null>(null);
   const lastAiResult = latestAiResult === undefined ? localAiResult : latestAiResult;
-  const [findingLimit, setFindingLimit] = useState(24);
-  useEffect(() => { setFindingLimit(24); }, [report?.batchId, report?.checkedAt]);
+  const [findingLimit, setFindingLimit] = useState(FINDINGS_PAGE_SIZE);
+  useEffect(() => { setFindingLimit(FINDINGS_PAGE_SIZE); }, [report?.batchId, report?.checkedAt]);
   const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
   const [expandedContracts, setExpandedContracts] = useState<Record<string, boolean>>({});
   const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
@@ -711,7 +712,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                     ))}
                     {findingLimit < report.findings.length && (
                       <Button label={`显示更多发现（已显示 ${findingLimit} / ${report.findings.length}）`}
-                        variant="secondary" size="sm" onClick={() => setFindingLimit(value => value + 24)} />
+                        variant="secondary" size="sm" onClick={() => setFindingLimit(value => value + FINDINGS_PAGE_SIZE)} />
                     )}
                   </div>
                 )}

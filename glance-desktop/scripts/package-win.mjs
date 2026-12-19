@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { archiveSha256, portableBuildInfo, portableLabel } from './portable-manifest.mjs';
 
 assert(process.platform === 'win32' && process.arch === 'x64', 'Run this build on Windows x64.');
 assert(process.argv.length === 3, 'Usage: npm run package:win -- <new-output-directory>');
@@ -23,7 +23,10 @@ const electron = require('electron');
 const electronVersion = require('electron/package.json').version;
 assert.equal(electronVersion, lock.packages['node_modules/electron'].version);
 assert.equal(basename(electron), 'electron.exe');
-const label = `CreatorWorkbench-${pkg.version}-${commit.slice(0, 12)}-win-x64`;
+assert.equal(lock.version, pkg.version);
+assert.equal(lock.packages[''].version, pkg.version);
+const manifest = portableBuildInfo({ version: pkg.version, commit, electronVersion, platform: 'win32-x64' });
+const label = portableLabel(manifest);
 const scratch = mkdtempSync(join(tmpdir(), 'workbench-package-'));
 const stage = join(scratch, label);
 try {
@@ -61,7 +64,6 @@ try {
   cpSync(join(desktop, 'dist-renderer'), join(appDesktop, 'dist-renderer'), { recursive: true });
   cpSync(join(root, 'glance-github', 'github-bridge.mjs'), join(appBridge, 'github-bridge.mjs'));
   cpSync(join(root, 'docs', 'BETA-WINDOWS.md'), join(stage, 'BETA-WINDOWS.md'));
-  const manifest = { version: pkg.version, commit, electronVersion, platform: 'win32-x64' };
   writeFileSync(join(stage, 'build-info.json'), JSON.stringify(manifest, null, 2) + '\n');
 
   const archive = join(scratch, label + '.zip');
@@ -72,9 +74,7 @@ try {
     env: { ...process.env, WORKBENCH_STAGE: stage, WORKBENCH_ZIP: archive },
     stdio: 'inherit',
   });
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(archive)) hash.update(chunk);
-  const sha256 = hash.digest('hex');
+  const sha256 = await archiveSha256(archive);
   mkdirSync(destination, { recursive: true });
   cpSync(archive, join(destination, basename(archive)), { errorOnExist: true, force: false });
   writeFileSync(join(destination, 'manifest.json'), JSON.stringify({

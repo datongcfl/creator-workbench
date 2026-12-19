@@ -68,6 +68,56 @@ for (const kind of ['notes', 'parts', 'policies', 'guardrails', 'jobs']) {
   });
 }
 
+for (const scenario of ['temporary', 'persistent at acquisition', 'persistent after save']) {
+  test(`PR01 Windows gate mkdir EPERM is bounded and honest: ${scenario}`, t => {
+    const { withFileLock, writeJson } = require('../../guarded-json');
+    const dir = fs.realpathSync(scratch(t));
+    const file = path.join(dir, 'state.json');
+    const gate = file + '.write-lock.gate';
+    fs.writeFileSync(file, '{"previous":true}');
+    const originalMkdir = fs.mkdirSync;
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const denied = Object.assign(new Error('synthetic Windows sharing or permission error'), { code: 'EPERM', syscall: 'mkdir' });
+    let attempts = 0;
+    let saved = false;
+    Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'win32' });
+    fs.mkdirSync = function (name, ...args) {
+      if (name === gate && (scenario !== 'persistent after save' || saved)) {
+        attempts += 1;
+        if (scenario !== 'temporary' || attempts < 3) throw denied;
+      }
+      return originalMkdir.call(this, name, ...args);
+    };
+    try {
+      const save = () => withFileLock(file, () => {
+        writeJson(file, { updated: true });
+        saved = true;
+      }, { timeoutMs: 1500 });
+      if (scenario === 'temporary') {
+        save();
+      } else if (scenario === 'persistent at acquisition') {
+        assert.throws(save, error => error === denied);
+        assert.deepEqual(fs.readdirSync(dir), ['state.json']);
+      } else {
+        assert.throws(save, error => {
+          assert.equal(error.code, 'STORAGE_COMMITTED_LOCK_ERROR');
+          assert.equal(error.cause, denied);
+          assert.match(error.message, /本次文件写入已保存.*EPERM/);
+          return true;
+        });
+        assert.equal(fs.existsSync(file + '.write-lock'), true, 'failed release must not guess lock ownership');
+        assert.equal(fs.existsSync(gate), false, 'must never invent a gate after failed acquisition');
+      }
+      assert.ok(attempts >= 2, 'exercise a bounded retry of the exact atomic mkdir');
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), scenario === 'persistent at acquisition'
+        ? { previous: true } : { updated: true });
+    } finally {
+      fs.mkdirSync = originalMkdir;
+      Object.defineProperty(process, 'platform', originalPlatform);
+    }
+  });
+}
+
 test('PR01 process killed after temp fsync preserves old file and next writer can recover', { timeout: 10000 }, async t => {
   const dir = scratch(t), file = path.join(dir, 'state.json');
   fs.writeFileSync(file, '{"previous":true}');

@@ -6,10 +6,12 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { createBridge } from '../../../glance-github/github-bridge.mjs';
 
 const require = createRequire(import.meta.url);
 const desktopDir = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const mcpScript = path.join(desktopDir, 'workbench-mcp.mjs');
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8')).version;
 const memory = require('../../account-memory.js');
 const planner = require('../../patrol-planner.js');
 const { saveAccountRepoMeta } = require('../../account-repo-meta.js');
@@ -181,6 +183,40 @@ function assertNoSecrets(text, label) {
   }
 }
 
+test('PR06 real private repository flags survive bridge normalization into both MCP views', async t => {
+  const dir = scratch(t);
+  const owner = 'synthetic';
+  const rows = [
+    { id: 1010, name: 'synthetic-private', private: true },
+    { id: 1011, name: 'synthetic-public', private: false },
+  ].map(repo => ({ ...repo, description: 'synthetic', html_url: `https://github.com/${owner}/${repo.name}` }));
+  const bridge = createBridge({ initialOwner: owner, runGhJson: async args => {
+    assert.match(args[1], /^user\/repos\?/);
+    return rows;
+  } });
+  const normalized = await bridge.loadAllRepos();
+  assert.equal(normalized.find(repo => repo.id === '1010').isPrivate, true, 'a real private input must not normalize to public');
+  assert.deepEqual(new Map(normalized.map(repo => [repo.id, repo.visibilityLabel])), new Map([['1010', '私有'], ['1011', '公开']]));
+  memory.writeReposIndex(dir, '101', normalized);
+  writeRuntimeDiagnostics(dir, {
+    ...emptyRuntimeDiagnostics(APP_VERSION), appPid: process.pid, appRunning: true,
+    account: { bound: true, accountId: '101', owner, stopped: false },
+  });
+  const client = startMcpClient(dir);
+  try {
+    const init = await client.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'fixture', version: '1.0.0' } });
+    assert.equal(init.error, undefined);
+    client.notify('notifications/initialized');
+    const result = await callTool(client, 'workbench_list_repos_meta');
+    assert.equal(result.error, undefined);
+    for (const [id, isPrivate] of [['1010', true], ['1011', false]]) {
+      const key = 'repo:' + id;
+      assert.equal(result.data.items.find(item => item.repoKey === key)?.isPrivate, isPrivate);
+      assert.equal(result.data.byRepo[key]?.isPrivate, isPrivate);
+    }
+  } finally { await client.close(); }
+});
+
 test('real stdio workbench MCP exposes exactly 12 tools (9 read-only + 3 gated local actions), reads account memory offline and rejects stopped accounts', async (t) => {
   const dir = scratch(t);
 
@@ -285,8 +321,8 @@ test('real stdio workbench MCP exposes exactly 12 tools (9 read-only + 3 gated l
   });
 
   const activeDiagnostics = {
-    ...emptyRuntimeDiagnostics('1.2.5-beta.3'),
-    appVersion: '1.2.5-beta.3',
+    ...emptyRuntimeDiagnostics(APP_VERSION),
+    appVersion: APP_VERSION,
     appRunning: true,
     policy: emptyPolicy(),
     account: { bound: true, accountId: '101', owner: 'octocat', stopped: false },
@@ -336,7 +372,7 @@ test('real stdio workbench MCP exposes exactly 12 tools (9 read-only + 3 gated l
     });
     assert.equal(init.error, undefined);
     assert.equal(init.result.serverInfo.name, 'creator-workbench-mcp');
-    assert.equal(init.result.serverInfo.version, '1.2.5-beta.3');
+    assert.equal(init.result.serverInfo.version, APP_VERSION);
     assert.deepEqual(init.result.capabilities, { tools: {} });
     client.notify('notifications/initialized', {});
     assert.deepEqual(await client.request('ping', {}), { jsonrpc: '2.0', id: 2, result: {} });
@@ -367,7 +403,7 @@ test('real stdio workbench MCP exposes exactly 12 tools (9 read-only + 3 gated l
     assert.deepEqual(diagnostics.data.account, { bound: true, accountId: '101', owner: 'octocat', stopped: false });
     assert.equal(diagnostics.data.models.activeId, 'cli_codex');
     assert.equal(diagnostics.data.mcp.serverName, 'creator-workbench-mcp');
-    assert.equal(diagnostics.data.mcp.serverVersion, '1.2.5-beta.3');
+    assert.equal(diagnostics.data.mcp.serverVersion, APP_VERSION);
     assert.equal(diagnostics.data.mcp.readOnly, true);
     assert.equal(diagnostics.data.mcp.toolCount, 12);
     assert.equal(diagnostics.data.mcp.readOnlyToolCount, 9);
@@ -595,8 +631,8 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
   memory.saveRepoGuardrail(dir, 101, 'repo:1010', { rule: '原有红线：禁止破坏公共 API', source: 'manual' });
 
   const baseDiagnostics = {
-    ...emptyRuntimeDiagnostics('1.2.5-beta.3'),
-    appVersion: '1.2.5-beta.3',
+    ...emptyRuntimeDiagnostics(APP_VERSION),
+    appVersion: APP_VERSION,
     appPid: process.pid,
     appRunning: true,
     policy: emptyPolicy(),

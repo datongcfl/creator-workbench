@@ -225,8 +225,8 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/GatePane.tsx', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../dual-gate-engine.js', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../write-guard.js', import.meta.url)), false);
-  assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.mts', import.meta.url)), true);
-  assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.ts', import.meta.url)), true);
+  assert.match(read('renderer/src/data-status.d.mts'), /export function patrolPresentation\(/);
+  assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.ts', import.meta.url)), false, 'no unused duplicate for the .mjs declaration');
   assert.match(read('renderer/src/types.ts'), /sourceTruncated\?: boolean;[\s\S]*?findingsTruncated\?: boolean;/);
 });
 

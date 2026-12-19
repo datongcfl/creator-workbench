@@ -1,0 +1,52 @@
+name: Windows Beta candidate checks
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: glance-desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: glance-desktop/package-lock.json
+      - name: Confirm the candidate commit and tree
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:EXPECTED_COMMIT) { throw 'Unexpected checkout SHA' }
+          git show -s --format='candidate=%H tree=%T' HEAD
+          node --version
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:renderer
+      - run: npm run smoke:beta
+      - name: Build an unpublished temporary portable ZIP
+        run: npm run package:win -- "$env:RUNNER_TEMP/workbench-candidate"
+      - name: Verify the extracted Windows package
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: node scripts/verify-win-package.mjs "$env:RUNNER_TEMP/workbench-candidate" "$env:EXPECTED_COMMIT" "$env:RUNNER_TEMP/workbench-candidate-evidence.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: creator-workbench-windows-verification
+          path: ${{ runner.temp }}/workbench-candidate-evidence.json
+          if-no-files-found: error
+          retention-days: 7

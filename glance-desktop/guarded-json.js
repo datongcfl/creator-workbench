@@ -55,15 +55,17 @@ function trackWrite(stage) {
   // A nested file save also belongs to the surrounding account transaction.
   for (let scope = writeScope; scope; scope = scope.parent) scope[stage] = true;
 }
-function releaseError(scope, completed) {
+function releaseError(scope, completed, cause) {
+  const suffix = cause?.code === 'EPERM' ? '（EPERM）' : '';
+  const options = { cause };
   const recovery = '请先刷新核对实际数据，不要直接重试；若锁仍异常，退出所有工作台进程后检查写入锁。';
   if (scope.uncertain || (!completed && scope.committed)) {
-    return new StorageWriteError('STORAGE_WRITE_UNCERTAIN', `无法确认本次操作是否完整保存，且写入锁收尾异常。${recovery}`);
+    return new StorageWriteError('STORAGE_WRITE_UNCERTAIN', `无法确认本次操作是否完整保存，且写入锁收尾异常${suffix}。${recovery}`, options);
   }
   if (scope.committed) {
-    return new StorageWriteError('STORAGE_COMMITTED_LOCK_ERROR', `本次文件写入已保存，但写入锁收尾异常。${recovery}`);
+    return new StorageWriteError('STORAGE_COMMITTED_LOCK_ERROR', `本次文件写入已保存，但写入锁收尾异常${suffix}。${recovery}`, options);
   }
-  return new StorageWriteError('STORAGE_LOCK_ERROR', `本次未提交新的数据文件，写入锁收尾异常。${recovery}`);
+  return new StorageWriteError('STORAGE_LOCK_ERROR', `本次未提交新的数据文件，写入锁收尾异常${suffix}。${recovery}`, options);
 }
 function writeJsonUnlocked(file, value, validate = isRecord, { preserveBackup = false, backupTransform = null } = {}) {
   readJson(file, null, validate);
@@ -125,11 +127,22 @@ function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
   // coordinator. If a process dies INSIDE the coordinator, fail closed rather
   // than guessing that a newer lock owner may be removed safely.
   const coordinate = (operation, until = deadline) => {
+    let permissionRetryUntil;
     for (;;) {
       try { fs.mkdirSync(gate, { mode: 0o700 }); break; }
       catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-        if (Date.now() >= until) throw busy();
+        const now = Date.now();
+        if (err.code === 'EEXIST') {
+          permissionRetryUntil = undefined;
+          if (now >= until) throw busy();
+        } else {
+          // On Windows a contended gate mkdir can briefly report EPERM rather
+          // than EEXIST. Retry the same atomic acquisition, never inspect or
+          // remove another process's gate to make progress.
+          if (process.platform !== 'win32' || err.code !== 'EPERM' || err.syscall !== 'mkdir') throw err;
+          permissionRetryUntil ??= Math.min(until, now + 250);
+          if (now >= permissionRetryUntil) throw err;
+        }
         waitSync(10);
       }
     }
@@ -190,8 +203,8 @@ function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
         fs.unlinkSync(owner);
         fs.rmdirSync(lock);
       }, Date.now() + timeoutMs);
-    } catch {
-      throw releaseError(scope, completed);
+    } catch (cause) {
+      throw releaseError(scope, completed, cause);
     }
   }
 }

@@ -135,6 +135,8 @@ export async function runUiEvidence(mainWindow, dir, output) {
   await extraShot('overview-activity-loading.png');
   await wait(`['failed', 'partial', 'stale'].includes(${activity}?.dataset.state) && ${activity}?.textContent.includes('重试读取动态') && !${activity}?.textContent.includes('此次同步已成功')`,
     'D19 activity has an honest error state');
+  assert.equal(await js(`!document.querySelector('[data-testid=page-feedback]') && !document.querySelector('.wb-section-body').textContent.includes('同步告警')`), true,
+    'an isolated activity outage belongs only to the activity card, not three repeated alerts');
   await extraShot('overview-activity-failure.png');
   writeFileSync(stateFile(dir), 'ui-audit');
   await wait(activate('重试读取动态'), 'actionable retry in the activity card');

@@ -68,6 +68,12 @@ function sourceStatus(source: SourceMeta | null): DashboardSourceStatus {
   return 'complete';
 }
 
+function isOnlyActivityProblem(snapshot: DashboardDataResponse | null): boolean {
+  return Boolean(snapshot && sourceStatus(snapshot.activity) !== 'complete'
+    && !snapshot.connectionNotice && !snapshot.inboxError && !snapshot.patrolError
+    && [snapshot.summary, snapshot.repos, snapshot.stars, snapshot.inbox].every(source => sourceStatus(source) === 'complete'));
+}
+
 export const App: React.FC = () => {
   const [wbState, setWbState] = useState<WorkbenchState>({
     mode: 'split',
@@ -117,7 +123,11 @@ export const App: React.FC = () => {
   const stars = starsSource?.items ?? [];
   const featured = activitySource?.featured ?? [];
   const events = activitySource?.events ?? [];
-  const dataError = snapshot?.dataError ?? (reposSource?.stale || reposSource?.partial || reposSource?.truncated ? '仓库列表尚未完整核验' : null);
+  const activityOwnsItsNotice = useRef(false);
+  activityOwnsItsNotice.current = !appearanceOpen && wbState.mode === 'overview'
+    && wbState.overviewCols === 3 && leftSection === 'repos';
+  const dataError = activityOwnsItsNotice.current && isOnlyActivityProblem(snapshot) ? null
+    : snapshot?.dataError ?? (reposSource?.stale || reposSource?.partial || reposSource?.truncated ? '仓库列表尚未完整核验' : null);
   const connectionNotice = snapshot?.connectionNotice ?? null;
   const refreshingData = pending !== null && pending > 1;
   const [repoMeta, setRepoMeta] = useState<RepoMetaMap>({});
@@ -266,7 +276,9 @@ export const App: React.FC = () => {
       const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
       if (!commitDashboard(requestId, data) || !forceRefresh) return;
       if (data.state === 'complete' && !data.refreshFailed && !data.inboxError) notify('GitHub 数据已同步');
-      else notify(`刷新未完全成功：${data.dataError || data.refreshError || '部分数据源未能核对'}`, 'error');
+      else if (!activityOwnsItsNotice.current || !isOnlyActivityProblem(data)) {
+        notify(`刷新未完全成功：${data.dataError || data.refreshError || '部分数据源未能核对'}`, 'error');
+      }
     } catch {
       if (acceptedAtStart !== latestDashboardBatch.current) {
         // This rejected IPC has no batch number; never discard a later verified batch for it.

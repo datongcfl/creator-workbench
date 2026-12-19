@@ -1,5 +1,7 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -38,7 +40,7 @@ interface RepoCardProps {
   surfaceStyle: SurfaceStyle;
   onOpenUrl: (url: string) => void;
   onSaveMeta: (repoKey: string, nextMeta: RepoMetaPatch) => Promise<void>;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
 }
 
 const STATUS_VARIANT: Record<RepoStatus, 'success' | 'accent' | 'neutral' | 'warning'> = {
@@ -67,6 +69,11 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const [statusDraft, setStatusDraft] = useState<RepoStatus | 'none'>(meta?.status || 'none');
   const [localPathDraft, setLocalPathDraft] = useState(meta?.localPath || '');
   const [saving, setSaving] = useState(false);
+  const [cardErrors, setCardErrors] = useState<Partial<Record<'pin' | 'save' | 'folder', string | null>>>({});
+  const setCardError = (action: 'pin' | 'save' | 'folder', message: string | null) =>
+    setCardErrors(previous => ({ ...previous, [action]: message }));
+  const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
+    .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').replace(/^[A-Z][A-Z0-9_]+\|/, '');
   const baseline = useRef({ note: '', localPath: '', status: 'none' });
 
   useEffect(() => {
@@ -87,23 +94,26 @@ export const RepoCard: React.FC<RepoCardProps> = ({
     e.stopPropagation();
     if (!metaReady || saving) return;
     const nextPinned = !meta?.pinned;
+    const notify = onNotify.begin?.('pin:' + item.key) ?? onNotify;
+    setCardError('pin', null);
     setSaving(true);
     try {
       await onSaveMeta(item.key, { pinned: nextPinned });
-      onNotify(nextPinned ? `已置顶 ${item.title}` : `已取消置顶 ${item.title}`);
-    } catch {
-      // App surfaces persistence failures and disables editing until metadata is reread.
+      notify(nextPinned ? `已置顶 ${item.title}` : `已取消置顶 ${item.title}`);
+    } catch (err) {
+      setCardError('pin', errorText(err, '未能保存置顶状态'));
     } finally { setSaving(false); }
   };
 
   const handlePickFolder = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!metaReady) return;
+    setCardError('folder', null);
     try {
       const picked = await window.workbenchAPI.pickFolder(localPathDraft || undefined);
       if (picked) setLocalPathDraft(picked);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法选取目录', 'error');
+      setCardError('folder', errorText(err, '无法选取目录'));
     }
   };
 
@@ -117,35 +127,39 @@ export const RepoCard: React.FC<RepoCardProps> = ({
     if (localPath !== baseline.current.localPath.trim()) patch.localPath = localPath || null;
     if (statusDraft !== baseline.current.status) patch.status = statusDraft === 'none' ? null : statusDraft;
     if (!Object.keys(patch).length) { setEditing(false); return; }
+    const notify = onNotify.begin?.('repo-details:' + item.key) ?? onNotify;
+    setCardError('save', null);
     setSaving(true);
     try {
       await onSaveMeta(item.key, patch);
       setEditing(false);
-      onNotify(`已保存 ${item.title} 的本地资料`);
-    } catch {
-      // The App displays the save error; leave the draft open.
+      notify(`已保存 ${item.title} 的本地资料`);
+    } catch (err) {
+      setCardError('save', errorText(err, '未能保存本地资料'));
     } finally {
       setSaving(false);
     }
   };
 
   const handleOpenFolder = async (folderPath: string) => {
+    const notify = onNotify.begin?.('open-folder:' + item.key) ?? onNotify;
     try {
       const error = await window.workbenchAPI.openFolder(folderPath);
-      if (error) { onNotify('无法打开本地目录：' + error, 'error'); return; }
-      onNotify('已打开本地目录：' + folderPath);
+      if (error) { notify('无法打开本地目录：' + error, 'error'); return; }
+      notify('已打开本地目录：' + folderPath);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法打开本地目录', 'error');
+      notify(err instanceof Error ? err.message : '无法打开本地目录', 'error');
     }
   };
 
   const handleOpenVSCode = async (folderPath: string) => {
+    const notify = onNotify.begin?.('open-editor:' + item.key) ?? onNotify;
     try {
       const opened = await window.workbenchAPI.openInVSCode(folderPath);
-      if (opened !== true) { onNotify('无法启动 VS Code，请确认 code 命令可用后重试。', 'error'); return; }
-      onNotify('已请求 VS Code 打开 ' + item.title);
+      if (opened !== true) { notify('无法启动 VS Code，请确认 code 命令可用后重试。', 'error'); return; }
+      notify('已请求 VS Code 打开 ' + item.title);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法启动 VS Code', 'error');
+      notify(err instanceof Error ? err.message : '无法启动 VS Code', 'error');
     }
   };
 
@@ -160,6 +174,8 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const isPinned = Boolean(meta?.pinned);
   const cardPadding = density === 'compact' ? 2 : density === 'comfortable' ? 4 : 3;
 
+  const cardMessage = (action: 'pin' | 'save' | 'folder') => cardErrors[action] && metaReady
+    ? <Banner status="error" title={cardErrors[action]!} collapsible={false} /> : null;
   const editorNode = editing && metaReady ? (
     <div className="wb-inline-editor" onClick={(e) => e.stopPropagation()}>
       <TextInput
@@ -200,6 +216,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         {localPathDraft && <Button label="清除目录关联" variant="ghost" size="sm" onClick={() => setLocalPathDraft('')} />}
       </div>
 
+      {cardMessage('folder')}
       <div className="wb-editor-row">
         <Button
           label="取消"
@@ -218,6 +235,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
           onClick={handleSave}
         />
       </div>
+      {cardMessage('save')}
     </div>
   ) : null;
 
@@ -286,6 +304,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             />
           </div>
         </div>
+        {cardMessage('pin')}
         {editorNode}
       </div>
     );
@@ -329,7 +348,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
       )}
 
       <div className="wb-repo-foot">
-        <div className="wb-meta-row" title={`${item.language} · ${item.metaText}`}>
+        <div className="wb-meta-row" title={[item.language, item.metaText, item.updatedDate].filter(Boolean).join(' · ')}>
           <span>{item.language}</span>
           <span>·</span>
           <span>{item.metaText}</span>
@@ -380,6 +399,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         </div>
       </div>
 
+      {cardMessage('pin')}
       {editorNode}
     </div>
   );

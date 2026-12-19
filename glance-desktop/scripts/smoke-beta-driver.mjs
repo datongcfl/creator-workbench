@@ -87,6 +87,19 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
       && panel.textContent.includes('当前模式：纯只读')
       && pane.textContent.includes('纯只读 · 12 工具'));
   })()`, 'M4 read-only Beta boundary policy');
+  const integration = '[data-testid="outbound-mcp-details"]';
+  await waitFor(`Boolean(document.querySelector('${integration}:not([open]) summary')?.getClientRects().length)`,
+    'optional MCP integration detail starts collapsed with a visible control');
+  await webContents.executeJavaScript(`document.querySelector('${integration} summary').click()`);
+  await waitFor(`(() => {
+    const details = document.querySelector('${integration}[open]');
+    const config = details?.querySelector('[data-testid="outbound-mcp-config"]');
+    if (!config?.textContent.includes('mcpServers')) return false;
+    config.scrollIntoView({ block: 'center' });
+    const box = config.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && config.contains(document.elementFromPoint(
+      box.left + box.width / 2, Math.max(80, Math.min(innerHeight - 20, box.top + box.height / 2))));
+  })()`, 'opening the disclosure exposes the MCP integration configuration on screen');
   await waitFor(`(() => {
     const pane = document.querySelector('.wb-models-pane');
     const config = document.querySelector('[data-testid="outbound-mcp-config"]');
@@ -287,13 +300,16 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
       && (bar.querySelector('[data-testid="ai-engine-select"][aria-label="当前 AI 引擎"]') || bar.textContent.includes('尚未接入 AI 引擎'))
       && log && log.textContent.includes('过程记录')
       && banner
-      && banner.textContent.includes('尚未开启任何仓库的托管契约，AI 维护规划只会针对已开启契约的非归档仓库生成工单')
+      && banner.textContent.includes('尚未开启托管')
+      && banner.textContent.includes('规则发现仍可查看')
+      && banner.textContent.includes('AI 工单只针对已托管、未归档的仓库')
       && banner.textContent.includes('前往开启托管契约'));
   })()`, 'M4 patrol AiEngineBar and zero-managed-repo guidance');
   await waitFor(`(() => {
     const text = document.body.textContent;
+    const labels = [...document.querySelectorAll('.wb-pane-head button')].map(button => button.textContent.trim());
     return text.includes('维护工单') && text.includes('托管契约') && text.includes('红线与降噪')
-      && text.includes('立即扫描（规则）') && text.includes('AI 生成维护单') && text.includes('新增变化')
+      && labels.includes('立即扫描（规则）') && labels.includes('配置 AI') && !labels.includes('AI 生成维护单') && text.includes('新增变化')
       && !text.includes('本次巡检失败') && !text.includes('本地维护记忆读取失败')
       && (text.includes('上次扫描：') || text.includes('缓存时间'));
   })()`, 'M2 patrol workspace loaded without errors');

@@ -2011,7 +2011,10 @@ app.whenReady().then(async () => {
     try {
       const { runBetaSmoke, runAccessRestartSmoke } = await import('./scripts/smoke-beta-driver.mjs');
       const restartAccount = process.env.WORKBENCH_BETA_ACCESS_RESTART;
-      if (restartAccount === '101' || restartAccount === '202') await runAccessRestartSmoke(mainWindow, betaSmokeDir, restartAccount);
+      if (process.env.WORKBENCH_BETA_UI_EVIDENCE_DIR) {
+        const { runUiEvidence } = await import('./scripts/smoke-ui-driver.mjs');
+        await runUiEvidence(mainWindow, betaSmokeDir, process.env.WORKBENCH_BETA_UI_EVIDENCE_DIR);
+      } else if (restartAccount === '101' || restartAccount === '202') await runAccessRestartSmoke(mainWindow, betaSmokeDir, restartAccount);
       else await runBetaSmoke(mainWindow, betaSmokeDir, (provider, task) => runTrackedAiTask({
         taskType: 'model_test', taskLabel: provider.name, provider,
       }, task), () => (patrolScheduler || startPatrolScheduler()).tick());

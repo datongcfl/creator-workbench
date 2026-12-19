@@ -48,10 +48,10 @@ export function createFakeGh(dir) {
     if (args.length === 1 && args[0] === '--version') return 'gh version 2.99.0 (synthetic)';
     const state = readFileSync(stateFile(dir), 'utf8').trim();
     if (state === 'not-logged-in') throw Object.assign(new Error('Synthetic CLI error'), { stderr: 'To get started with GitHub CLI, please run: gh auth login' });
-    if (!['empty', 'star-only', 'populated', 'recreated', 'duplicate-repo-id', 'duplicate-repo-name', 'slow-owned', 'lagging-repositories', 'switched', 'queue-one', 'queue-one-updated', 'queue-two', 'inbox-offline'].includes(state)) {
+    if (!['empty', 'star-only', 'populated', 'recreated', 'duplicate-repo-id', 'duplicate-repo-name', 'slow-owned', 'lagging-repositories', 'switched', 'queue-one', 'queue-one-updated', 'queue-two', 'inbox-offline', 'ui-audit', 'ui-activity-failure'].includes(state)) {
       throw new Error('Synthetic GitHub offline');
     }
-    const queueState = ['queue-one', 'queue-one-updated', 'queue-two'].includes(state);
+    const queueState = ['queue-one', 'queue-one-updated', 'queue-two', 'ui-audit', 'ui-activity-failure'].includes(state);
     const revisedQueueItem = state === 'queue-one-updated';
     const inboxFixture = (number) => ({
       title: `synthetic queue item ${number}${revisedQueueItem ? ' updated' : ''}`,
@@ -93,6 +93,10 @@ export function createFakeGh(dir) {
           ...(state === 'duplicate-repo-name' ? [row(1012, secondaryRepo.toUpperCase())] : [])]);
       }
       if (/^users\/(synthetic-beta|synthetic-second)\/(starred|events)\?/.test(endpoint)) {
+        if (state === 'ui-activity-failure' && endpoint.includes('/events?')) {
+          await sleep(650);
+          throw new Error('Synthetic activity source unavailable');
+        }
         if (state === 'star-only' && endpoint.includes('/starred?')) return JSON.stringify([{ id: 3017, full_name: starOnlyRepo, html_url: `https://github.com/${starOnlyRepo}` }]);
         return '[]';
       }
@@ -101,7 +105,7 @@ export function createFakeGh(dir) {
         if (state === 'inbox-offline') throw new Error('Synthetic inbox source unavailable');
         const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1)).get('q') || '';
         const kind = query.includes('is:pr') ? 'pr' : 'issue';
-        const numbers = (state === 'queue-one' || revisedQueueItem) && kind === 'pr' ? [21] : state === 'queue-two' ? (kind === 'pr' ? [31] : [32]) : [];
+        const numbers = (state === 'queue-one' || revisedQueueItem) && kind === 'pr' ? [21] : ['queue-two', 'ui-audit', 'ui-activity-failure'].includes(state) ? (kind === 'pr' ? [31] : [32]) : [];
         const repoUrl = `https://github.com/${identity.login}/${alphaRepo}`;
         return JSON.stringify({ total_count: numbers.length, items: numbers.map(number => ({
           number, title: inboxFixture(number).title, updated_at: inboxFixture(number).updatedAt,
@@ -110,7 +114,7 @@ export function createFakeGh(dir) {
         })) });
       }
       if (endpoint?.startsWith('search/repositories?')) {
-        return JSON.stringify({ items: state === 'populated' ? [syntheticPart] : [] });
+        return JSON.stringify({ items: ['populated', 'ui-audit'].includes(state) ? [syntheticPart] : [] });
       }
     }
     throw new Error('Command not provided by synthetic fixture');

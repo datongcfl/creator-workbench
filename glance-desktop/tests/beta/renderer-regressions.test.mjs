@@ -58,7 +58,7 @@ function component(name, api = {}) {
   const sandboxFor = (mod, fromFilename) => ({
     module: mod, exports: mod.exports,
     require: id => resolveRequire(id, fromFilename),
-    window: { workbenchAPI: api, setInterval, clearInterval, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
+    window: { workbenchAPI: api, setInterval, clearInterval, setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
     document: { activeElement: null, documentElement: { style: {} } }, Error, Date, console, setTimeout,
   });
   const resolveRequire = (id, fromFilename) => {
@@ -382,9 +382,172 @@ test('App reports failed patrol settings reads without exposing internal error c
     getModelConfig: async () => { throw new Error('internal settings details'); },
   });
   view.render(); await view.effects();
-  const toast = nodes(view.render()).find(n => n.type === 'Toast');
-  assert.equal(toast.props.type, 'error');
-  assert.equal(toast.props.body, '本地巡检设置无法读取；原文件未改动。');
+  let tree = view.render();
+  assert.equal(nodes(tree).filter(n => n.props['data-testid'] === 'page-feedback').length, 0);
+  nodes(tree).find(n => n.props.label === '工作台功能区').props.onChange('models');
+  tree = view.render();
+  assert.equal(nodes(tree).find(n => n.type === 'ModelSettingsPane').props.accessReadError, '本地巡检设置无法读取；原文件未改动。');
+  assert.equal(text(tree).includes('internal settings details'), false);
+});
+
+test('PR05 D17 keeps one result, clears the prior attempt on retry and ignores results from a departed page', async () => {
+  const waits = [];
+  const unsub = () => noop;
+  const view = component('App', {
+    loadDashboardData: () => { const d = deferred(); waits.push(d); return d.promise; },
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getRepoMeta: async () => ({}), getModelConfig: async () => null,
+  });
+  const snapshot = { state: 'complete', repos: { items: [] }, stars: { items: [] },
+    activity: { events: [], featured: [] }, inbox: { items: [], prCount: 0, issueCount: 0 } };
+  const find = type => nodes(view.render()).find(n => n.type === type);
+  const nav = section => nodes(view.render()).find(n => n.props.label === '工作台功能区').props.onChange(section);
+  const feedback = () => nodes(view.render()).filter(n => n.props['data-testid'] === 'page-feedback');
+  view.render(); await view.effects();
+  waits[0].resolve(snapshot); await tick();
+  const failure = find('TopBar').props.onRefreshData();
+  waits[1].resolve({ ...snapshot, state: 'failed', dataError: '模拟 CLI 尚未登录' }); await failure;
+  assert.equal(feedback().length, 1);
+  assert.equal(feedback()[0].props['data-kind'], 'error');
+  assert.ok(nodes(feedback()).some(n => n.type === 'Banner' && n.props.title.includes('模拟 CLI 尚未登录')));
+  const recovery = find('TopBar').props.onRefreshData();
+  assert.deepEqual(feedback(), []);
+  waits[2].resolve(snapshot); await recovery;
+  assert.equal(feedback().length, 1);
+  assert.equal(feedback()[0].props['data-kind'], 'info');
+  assert.equal(text(feedback()).includes('模拟 CLI 尚未登录'), false);
+  const detachedNotify = find('WorkspacePane').props.onNotify;
+  const pending = find('TopBar').props.onRefreshData();
+  nav('parts');
+  nav('repos');
+  detachedNotify('迟到的旧页面消息', 'error');
+  waits[3].resolve(snapshot); await pending;
+  assert.deepEqual(feedback(), [], 'leaving and reopening a page is still a new display scope');
+  find('WorkspacePane').props.onNotify('本页的保存结果');
+  assert.match(text(feedback()), /本页的保存结果/);
+  view.unmount();
+});
+
+test('PR05 D17 retires only the restarted operation, preserves unrelated failures, and ignores superseded callbacks', async () => {
+  const unsub = () => noop;
+  const view = component('App', {
+    loadDashboardData: async () => ({ state: 'complete', repos: { items: [] }, stars: { items: [] }, activity: null, inbox: null }),
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getModelConfig: async () => null,
+  });
+  const tree = () => view.render();
+  const notify = () => nodes(tree()).find(n => n.type === 'WorkspacePane').props.onNotify;
+  const visible = () => nodes(tree()).find(n => n.props['data-testid'] === 'page-feedback');
+  const error = () => nodes(visible()).find(n => n.type === 'Banner')?.props.title;
+  view.render(); await view.effects();
+  const firstA = notify().begin('pin:repo-a');
+  firstA('旧的置顶已完成');
+  assert.match(text(visible()), /旧的置顶已完成/);
+  const firstB = notify().begin('repo-details:repo-b');
+  firstB('另一仓库的备注保存失败', 'error');
+  assert.equal(error(), '另一仓库的备注保存失败');
+  const againA = notify().begin('pin:repo-a');
+  assert.equal(error(), '另一仓库的备注保存失败', 'starting A must not clear a real B error');
+  firstA('A 的旧结果不得回来', 'error');
+  againA('A 本次失败', 'error');
+  assert.equal(error(), 'A 本次失败');
+  notify().begin('pin:repo-a')('A 已修复');
+  assert.equal(error(), '另一仓库的备注保存失败', 'unrelated success must not swallow B');
+  button(visible(), '关闭消息').props.onClick();
+  assert.match(text(visible()), /A 已修复/);
+  assert.equal(text(visible()).includes('旧的置顶已完成'), false);
+  const goingAway = notify().begin('pin:repo-a');
+  nodes(tree()).find(n => n.props.label === '工作台功能区').props.onChange('parts');
+  goingAway('离开页面之后不显示完成');
+  assert.equal(visible(), undefined);
+  view.unmount();
+});
+
+test('PR05 D17 MCP 自检重试清除旧结果，成功和失败仅在自检区域展示', async () => {
+  const results = [];
+  const notifications = [];
+  const view = component('ModelSettingsPane', {
+    getOutboundMcpInfo: async () => ({ configSnippet: '{}' }),
+    probeWorkbenchMcp: () => { const next = deferred(); results.push(next); return next.promise; },
+  });
+  const props = { config: { mcpAuthorizationStatus: 'off', providers: [] }, onConfigChange: noop, onNotify: (...args) => notifications.push(args) };
+  const tree = () => view.render(props);
+  const result = () => nodes(tree()).find(n => n.props['data-testid'] === 'outbound-mcp-probe-result');
+  tree(); await view.effects();
+  nodes(tree()).find(n => n.props.label === '接入方式切换').props.onChange('boundary');
+  tree(); await view.effects();
+  const start = () => button(tree(), '自检 MCP（12 工具）').props.onClick();
+  start();
+  results[0].resolve({ ok: true, latencyMs: 8, toolCount: 12, tools: [], diagnosticsOk: true });
+  await tick();
+  assert.ok(nodes(result()).some(n => n.props.label === '自检通过'));
+  start();
+  assert.equal(result(), undefined, 'a retry must not show the old success while pending');
+  results[1].reject(new Error('isolated self-check failure')); await tick();
+  assert.ok(nodes(result()).some(n => n.props.label === '自检失败'));
+  assert.match(text(result()), /isolated self-check failure/);
+  start();
+  assert.equal(result(), undefined, 'a retry must also clear the old error');
+  results[2].resolve({ ok: true, latencyMs: 9, toolCount: 12, tools: [], diagnosticsOk: true });
+  await tick();
+  assert.ok(nodes(result()).some(n => n.props.label === '自检通过'));
+  assert.deepEqual(notifications, [], 'success and error are already shown at the probe control');
+  view.unmount();
+});
+
+test('PR05 Patrol preserves a single historical AI result and routes only the configuration action without a model', async () => {
+  const notes = [];
+  const calls = [];
+  const notices = [];
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => { throw new Error('synthetic memory read unavailable'); },
+    generatePatrolJobs: async params => { calls.push(params); throw new Error('synthetic patrol save failure'); },
+  });
+  const report = { checkedAt: '2026-12-12T00:00:00Z', batchId: 'preserved-batch', findings: [],
+    totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0, aiSummary: 'preserved legacy summary' };
+  const props = { autoPatrolHours: 0, hasActiveModel: false, onOpenUrl: noop, onUpdateAutoPatrol: noop,
+    onNotify: (...args) => notices.push(args), onOpenAccess: () => notes.push('setup'),
+    dashboardSource: { batch: {}, report, error: null, pending: false },
+  };
+  const tree = () => view.render(props);
+  const aiCard = () => nodes(tree()).filter(n => n.props['data-testid'] === 'patrol-ai-conclusion');
+  tree(); await view.effects();
+  assert.equal(aiCard().length, 1);
+  assert.match(text(aiCard()), /preserved legacy summary/);
+  assert.ok(nodes(tree()).some(n => n.type === 'Banner' && n.props.description === 'synthetic memory read unavailable'));
+  assert.deepEqual(notices, [], 'memory read failure is shown only beside the actual workspace');
+  assert.equal(button(tree(), 'AI 生成维护单'), undefined);
+  assert.equal(button(tree(), '立即扫描（规则）').props.variant, 'primary');
+  assert.equal(button(tree(), '配置 AI').props.variant, 'secondary');
+  button(tree(), '配置 AI').props.onClick();
+  assert.deepEqual(notes, ['setup']);
+  assert.deepEqual(calls, []);
+  await button(tree(), '立即扫描（规则）').props.onClick();
+  assert.equal(calls[0].useAi, false);
+  assert.ok(nodes(tree()).some(n => n.type === 'Banner' && n.props.title === '手动规则扫描未完成'));
+  assert.equal(aiCard().length, 1);
+  assert.ok(nodes(aiCard()).some(n => n.props.label === '历史 AI 结论'));
+  view.unmount();
+});
+
+test('PR05 D19 distinguishes activity loading, verified empty, stale and failure in overview with local retry', () => {
+  const view = component('WorkspacePane');
+  let retried = 0;
+  const event = { repo: 'synthetic/repo', action: 'Opened request', timeText: 'just now', url: 'https://github.com/synthetic/repo' };
+  const render = (activity, extra = {}) => nodes(view.render(workspaceProps({
+    mode: 'overview', overviewCols: 3, sourceStates: { repos: 'complete', stars: 'complete', activity },
+    onRetry: () => { retried++; }, ...extra,
+  }))).find(n => n.props['data-testid'] === 'overview-activity');
+  assert.match(text(render('loading')), /正在读取 GitHub 动态/);
+  assert.match(text(render('complete')), /暂无 GitHub 动态/);
+  assert.equal(text(render('complete', { syncing: true })).includes('此次同步已成功'), false);
+  const failure = render('failed');
+  assert.equal(failure.props['data-state'], 'failed');
+  assert.ok(nodes(failure).some(n => n.type === 'Banner' && n.props.title === 'GitHub 动态读取失败'));
+  button(failure, '重试读取动态').props.onClick();
+  assert.equal(retried, 1);
+  assert.ok(nodes(render('stale', { events: [event] })).some(n => n.type === 'Banner' && n.props.title === '动态回源失败'));
+  assert.match(text(render('stale', { events: [event] })), /Opened request/);
 });
 
 test('partial star count and command remain explicit without being joined into prose', () => {
@@ -593,7 +756,7 @@ test('default and small typography retain the agreed minimums and narrow notices
   assert.match(scale('sm'), /--wb-size-desc: 13px;/);
   assert.match(scale('sm'), /--wb-size-meta: 12px;/);
   assert.match(scale('md'), /--wb-size-kpi: 24px;/);
-  assert.match(scale('md'), /--wb-size-title: 15\.5px;/);
+  assert.match(scale('md'), /--wb-size-title: 16px;/);
   assert.match(scale('md'), /--wb-size-desc: 14px;/);
   assert.match(scale('md'), /--wb-size-meta: 12px;/);
   assert.match(css, /\.wb-source-status \{[\s\S]*?white-space: normal;/);

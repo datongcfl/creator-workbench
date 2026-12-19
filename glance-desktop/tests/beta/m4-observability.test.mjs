@@ -573,7 +573,9 @@ test('M3.5 review regressions keep split trace drawer inside wb-body, lift AI ac
   assert.match(smoke, /M4 split-mode cloud live activity banner/);
   assert.match(smoke, /M4 latest CLI trace summary after run finishes/);
   const patrol = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/PatrolPane.tsx'), 'utf8');
-  assert.match(patrol, /report\?\.aiSummary && !aiConclusion/);
+  assert.match(patrol, /: report\?\.aiSummary/);
+  assert.match(patrol, /aiSummary: report\.aiSummary/);
+  assert.doesNotMatch(patrol, /report\?\.aiSummary && !aiConclusion/, 'one shared AI conclusion renderer');
   const parts = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/PartsHunterPane.tsx'), 'utf8');
   assert.match(parts, /AI 选型已回退规则检索/);
   assert.match(parts, /result\.mode === 'ai'/);

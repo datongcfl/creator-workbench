@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -60,7 +61,7 @@ interface WorkspacePaneProps {
   onOpenUrl: (url: string) => void;
   onSaveMeta: (repoKey: string, nextMeta: RepoMetaPatch) => Promise<void>;
   onUpdatePrefs: (patch: Partial<UiPrefs>) => void;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
   onRetry: () => void;
 }
 
@@ -116,7 +117,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     description: r.description,
     url: r.url,
     language: r.language,
-    metaText: `${r.updatedText}更新 · ${r.updatedDate}`,
+    metaText: `更新 ${r.updatedText}`,
     updatedDate: r.updatedDate,
     starsNum: r.stars,
     visibilityLabel: r.visibilityLabel,
@@ -579,7 +580,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
                         {repo.name}
                       </div>
                       <div className="wb-meta">
-                        {repo.language} · {repo.visibilityLabel} · {repo.updatedText}
+                        更新 {repo.updatedText}
                       </div>
                     </div>
                     <ArrowUpRight size={14} />
@@ -590,7 +591,22 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
             <Card padding={3} variant="default">
               <Heading level={5} className="wb-section-heading">最近 GitHub 动态</Heading>
-              <div className="wb-scroll-list" style={{ marginTop: 8, maxHeight: 360 }}>
+              <div className="wb-overview-activity" data-testid="overview-activity" data-state={syncing ? 'loading' : sourceStates.activity}>
+                {(syncing || sourceStates.activity === 'loading') ? (
+                  <p className="wb-meta" role="status">{events.length ? '正在刷新动态，暂显示上次结果。' : '正在读取 GitHub 动态…'}</p>
+                ) : sourceStates.activity === 'failed' || sourceStates.activity === 'stale' || sourceStates.activity === 'partial' ? (
+                  <div className="wb-activity-status">
+                    <Banner status={sourceStates.activity === 'failed' ? 'error' : 'warning'}
+                      title={sourceStates.activity === 'failed' ? 'GitHub 动态读取失败'
+                        : sourceStates.activity === 'stale' ? '动态回源失败' : '只取得部分动态'}
+                      description={events.length ? '以下是当前能显示的记录。' : '本次无法确认是否有动态。'}
+                      collapsible={false} />
+                    <Button label="重试读取动态" variant="secondary" size="sm" onClick={onRetry} />
+                  </div>
+                ) : events.length === 0 ? (
+                  <p className="wb-meta">暂无 GitHub 动态。此次同步已成功。</p>
+                ) : null}
+                <div className="wb-scroll-list">
                 {events.map((ev, idx) => (
                   <button
                     key={`${ev.repo}-${idx}`}
@@ -607,6 +623,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
                     <span className="wb-meta">{ev.timeText}</span>
                   </button>
                 ))}
+                </div>
               </div>
             </Card>
           </div>

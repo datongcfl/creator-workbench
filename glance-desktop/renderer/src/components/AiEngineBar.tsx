@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
@@ -15,7 +16,7 @@ interface AiEngineBarProps {
   config?: ModelConfigPublic | null;
   onConfigChange?: (next: ModelConfigPublic) => void;
   onOpenAccess?: () => void;
-  onNotify?: (msg: string, type?: 'info' | 'error') => void;
+  onNotify?: PageNotifier;
   focusTraceId?: string | null;
   focusToken?: number;
   aiActivity?: AiActivityPayload;
@@ -222,6 +223,7 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
 
   const handleSwitchEngine = async (id: string) => {
     if (!id) return;
+    const notify = onNotify?.begin?.('default-provider') ?? onNotify;
     setSwitching(true);
     try {
       if (typeof window.workbenchAPI?.setActiveModel !== 'function') {
@@ -232,10 +234,10 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
       setLocalConfig(next);
       onConfigChange?.(next);
       const picked = next.providers.find((provider) => provider.id === next.activeId);
-      onNotify?.(`已切换 AI 引擎：${picked ? providerLabel(picked) : id}`);
+      notify?.(`已切换 AI 引擎：${picked ? providerLabel(picked) : id}`);
     } catch (err) {
       if (!mountedRef.current) return;
-      onNotify?.(friendlyError(err, '切换 AI 引擎失败'), 'error');
+      notify?.(friendlyError(err, '切换 AI 引擎失败'), 'error');
     } finally {
       if (mountedRef.current) setSwitching(false);
     }
@@ -243,8 +245,9 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
 
   const handleCancelRun = async (run: AiActiveRun) => {
     if (run.status === 'cancelling' || cancellationRequests.current.has(run.id)) return;
+    const notify = onNotify?.begin?.('cancel-task:' + run.id) ?? onNotify;
     if (typeof window.workbenchAPI?.cancelAiRun !== 'function') {
-      onNotify?.('当前会话不支持取消 AI 任务', 'error');
+      notify?.('当前会话不支持取消 AI 任务', 'error');
       return;
     }
     cancellationRequests.current.add(run.id);
@@ -252,10 +255,10 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     try {
       const res = await window.workbenchAPI.cancelAiRun(run.id);
       if (!mountedRef.current) return;
-      if (res?.cancelled) onNotify?.(`已请求停止「${run.taskLabel}」，正在终止底层请求…`);
-      else onNotify?.(`「${run.taskLabel}」已结束，无需取消`);
+      if (res?.cancelled) notify?.(`已请求停止「${run.taskLabel}」，正在终止底层请求…`);
+      else notify?.(`「${run.taskLabel}」已结束，无需取消`);
     } catch (err) {
-      if (mountedRef.current) onNotify?.(friendlyError(err, '取消 AI 任务失败'), 'error');
+      if (mountedRef.current) notify?.(friendlyError(err, '取消 AI 任务失败'), 'error');
     } finally {
       cancellationRequests.current.delete(run.id);
       if (mountedRef.current) setCancellingIds(ids => ids.filter(id => id !== run.id));
@@ -288,16 +291,18 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
           <span className="wb-ai-engine-icon" aria-hidden="true" title="当前 AI 引擎">
             <Sparkles size={13} />
           </span>
-          {usableProviders.length === 0 ? (
+          {usableProviders.length === 0 ? (onOpenAccess ? (
             <button
               type="button"
               className="wb-ai-engine-empty-link"
               data-testid="ai-engine-empty"
-              onClick={() => onOpenAccess?.()}
+              onClick={onOpenAccess}
             >
               尚未接入 AI 引擎 · 去接入
             </button>
           ) : (
+            <span className="wb-meta" data-testid="ai-engine-empty">尚未接入 AI 引擎</span>
+          )) : (
             <select
               className="wb-select wb-ai-engine-select"
               data-testid="ai-engine-select"

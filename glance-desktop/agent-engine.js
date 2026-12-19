@@ -217,7 +217,10 @@ class AgentEngine {
   _normalizeProviderForStorage(provider) {
     if (!provider || typeof provider !== 'object') return provider;
     const { apiKey, apiKeyEncrypted, ...rest } = provider;
-    if (provider.kind === 'cli') return rest;
+    if (provider.kind === 'cli') {
+      if (apiKey || apiKeyEncrypted) throw new Error('不支持迁移历史 CLI 凭据，原文件与备份未改动；请先核实其用途。');
+      return rest;
+    }
     if (typeof apiKey === 'string' && apiKey) {
       if (!this._secureStorageAvailable()) {
         throw new Error('系统安全存储不可用，未保存密钥；不会退回明文。');
@@ -271,6 +274,9 @@ class AgentEngine {
     if (!this._secureStorageAvailable()) throw new Error('系统安全存储不可用，未迁移历史凭据');
     return withFileLock(this.modelsPath, () => {
       const cfg = readJson(this.modelsPath, {}, validModels);
+      if ((cfg.providers || []).some(p => p.kind === 'cli' && (p.apiKey || p.apiKeyEncrypted))) {
+        throw new Error('不支持迁移历史 CLI 凭据，原文件与备份未改动；请先核实其用途。');
+      }
       const protect = value => ({ ...value, providers: (value.providers || []).map(p => this._normalizeProviderForStorage(p)) });
       if (!(cfg.providers || []).some(p => typeof p.apiKey === 'string' && p.apiKey)) return this.inspectLegacyCredentials();
       const encrypted = protect(cfg);

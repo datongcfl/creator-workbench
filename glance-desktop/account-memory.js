@@ -374,12 +374,35 @@ function writeReposIndex(userDataDir, accountId, repos) {
   return envelope;
 }
 
+function projectMaintenanceJobs(list) {
+  if (list.length <= MAX_JOBS) return list;
+  const entries = list.map((job, index) => ({ job, index }));
+  const drop = new Set();
+  const terminal = entries
+    .filter(({ job }) => ['accepted', 'rejected', 'dismissed'].includes(job.status))
+    .sort((a, b) => Date.parse(a.job.updatedAt) - Date.parse(b.job.updatedAt) || a.index - b.index);
+  for (const entry of terminal) {
+    if (entries.length - drop.size <= MAX_JOBS) break;
+    drop.add(entry.index);
+  }
+  if (entries.length - drop.size > MAX_JOBS) {
+    const remaining = entries
+      .filter(({ index }) => !drop.has(index))
+      .sort((a, b) => Date.parse(a.job.createdAt) - Date.parse(b.job.createdAt) || a.index - b.index);
+    for (const entry of remaining) {
+      if (entries.length - drop.size <= MAX_JOBS) break;
+      drop.add(entry.index);
+    }
+  }
+  return list.filter((_, index) => !drop.has(index));
+}
+
 function publicWorkspaceSnapshot(memory) {
   return {
     policies: memory.policies.byRepo,
     rules: memory.rules.rules,
     guardrails: { global: memory.guardrails.global, byRepo: memory.guardrails.byRepo },
-    jobs: memory.jobs.jobs.slice(-MAX_JOBS),
+    jobs: projectMaintenanceJobs(memory.jobs.jobs),
     baselineCapturedAt: memory.baseline.capturedAt,
   };
 }
@@ -695,6 +718,7 @@ module.exports = {
   readAccountMemory,
   writeReposIndex,
   publicWorkspaceSnapshot,
+  projectMaintenanceJobs,
   normalizePolicy,
   savePatrolPolicy,
   savePatrolRule,

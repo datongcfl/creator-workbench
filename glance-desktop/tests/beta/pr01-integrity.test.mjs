@@ -188,3 +188,63 @@ test('PR01 normal existing ciphertext updates and legacy inventory never reveal 
     if(fs.statSync(entry).isFile()) assert.equal(fs.readFileSync(entry,'utf8').includes(secret),false);
   }
 });
+
+test('PR01 damaged legacy credentials cannot block separate authorization or reset unknown cadence', t => {
+  const dir = scratch(t), file = path.join(dir, 'ai-models.json');
+  fs.writeFileSync(file, '{damaged legacy');
+  assert.deepEqual(saveBetaSettings(dir, { mcpLocalActionsEnabled: true }), { mcpLocalActionsEnabled: true });
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'beta-settings.json'), 'utf8'));
+  assert.equal(Object.hasOwn(raw, 'autoPatrolHours'), false);
+  assert.equal(require('../../beta-settings').readBetaLocalActions(dir), true);
+  assert.throws(() => readBetaSettings(dir), /原文件未改动/);
+  assert.equal(fs.readFileSync(file,'utf8'), '{damaged legacy');
+  assert.equal(fs.existsSync(file+'.bak'), false);
+  fs.writeFileSync(file, JSON.stringify({ autoPatrolHours: 168, providers: [] }));
+  assert.equal(readBetaSettings(dir).autoPatrolHours, 168);
+  assert.equal(saveBetaSettings(dir, { mcpLocalActionsEnabled: false }).autoPatrolHours, 168);
+});
+
+test('PR01 100-job active-first projection is identical after an action and reload while 101 persist', async t => {
+  const dir=scratch(t), planner=require('../../patrol-planner');
+  const first=await planner.createManualWorkOrder({userDataDir:dir,accountId:101,repo:{id:1,name:'synthetic'},title:'seed',rationale:'Synthetic projection regression',category:'feature'});
+  const jobs=Array.from({length:101},(_,i)=>({...first.job,id:'projection-'+i,fingerprint:'fp-'+i,status:i===100?'accepted':'ready',createdAt:new Date(Date.UTC(2026,0,1,0,0,i)).toISOString(),updatedAt:new Date(Date.UTC(2026,0,1,0,0,i)).toISOString()}));
+  memory.writeMemoryFile(dir,101,'jobs',{version:1,jobs});
+  const action=planner.updateMaintenanceJob({userDataDir:dir,accountId:101,jobId:'projection-0',status:'dispatched'});
+  const reload=memory.publicWorkspaceSnapshot(memory.readAccountMemory(dir,101));
+  assert.equal(action.jobs.length,100);assert.equal(reload.jobs.length,100);
+  assert.deepEqual(action.jobs.map(job=>job.id),reload.jobs.map(job=>job.id));
+  assert.ok(reload.jobs.some(job=>job.id==='projection-0'));
+  assert.equal(reload.jobs.some(job=>job.id==='projection-100'),false);
+  assert.equal(memory.readMemoryFile(dir,101,'jobs').jobs.length,101);
+});
+
+test('PR01 unsupported legacy CLI credentials reject migration without losing the only recovery copy', t => {
+  for (const field of ['apiKey','apiKeyEncrypted']) {
+    const dir=scratch(t),file=path.join(dir,'ai-models.json');
+    const bytes=JSON.stringify({providers:[{id:'legacy-cli',kind:'cli',command:'synthetic-cli',[field]:secret}],oldExtension:{keep:true}});
+    fs.writeFileSync(file,bytes);fs.writeFileSync(file+'.bak',bytes);
+    const engine=new AgentEngine(dir,'','',{safeStorage:fakeStorage});
+    let failure;try{engine.migrateLegacyCredentials({confirmed:true});}catch(err){failure=err;}
+    assert.ok(failure);assert.match(failure.message,/CLI/);assert.equal(failure.message.includes(secret),false);
+    assert.equal(fs.readFileSync(file,'utf8'),bytes);assert.equal(fs.readFileSync(file+'.bak','utf8'),bytes);
+    assert.equal(fs.readdirSync(dir).filter(name=>name.includes('.recovery-')).length,0);
+    assert.throws(()=>engine.updateAgentSettings({dailyLimit:20}));
+    assert.equal(fs.readFileSync(file,'utf8'),bytes);
+  }
+});
+test('PR01 a crash inside the ownership coordinator fails closed without deleting an unknown lock', { timeout: 10000 }, async t => {
+  const dir=scratch(t),file=path.join(dir,'state.json');
+  fs.writeFileSync(file,'{"original":true}');
+  const holder=worker(`
+const fs=require('fs');const write=fs.writeFileSync;
+fs.writeFileSync=function(file,...args){
+ if(String(file).endsWith('owner.json')) {process.send('ready');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,60000);}
+ return write.call(this,file,...args);
+};
+require('./guarded-json').writeJson(process.argv[1],{replacement:true});`,[file]);
+  holder.done.catch(()=>{});await awaitReady(holder.child);
+  const exit=new Promise(resolve=>holder.child.once('exit',resolve));holder.child.kill('SIGKILL');await exit;
+  assert.throws(()=>require('../../guarded-json').withFileLock(file,()=>assert.fail('unknown coordinator bypassed'),{timeoutMs:80}),/写入锁/);
+  assert.equal(fs.readFileSync(file,'utf8'),'{"original":true}');
+  assert.equal(fs.existsSync(file+'.write-lock.gate'),true);
+});

@@ -88,40 +88,52 @@ function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
   if (heldLocks.has(realFile)) return mutate(); // Synchronous nested save only.
   const lock = `${realFile}.write-lock`;
   const owner = path.join(lock, 'owner.json');
+  const gate = `${lock}.gate`;
+  const token = crypto.randomBytes(16).toString('hex');
   const started = Date.now();
-  for (;;) {
-    try {
-      fs.mkdirSync(lock, { mode: 0o700 });
-      try { fs.writeFileSync(owner, JSON.stringify({ pid: process.pid }), { flag: 'wx', mode: 0o600 }); }
-      catch (error) { try { fs.rmdirSync(lock); } catch {} throw error; }
-      break;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      // Serialize stale-owner checks, so two rescuers can never unlink a
-      // replacement owner's lock after both observed the same dead process.
-      const recovery = `${lock}.recovery`;
-      let rescueHeld = false;
-      try {
-        fs.mkdirSync(recovery, { mode: 0o700 });
-        rescueHeld = true;
-        const entry = JSON.parse(fs.readFileSync(owner, 'utf8'));
-        let dead = false;
-        if (Number.isSafeInteger(entry.pid) && entry.pid > 0) {
-          try { process.kill(entry.pid, 0); } catch (err) { dead = err.code === 'ESRCH'; }
-        }
-        if (dead) {
-          fs.unlinkSync(owner);
-          fs.rmdirSync(lock);
-        }
-      } catch { /* Incomplete or live lock: bounded wait, never guess by age. */ }
-      finally { if (rescueHeld) fs.rmdirSync(recovery); }
-      if (Date.now() - started >= timeoutMs) {
-        const err = new Error('其他进程正在写入；写入锁未释放，原文件未改动。请重试；持续出现时退出所有工作台进程并检查写入锁。');
-        err.code = 'STORAGE_BUSY';
-        throw err;
+  const busy = () => {
+    const err = new Error('其他进程正在写入；写入锁未释放，原文件未改动。请重试；持续出现时退出所有工作台进程并检查写入锁。');
+    err.code = 'STORAGE_BUSY';
+    return err;
+  };
+  // Acquisition, release and dead-owner recovery share this same short-lived
+  // coordinator. If a process dies INSIDE the coordinator, fail closed rather
+  // than guessing that a newer lock owner may be removed safely.
+  const coordinate = (operation) => {
+    for (;;) {
+      try { fs.mkdirSync(gate, { mode: 0o700 }); break; }
+      catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        if (Date.now() - started >= timeoutMs) throw busy();
+        waitSync(10);
       }
-      waitSync(10);
     }
+    try { return operation(); }
+    finally { fs.rmdirSync(gate); }
+  };
+  for (;;) {
+    const acquired = coordinate(() => {
+      try {
+        fs.mkdirSync(lock, { mode: 0o700 });
+        try { fs.writeFileSync(owner, JSON.stringify({ pid: process.pid, token }), { flag: 'wx', mode: 0o600 }); }
+        catch (error) { try { fs.rmdirSync(lock); } catch {} throw error; }
+        return true;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        try {
+          const entry = JSON.parse(fs.readFileSync(owner, 'utf8'));
+          let dead = false;
+          if (Number.isSafeInteger(entry.pid) && entry.pid > 0) {
+            try { process.kill(entry.pid, 0); } catch (err) { dead = err.code === 'ESRCH'; }
+          }
+          if (dead) { fs.unlinkSync(owner); fs.rmdirSync(lock); }
+        } catch { /* Unverifiable ownership: never guess by age. */ }
+        return false;
+      }
+    });
+    if (acquired) break;
+    if (Date.now() - started >= timeoutMs) throw busy();
+    waitSync(10);
   }
   heldLocks.add(realFile);
   try {
@@ -130,8 +142,12 @@ function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
     return result;
   } finally {
     heldLocks.delete(realFile);
-    fs.unlinkSync(owner);
-    fs.rmdirSync(lock);
+    coordinate(() => {
+      const entry = JSON.parse(fs.readFileSync(owner, 'utf8'));
+      if (entry.pid !== process.pid || entry.token !== token) throw busy();
+      fs.unlinkSync(owner);
+      fs.rmdirSync(lock);
+    });
   }
 }
 function writeJson(file, value, validate = isRecord, options = {}) {

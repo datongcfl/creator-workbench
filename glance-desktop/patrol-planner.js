@@ -3,7 +3,7 @@ const { extractJsonSafe } = require('./json-extract');
 const {
   SCOPES,
   PRIORITIES,
-  MAX_JOBS,
+  projectMaintenanceJobs: trimJobs,
   MAX_BASELINE_FINGERPRINTS,
   REPO_KEY_RE,
   GATE_LEVELS,
@@ -296,28 +296,6 @@ function withTimeout(promise, timeoutMs, onTimeout = null) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function trimJobs(list) {
-  if (list.length <= MAX_JOBS) return list;
-  const entries = list.map((job, index) => ({ job, index }));
-  const drop = new Set();
-  const terminal = entries
-    .filter(({ job }) => TERMINAL_STATUSES.has(job.status))
-    .sort((a, b) => Date.parse(a.job.updatedAt) - Date.parse(b.job.updatedAt) || a.index - b.index);
-  for (const entry of terminal) {
-    if (entries.length - drop.size <= MAX_JOBS) break;
-    drop.add(entry.index);
-  }
-  if (entries.length - drop.size > MAX_JOBS) {
-    const remaining = entries
-      .filter(({ index }) => !drop.has(index))
-      .sort((a, b) => Date.parse(a.job.createdAt) - Date.parse(b.job.createdAt) || a.index - b.index);
-    for (const entry of remaining) {
-      if (entries.length - drop.size <= MAX_JOBS) break;
-      drop.add(entry.index);
-    }
-  }
-  return list.filter((_, index) => !drop.has(index));
-}
 
 function normalizeAiJobs(parsedJobs, contextsByKey, candidates, options = {}) {
   const { hiddenByRule = () => false, hiddenCandidates = [], nowMs = Date.now() } = options;
@@ -1452,6 +1430,8 @@ module.exports = {
   isRuleActive,
   activeGuardrailEntries,
   trimJobs,
-  updateMaintenanceJob: (options) => withAccountMemoryWrite(options.userDataDir, options.accountId, () => updateMaintenanceJob(options)),
+  updateMaintenanceJob,
   REPO_KEY_RE,
 };
+
+module.exports.updateMaintenanceJob = (options) => withAccountMemoryWrite(options.userDataDir, options.accountId, () => updateMaintenanceJob(options));

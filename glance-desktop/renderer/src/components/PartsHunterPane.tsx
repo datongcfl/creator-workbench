@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useEffect, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Badge } from '@astryxdesign/core/Badge';
@@ -42,7 +43,7 @@ interface PartsHunterPaneProps {
   onOpenUrl: (url: string) => void;
   onOpenAccess?: () => void;
   onOpenPatrolJobs?: () => void;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
 }
 
 type PartsView = 'find' | 'catalog';
@@ -216,7 +217,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       if (!mountedRef.current || requestId !== catalogRequest.current) return;
       const message = friendlyError(err, '个人配件库读取失败');
       setCatalogError(message);
-      onNotify(message, 'error');
     } finally {
       if (mountedRef.current && requestId === catalogRequest.current) setCatalogLoading(false);
     }
@@ -311,8 +311,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   };
 
   const saveStanceForItem = async (item: PartCandidate, stance: PartStance) => {
+    const notify = onNotify.begin?.('catalog-stance:' + item.fullName.toLowerCase()) ?? onNotify;
     if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
-      onNotify('当前会话不支持保存个人配件库', 'error');
+      notify('当前会话不支持保存个人配件库', 'error');
       return;
     }
     setCatalogBusyName(item.fullName);
@@ -328,9 +329,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       });
       if (!mountedRef.current) return;
       applySavedCatalog(items);
-      onNotify(`已将 ${item.fullName} 记为${STANCE_META[stance].label}`);
+      notify(`已将 ${item.fullName} 记为${STANCE_META[stance].label}`);
     } catch (err) {
-      if (mountedRef.current) onNotify(friendlyError(err, '保存个人配件库失败'), 'error');
+      if (mountedRef.current) notify(friendlyError(err, '保存个人配件库失败'), 'error');
     } finally {
       if (mountedRef.current) setCatalogBusyName(null);
     }
@@ -352,13 +353,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   };
 
   const submitPartJob = async () => {
+    const notify = onNotify.begin?.('part-work-order') ?? onNotify;
     if (!jobForm) return;
     if (!jobForm.repoKey) {
-      onNotify('请先选择接入工单的目标仓库', 'error');
+      notify('请先选择接入工单的目标仓库', 'error');
       return;
     }
     if (typeof window.workbenchAPI.createPartJob !== 'function') {
-      onNotify('当前会话不支持创建配件接入工单', 'error');
+      notify('当前会话不支持创建配件接入工单', 'error');
       return;
     }
     setJobBusy(true);
@@ -377,19 +379,20 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       if (!mountedRef.current) return;
       setJobForm(null);
       setJobCreated(true);
-      onNotify(res?.deduplicated
+      notify(res?.deduplicated
         ? '已有相同配件的活跃接入工单，已刷新该工单'
         : '已生成配件接入工单，可在「巡检」查看');
     } catch (err) {
-      if (mountedRef.current) onNotify(friendlyError(err, '生成配件接入工单失败'), 'error');
+      if (mountedRef.current) notify(friendlyError(err, '生成配件接入工单失败'), 'error');
     } finally {
       if (mountedRef.current) setJobBusy(false);
     }
   };
 
   const saveCatalogEdit = async (entry: PartCatalogEntry) => {
+    const notify = onNotify.begin?.('catalog-edit:' + entry.fullName.toLowerCase()) ?? onNotify;
     if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
-      onNotify('当前会话不支持保存个人配件库', 'error');
+      notify('当前会话不支持保存个人配件库', 'error');
       return;
     }
     setCatalogBusyName(entry.fullName);
@@ -408,17 +411,18 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       if (!mountedRef.current) return;
       applySavedCatalog(items);
       setEditingFullName(null);
-      onNotify(`已更新 ${entry.fullName} 的配件库记录`);
+      notify(`已更新 ${entry.fullName} 的配件库记录`);
     } catch (err) {
-      if (mountedRef.current) onNotify(friendlyError(err, '保存个人配件库失败'), 'error');
+      if (mountedRef.current) notify(friendlyError(err, '保存个人配件库失败'), 'error');
     } finally {
       if (mountedRef.current) setCatalogBusyName(null);
     }
   };
 
   const deleteCatalogItem = async (entry: PartCatalogEntry) => {
+    const notify = onNotify.begin?.('catalog-delete:' + entry.fullName.toLowerCase()) ?? onNotify;
     if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
-      onNotify('当前会话不支持保存个人配件库', 'error');
+      notify('当前会话不支持保存个人配件库', 'error');
       return;
     }
     setCatalogBusyName(entry.fullName);
@@ -428,9 +432,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       applySavedCatalog(items);
       if (editingFullName === entry.fullName) setEditingFullName(null);
       if (jobForm?.fullName === entry.fullName) setJobForm(null);
-      onNotify(`已从个人配件库删除 ${entry.fullName}`);
+      notify(`已从个人配件库删除 ${entry.fullName}`);
     } catch (err) {
-      if (mountedRef.current) onNotify(friendlyError(err, '删除配件库条目失败'), 'error');
+      if (mountedRef.current) notify(friendlyError(err, '删除配件库条目失败'), 'error');
     } finally {
       if (mountedRef.current) setCatalogBusyName(null);
     }

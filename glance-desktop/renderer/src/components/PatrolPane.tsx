@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -55,7 +56,7 @@ interface PatrolPaneProps {
   onGenerate?: WorkbenchAPI['generatePatrolJobs'];
   latestAiResult?: GeneratePatrolJobsResult | null;
   policyQueue?: ReturnType<typeof createPatrolPolicyQueue>;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
 }
 
 type PatrolView = 'jobs' | 'contracts' | 'guardrails';
@@ -156,13 +157,14 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       if (requestId !== workspaceRequest.current) return;
       const message = friendlyError(err, '本地维护记忆读取失败');
       setWorkspaceError(message);
-      onNotify(message, 'error');
     }
-  }, [policySession, onNotify]);
+  }, [policySession]);
 
   const runPatrol = useCallback(async (deep = false, forceRefresh = false, providerId?: string | null) => {
     const requestId = ++patrolRequest.current;
     const batch = currentBatch.current;
+    if (forceRefresh) onNotify.begin?.('patrol-scan');
+    setAiNotice(null);
     if (deep) setAiLoading(true);
     else setLoading(true);
     setOperationError(null);
@@ -172,17 +174,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         : await window.workbenchAPI.runPatrol(false, forceRefresh);
       if (requestId !== patrolRequest.current) return;
       setReport(res);
-      if (res.stale) {
-        onNotify('GitHub 回源失败，当前展示为历史缓存', 'error');
-      } else if (deep && res.aiError) {
-        onNotify(res.aiError, 'error');
-      }
+      if (deep && res.aiError) setAiNotice(res.aiError);
     } catch (err) {
       if (requestId !== patrolRequest.current) return;
       const message = friendlyError(err, '仓库巡检失败');
       if (batch === currentBatch.current) {
         setOperationError({ batch, title: '独立巡检请求失败', message });
-        onNotify(message, 'error');
       }
     } finally {
       if (requestId === patrolRequest.current) {
@@ -193,16 +190,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   }, [onNotify]);
 
   const runGenerate = useCallback(async (useAi = false, forceRefresh = true) => {
-    if (useAi && !hasActiveModel) {
-      onNotify('请先在「接入」页配置云端模型或本机 CLI，再生成 AI 维护单', 'info');
-      if (onOpenAccess) onOpenAccess();
-      return;
-    }
+    if (useAi && !hasActiveModel) return;
     const generate = onGenerate || window.workbenchAPI.generatePatrolJobs;
     if (typeof generate !== 'function') {
       await runPatrol(useAi, forceRefresh, useAi ? modelConfig?.activeId ?? null : undefined);
       return;
     }
+    const notify = onNotify.begin?.('patrol-scan') ?? onNotify;
     const requestId = ++patrolRequest.current;
     const batch = currentBatch.current;
     if (useAi) setAiLoading(true);
@@ -254,15 +248,15 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       } else if (res.aiError) {
         setAiNotice(res.aiError);
       } else if (res.aiUsed) {
-        onNotify(`已用 ${res.providerName || '默认模型'} 生成 AI 维护工单`);
+        notify(`已用 ${res.providerName || '默认模型'} 生成 AI 维护工单`);
       } else if (managedCount === 0) {
-        onNotify(archivedSkipped > 0
+        notify(archivedSkipped > 0
           ? '没有可生成工单的托管仓库（已归档仓库已跳过）'
           : '尚无已开启托管契约的仓库，未生成维护工单', 'info');
       } else if (candidateCount === 0) {
-        onNotify('本次扫描未发现需要新建或更新的维护工单', 'info');
+        notify('本次扫描未发现需要新建或更新的维护工单', 'info');
       } else {
-        onNotify('已按规则完成扫描并生成维护工单');
+        notify('已按规则完成扫描并生成维护工单');
       }
     } catch (err) {
       if (requestId !== patrolRequest.current) return;
@@ -275,7 +269,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         setAiLoading(false);
       }
     }
-  }, [applyLocalWorkspace, hasActiveModel, modelConfig?.activeId, policySession, onNotify, onOpenAccess, onGenerate, runPatrol, workspace]);
+  }, [applyLocalWorkspace, hasActiveModel, modelConfig?.activeId, policySession, onNotify, onGenerate, runPatrol, workspace]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -293,14 +287,15 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   }, [refreshToken, loadWorkspace]);
 
   const savePolicyPatch = useCallback(async (repoKey: string, patch: PatrolPolicyPatch) => {
+    const notify = onNotify?.begin?.('contract:' + repoKey) ?? onNotify;
     if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return false;
     try {
       const saved = await policySession.enqueue(repoKey, patch);
-      if (saved && mountedRef.current) onNotify('维护契约已保存');
+      if (saved && mountedRef.current) notify?.('维护契约已保存');
       return saved;
     } catch (err) {
       if (mountedRef.current) {
-        onNotify(friendlyError(err, '维护契约保存失败'), 'error');
+        notify?.(friendlyError(err, '维护契约保存失败'), 'error');
         void loadWorkspace();
       }
       return false;
@@ -312,18 +307,19 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean; markPartAvoid?: boolean },
     successMsg: string,
   ) => {
+    const notify = onNotify.begin?.('job-update:' + jobId) ?? onNotify;
     if (typeof window.workbenchAPI.updateMaintenanceJob !== 'function') {
-      onNotify('当前会话不支持更新维护工单', 'error');
+      notify('当前会话不支持更新维护工单', 'error');
       return null;
     }
     setJobActionId(jobId);
     try {
       const res = await window.workbenchAPI.updateMaintenanceJob(jobId, patch);
       applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, jobCounts: res.jobCounts, guardrails: res.guardrails } : prev);
-      onNotify(successMsg);
+      notify(successMsg);
       return res;
     } catch (err) {
-      onNotify(friendlyError(err, '维护工单更新失败'), 'error');
+      notify(friendlyError(err, '维护工单更新失败'), 'error');
       return null;
     } finally {
       setJobActionId(null);
@@ -331,6 +327,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   }, [applyLocalWorkspace, onNotify]);
 
   const handleCopyHandoff = async (job: MaintenanceJob) => {
+    const notify = onNotify?.begin?.('copy-handoff:' + job.id) ?? onNotify;
     setJobActionId(job.id);
     try {
       if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
@@ -340,12 +337,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       if (typeof window.workbenchAPI.updateMaintenanceJob === 'function' && job.status === 'ready') {
         const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dispatched' });
         applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, jobCounts: res.jobCounts, guardrails: res.guardrails } : prev);
-        onNotify('已复制交接单，并将工单标记为已派发');
+        notify?.('已复制交接单，并将工单标记为已派发');
       } else {
-        onNotify('已复制交接单');
+        notify?.('已复制交接单');
       }
     } catch (err) {
-      onNotify(friendlyError(err, '复制交接单失败'), 'error');
+      notify?.(friendlyError(err, '复制交接单失败'), 'error');
     } finally {
       setJobActionId(null);
     }
@@ -386,17 +383,18 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   };
 
   const handleCreateWorkOrder = async () => {
+    const notify = onNotify.begin?.('create-work-order') ?? onNotify;
     if (typeof window.workbenchAPI.createWorkOrder !== 'function') {
-      onNotify('当前会话不支持新建工单', 'error');
+      notify('当前会话不支持新建工单', 'error');
       return;
     }
     const title = newJobTitle.trim();
     if (!title) {
-      onNotify('请先填写工单标题', 'error');
+      notify('请先填写工单标题', 'error');
       return;
     }
     if (!newJobRepoKey) {
-      onNotify('请先选择目标仓库', 'error');
+      notify('请先选择目标仓库', 'error');
       return;
     }
     setNewJobBusy(true);
@@ -425,18 +423,19 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       setNewJobRationale('');
       setNewJobSteps('');
       setJobOriginFilter('all');
-      onNotify(res?.deduplicated ? '已刷新同指纹的活跃工单' : '已新建开发工单');
+      notify(res?.deduplicated ? '已刷新同指纹的活跃工单' : '已新建开发工单');
     } catch (err) {
-      if (mountedRef.current) onNotify(friendlyError(err, '新建工单失败'), 'error');
+      if (mountedRef.current) notify(friendlyError(err, '新建工单失败'), 'error');
     } finally {
       if (mountedRef.current) setNewJobBusy(false);
     }
   };
 
   const handleRuleDismiss = async (job: MaintenanceJob, action: 'snooze' | 'ignore') => {
+    const notify = onNotify.begin?.('rule-dismiss:' + job.id) ?? onNotify;
     if (typeof window.workbenchAPI.savePatrolRule !== 'function' ||
         typeof window.workbenchAPI.updateMaintenanceJob !== 'function') {
-      onNotify('当前会话不支持降噪规则', 'error');
+      notify('当前会话不支持降噪规则', 'error');
       return;
     }
     setJobActionId(job.id);
@@ -463,24 +462,25 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dismissed' });
       applyLocalWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, jobCounts: res.jobCounts, guardrails: res.guardrails } : prev);
       setRejectOpenId(null);
-      onNotify(action === 'snooze' ? '已暂缓 7 天，期间不再重复提醒' : '已忽略此类提醒，可在「红线与降噪」中恢复');
+      notify(action === 'snooze' ? '已暂缓 7 天，期间不再重复提醒' : '已忽略此类提醒，可在「红线与降噪」中恢复');
     } catch (err) {
-      onNotify(friendlyError(err, '降噪规则保存失败'), 'error');
+      notify(friendlyError(err, '降噪规则保存失败'), 'error');
     } finally {
       setJobActionId(null);
     }
   };
 
   const saveGuardrail = useCallback(async (scopeKey: string, input: GuardrailInput) => {
+    const notify = onNotify.begin?.('guardrail:' + scopeKey) ?? onNotify;
     if (typeof window.workbenchAPI.saveRepoGuardrail !== 'function') return false;
     setGuardrailBusy(true);
     try {
       const guardrails: GuardrailMap = await window.workbenchAPI.saveRepoGuardrail(scopeKey, input);
       applyLocalWorkspace((prev) => prev ? { ...prev, guardrails } : prev);
-      onNotify('维护红线已更新');
+      notify('维护红线已更新');
       return true;
     } catch (err) {
-      onNotify(friendlyError(err, '维护红线保存失败'), 'error');
+      notify(friendlyError(err, '维护红线保存失败'), 'error');
       return false;
     } finally {
       setGuardrailBusy(false);
@@ -498,13 +498,14 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   };
 
   const restoreRule = async (ruleId: string) => {
+    const notify = onNotify.begin?.('restore-rule:' + ruleId) ?? onNotify;
     if (typeof window.workbenchAPI.savePatrolRule !== 'function') return;
     try {
       const rules = await window.workbenchAPI.savePatrolRule({ deleteId: ruleId });
       applyLocalWorkspace((prev) => prev ? { ...prev, rules } : prev);
-      onNotify('已恢复该类提醒');
+      notify('已恢复该类提醒');
     } catch (err) {
-      onNotify(friendlyError(err, '恢复提醒失败'), 'error');
+      notify(friendlyError(err, '恢复提醒失败'), 'error');
     }
   };
 
@@ -578,7 +579,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         }
       : null;
 
-  const presentation = patrolPresentation(report, loading || sharedPending, error);
+  const showingPreviousReport = Boolean(loading || aiLoading || sharedPending || activeOperationError || error || report?.stale);
+  const presentation = patrolPresentation(report, loading || aiLoading || sharedPending, error);
   const repoInputsKnown = !dashboardSource || (Boolean(report) && !report?.stale && !(report?.sourceTruncated ?? report?.truncated) && !sharedPending);
 
   return (
@@ -602,27 +604,32 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             {report
               ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleString('zh-CN')}`
               : loading || sharedPending ? '正在扫描...' : '尚无成功巡检'}
-            {sharedPending && report && ' · 正在同步，暂显示上次结果'}
+            {(loading || aiLoading || sharedPending) && report && ' · 正在扫描，暂显示上次结果'}
             {workspace?.baselineCapturedAt ? ` · 基线：${new Date(workspace.baselineCapturedAt).toLocaleString('zh-CN')}` : ''}
           </span>
         </div>
         <div className="wb-card-actions">
           <Button
             label="立即扫描（规则）"
-            variant="secondary"
+            variant="primary"
             size="sm"
             icon={<RefreshCw size={13} />}
             isLoading={loading}
             onClick={() => runGenerate(false, true)}
           />
-          <Button
-            label="AI 生成维护单"
-            variant="primary"
-            size="sm"
-            icon={<Sparkles size={13} />}
-            isLoading={aiLoading}
-            onClick={() => runGenerate(true, true)}
-          />
+          {hasActiveModel ? (
+            <Button
+              label="AI 生成维护单"
+              variant="secondary"
+              size="sm"
+              icon={<Sparkles size={13} />}
+              isLoading={aiLoading}
+              onClick={() => runGenerate(true, true)}
+            />
+          ) : (
+            <Button label="配置 AI" variant="secondary" size="sm"
+              isDisabled={!onOpenAccess} onClick={onOpenAccess} />
+          )}
         </div>
       </div>
 
@@ -630,7 +637,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         aiActivity={aiActivity}
         config={modelConfig}
         onConfigChange={onConfigChange}
-        onOpenAccess={onOpenAccess}
+        onOpenAccess={hasActiveModel ? onOpenAccess : undefined}
         onNotify={onNotify}
         focusTraceId={traceFocus.id}
         focusToken={traceFocus.token}
@@ -673,15 +680,6 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         />
       )}
 
-      {report?.aiSummary && !aiConclusion && view === 'jobs' && (
-        <Banner
-          status="info"
-          title={`AI 巡检参谋建议（${report.providerName || '默认模型'}）`}
-          description={report.aiSummary}
-          collapsible={false}
-        />
-      )}
-
       {view === 'jobs' && (
         <>
           <div data-testid="patrol-findings" className="wb-panel-section wb-patrol-findings">
@@ -691,7 +689,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             ) : (
               <>
                 <div className="wb-meta">
-                  {sharedPending || report.stale ? '上一批结果' : '本批已返回'} {report.findings.length} 条
+                  {showingPreviousReport ? '上一批结果' : '本批已返回'} {report.findings.length} 条
                   {report.sourceTruncated ? ' · 数据源未完整返回' : ''}
                 </div>
                 {report.findings.length === 0 ? (
@@ -737,7 +735,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             <Card padding={3} variant="default">
               <div className="wb-ai-conclusion-card" data-testid="patrol-ai-conclusion">
                 <div className="wb-ai-conclusion-head">
-                  <Badge label={aiConclusion.batchId && aiConclusion.batchId === report?.batchId ? "本次 AI 结论" : "历史 AI 结论"} variant="info" />
+                  <Badge label={!showingPreviousReport && aiConclusion.batchId && aiConclusion.batchId === report?.batchId ? "本次 AI 结论" : "历史 AI 结论"} variant="info" />
                   <span className="wb-meta">
                     执行引擎：{aiConclusion.providerName}（{aiConclusion.providerKind === 'cli' ? '本机 CLI' : aiConclusion.providerKind === 'api' ? '云端 API' : '引擎类型未记录'}）
                     {typeof aiConclusion.durationMs === 'number' ? ` · 耗时 ${(aiConclusion.durationMs / 1000).toFixed(1)}s` : ''}
@@ -938,7 +936,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             <EmptyState
               title="暂无待处理维护工单"
               description={workspace
-                ? '在「托管契约」开启仓库维护后，点击「立即扫描（规则）」或「AI 生成维护单」。'
+                ? (hasActiveModel
+                  ? '在「托管契约」开启仓库维护后，点击「立即扫描（规则）」或「AI 生成维护单」。'
+                  : '在「托管契约」开启仓库维护后，点击「立即扫描（规则）」。')
                 : presentation.description}
               isCompact
             />

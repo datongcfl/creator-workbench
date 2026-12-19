@@ -428,6 +428,108 @@ test('PR05 D17 keeps one result, clears the prior attempt on retry and ignores r
   view.unmount();
 });
 
+test('PR05 D17 retires only the restarted operation, preserves unrelated failures, and ignores superseded callbacks', async () => {
+  const unsub = () => noop;
+  const view = component('App', {
+    loadDashboardData: async () => ({ state: 'complete', repos: { items: [] }, stars: { items: [] }, activity: null, inbox: null }),
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getModelConfig: async () => null,
+  });
+  const tree = () => view.render();
+  const notify = () => nodes(tree()).find(n => n.type === 'WorkspacePane').props.onNotify;
+  const visible = () => nodes(tree()).find(n => n.props['data-testid'] === 'page-feedback');
+  const error = () => nodes(visible()).find(n => n.type === 'Banner')?.props.title;
+  view.render(); await view.effects();
+  const firstA = notify().begin('pin:repo-a');
+  firstA('旧的置顶已完成');
+  assert.match(text(visible()), /旧的置顶已完成/);
+  const firstB = notify().begin('repo-details:repo-b');
+  firstB('另一仓库的备注保存失败', 'error');
+  assert.equal(error(), '另一仓库的备注保存失败');
+  const againA = notify().begin('pin:repo-a');
+  assert.equal(error(), '另一仓库的备注保存失败', 'starting A must not clear a real B error');
+  firstA('A 的旧结果不得回来', 'error');
+  againA('A 本次失败', 'error');
+  assert.equal(error(), 'A 本次失败');
+  notify().begin('pin:repo-a')('A 已修复');
+  assert.equal(error(), '另一仓库的备注保存失败', 'unrelated success must not swallow B');
+  button(visible(), '关闭消息').props.onClick();
+  assert.match(text(visible()), /A 已修复/);
+  assert.equal(text(visible()).includes('旧的置顶已完成'), false);
+  const goingAway = notify().begin('pin:repo-a');
+  nodes(tree()).find(n => n.props.label === '工作台功能区').props.onChange('parts');
+  goingAway('离开页面之后不显示完成');
+  assert.equal(visible(), undefined);
+  view.unmount();
+});
+
+test('PR05 D17 MCP 自检重试清除旧结果，成功和失败仅在自检区域展示', async () => {
+  const results = [];
+  const notifications = [];
+  const view = component('ModelSettingsPane', {
+    getOutboundMcpInfo: async () => ({ configSnippet: '{}' }),
+    probeWorkbenchMcp: () => { const next = deferred(); results.push(next); return next.promise; },
+  });
+  const props = { config: { mcpAuthorizationStatus: 'off', providers: [] }, onConfigChange: noop, onNotify: (...args) => notifications.push(args) };
+  const tree = () => view.render(props);
+  const result = () => nodes(tree()).find(n => n.props['data-testid'] === 'outbound-mcp-probe-result');
+  tree(); await view.effects();
+  nodes(tree()).find(n => n.props.label === '接入方式切换').props.onChange('boundary');
+  tree(); await view.effects();
+  const start = () => button(tree(), '自检 MCP（12 工具）').props.onClick();
+  start();
+  results[0].resolve({ ok: true, latencyMs: 8, toolCount: 12, tools: [], diagnosticsOk: true });
+  await tick();
+  assert.ok(nodes(result()).some(n => n.props.label === '自检通过'));
+  start();
+  assert.equal(result(), undefined, 'a retry must not show the old success while pending');
+  results[1].reject(new Error('isolated self-check failure')); await tick();
+  assert.ok(nodes(result()).some(n => n.props.label === '自检失败'));
+  assert.match(text(result()), /isolated self-check failure/);
+  start();
+  assert.equal(result(), undefined, 'a retry must also clear the old error');
+  results[2].resolve({ ok: true, latencyMs: 9, toolCount: 12, tools: [], diagnosticsOk: true });
+  await tick();
+  assert.ok(nodes(result()).some(n => n.props.label === '自检通过'));
+  assert.deepEqual(notifications, [], 'success and error are already shown at the probe control');
+  view.unmount();
+});
+
+test('PR05 Patrol preserves a single historical AI result and routes only the configuration action without a model', async () => {
+  const notes = [];
+  const calls = [];
+  const notices = [];
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => { throw new Error('synthetic memory read unavailable'); },
+    generatePatrolJobs: async params => { calls.push(params); throw new Error('synthetic patrol save failure'); },
+  });
+  const report = { checkedAt: '2026-12-12T00:00:00Z', batchId: 'preserved-batch', findings: [],
+    totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0, aiSummary: 'preserved legacy summary' };
+  const props = { autoPatrolHours: 0, hasActiveModel: false, onOpenUrl: noop, onUpdateAutoPatrol: noop,
+    onNotify: (...args) => notices.push(args), onOpenAccess: () => notes.push('setup'),
+    dashboardSource: { batch: {}, report, error: null, pending: false },
+  };
+  const tree = () => view.render(props);
+  const aiCard = () => nodes(tree()).filter(n => n.props['data-testid'] === 'patrol-ai-conclusion');
+  tree(); await view.effects();
+  assert.equal(aiCard().length, 1);
+  assert.match(text(aiCard()), /preserved legacy summary/);
+  assert.ok(nodes(tree()).some(n => n.type === 'Banner' && n.props.description === 'synthetic memory read unavailable'));
+  assert.deepEqual(notices, [], 'memory read failure is shown only beside the actual workspace');
+  assert.equal(button(tree(), 'AI 生成维护单'), undefined);
+  assert.equal(button(tree(), '立即扫描（规则）').props.variant, 'primary');
+  assert.equal(button(tree(), '配置 AI').props.variant, 'secondary');
+  button(tree(), '配置 AI').props.onClick();
+  assert.deepEqual(notes, ['setup']);
+  assert.deepEqual(calls, []);
+  await button(tree(), '立即扫描（规则）').props.onClick();
+  assert.equal(calls[0].useAi, false);
+  assert.ok(nodes(tree()).some(n => n.type === 'Banner' && n.props.title === '手动规则扫描未完成'));
+  assert.equal(aiCard().length, 1);
+  assert.ok(nodes(aiCard()).some(n => n.props.label === '历史 AI 结论'));
+  view.unmount();
+});
+
 test('PR05 D19 distinguishes activity loading, verified empty, stale and failure in overview with local retry', () => {
   const view = component('WorkspacePane');
   let retried = 0;

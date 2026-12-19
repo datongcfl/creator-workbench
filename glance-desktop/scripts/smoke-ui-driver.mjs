@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { stateFile, alphaRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
+import { stateFile, scopedMetaFile, alphaRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const sections = [
   ['repos', '仓库', alphaRepo],
@@ -156,12 +156,110 @@ export async function runUiEvidence(mainWindow, dir, output) {
   assert.equal(await js("Boolean(document.querySelector('[data-testid=page-feedback]'))"), false,
     'a result for a departed page must not cover entry controls');
 
+  writeFileSync(stateFile(dir), 'ui-audit');
+  const pageMessage = expected => `document.querySelector('[data-testid="page-feedback"]')?.textContent.includes(${saved(expected)}) === true`;
+  const visibleButton = (selector, label) => `(() => {
+    const el = [...document.querySelectorAll(${saved(selector)})].find(node =>
+      (node.getAttribute('aria-label') || node.textContent.trim()) === ${saved(label)} &&
+      !node.disabled && node.getAttribute('aria-disabled') !== 'true');
+    if (!el) return false;
+    el.click();
+    return true;
+  })()`;
+  const corruptSyntheticFile = async (path, action) => {
+    mkdirSync(dirname(path), { recursive: true });
+    const before = existsSync(path) ? readFileSync(path) : null;
+    writeFileSync(path, '{ malformed isolated UI fixture');
+    try { await action(); }
+    finally {
+      if (before) writeFileSync(path, before);
+      else rmSync(path, { force: true });
+    }
+  };
+  const mcpToggle = '[data-testid="mcp-local-actions-toggle"]';
+  const clickMcp = checked => `(() => {
+    const el = document.querySelector('${mcpToggle}');
+    if (!el || el.disabled || el.checked !== ${checked}) return false;
+    el.click();
+    return true;
+  })()`;
+  await wait(activate('边界与数据'), 'open MCP tab for real UI toggle regressions');
+  await wait(clickMcp(false), 'enable MCP for the isolated synthetic account');
+  await wait(pageMessage('已开启 MCP 受控本地动作'), 'MCP enable success initially displayed');
+  await corruptSyntheticFile(join(dir, 'beta-settings.json'), async () => {
+    await wait(clickMcp(true), 'attempt revocation after synthetic settings failure');
+    await wait(seen('授权未更新'), 'revocation failure remains beside authorization');
+    assert.equal(await js(pageMessage('已开启 MCP 受控本地动作')), false, 'failed revocation retires the previous enable result');
+    await wait(seen('授权状态未确认'), 'read-back confirms configuration cannot currently be trusted');
+    assert.equal(await js(seen('模型配置读取失败，原文件未改动')), false,
+      'the same settings error does not appear in two banners');
+  });
+  await js("window.dispatchEvent(new Event('focus'))");
+  await wait(clickMcp(true), 'retry legitimate MCP revocation after restoring settings');
+  await wait(pageMessage('已关闭 MCP 受控本地动作'), 'retry leaves only successful revocation');
+  assert.equal(await js(seen('授权未更新')), false, 'successful retry replaces the field error');
+  await corruptSyntheticFile(join(dir, 'beta-settings.json'), async () => {
+    await wait(clickMcp(false), 'attempt enable immediately after successful revoke');
+    await wait(seen('授权未更新'), 'enable failure remains beside authorization');
+    assert.equal(await js(pageMessage('已关闭 MCP 受控本地动作')), false, 'failed enable retires the previous revoke result');
+  });
+  await js("window.dispatchEvent(new Event('focus'))");
+  await wait(`${seen('当前模式：纯只读')} && !${seen('模型配置读取失败，原文件未改动')}`,
+    'verify the restored configuration before capturing the ordinary setup route');
+
+  await wait(activate('巡检'), 'inspect unconfigured Patrol actions');
+  await wait(seen('规则巡检发现'), 'Patrol has direct rule findings');
+  const scanButton = '.wb-pane-head button';
+  assert.equal(await js(`[...document.querySelectorAll('${scanButton}')].some(e => e.textContent.trim() === 'AI 生成维护单')`), false);
+  const usageFile = join(dir, 'agent-usage.json');
+  const calls = path => existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).calls || 0 : 0;
+  const callsBefore = calls(usageFile);
+  await wait(visibleButton(scanButton, '配置 AI'), 'explicitly navigate to optional AI setup from Patrol');
+  await wait(`document.querySelector('[data-testid="access-setup-reason"]')?.textContent.includes('规则扫描无需配置 AI') === true`,
+    'access preserves the setup reason after navigation');
+  assert.equal(calls(usageFile), callsBefore, 'opening setup does not attempt any model call');
+  assert.equal(await js(`Boolean(document.querySelector('[data-testid="page-feedback"]'))`), false);
+  await extraShot('access-from-patrol-setup.png');
+
+  await wait(activate('巡检'), 'return to Patrol for rule retry test');
+  await wait(visibleButton(scanButton, '立即扫描（规则）'), 'manual rule scan');
+  await wait(pageMessage('未生成维护工单'), 'first fresh scan completes without managed repos');
+  const policyFile = join(dir, 'workbench-memory-accounts', '101', 'patrol-policies.json');
+  await corruptSyntheticFile(policyFile, async () => {
+    await wait(visibleButton(scanButton, '立即扫描（规则）'), 'retry after an independent synthetic storage failure');
+    await wait(seen('手动规则扫描未完成'), 'manual scan failure stays visible');
+    assert.equal(await js(pageMessage('未生成维护工单')), false, 'manual failure does not show the old success');
+    assert.equal(await js(seen('上一批结果')), true, 'retained findings are labeled as an earlier batch');
+  });
+  await wait(visibleButton(scanButton, '立即扫描（规则）'), 'retry after restoring policy data');
+  await wait(pageMessage('未生成维护工单'), 'fresh rule scan result returns after recovery');
+  assert.equal(await js(seen('手动规则扫描未完成')), false);
+
+  await wait(activate('仓库'), 'return to repositories for scoped pin regression');
+  const repoCard = '.wb-repo-card-inner button';
+  await wait(visibleButton(repoCard, '置顶仓库'), 'pin through the actual repository card');
+  await wait(pageMessage('已置顶'), 'pin result initially displayed');
+  await corruptSyntheticFile(scopedMetaFile(dir), async () => {
+    await wait(visibleButton(repoCard, '取消置顶'), 'unpin through the actual control with a synthetic save failure');
+    await wait(`document.querySelector('[data-testid="beta-repo-meta"]')?.dataset.metaState === 'failed'`, 'unpin failure remains visible');
+    assert.equal(await js(pageMessage('已置顶')), false, 'failed unpin retires the old pin result');
+  });
+  await wait(activate('重试加载仓库备注'), 'refresh recovered local repository metadata');
+  await wait(visibleButton(repoCard, '取消置顶'), 'retry unpin without any real GitHub write');
+  await wait(pageMessage('已取消置顶'), 'unpin result replaces the earlier error');
+  await corruptSyntheticFile(scopedMetaFile(dir), async () => {
+    await wait(visibleButton(repoCard, '置顶仓库'), 'pin failure immediately after a successful unpin');
+    await wait(`document.querySelector('[data-testid="beta-repo-meta"]')?.dataset.metaState === 'failed'`, 'pin failure remains visible');
+    assert.equal(await js(pageMessage('已取消置顶')), false, 'failed pin retires the preceding unpin success');
+  });
+  console.log('BETA_UI_SCOPED_RETRIES_PASSED');
+
   assert.deepEqual(errors, [], 'unexpected renderer errors in synthetic user flow');
   writeFileSync(join(output, 'measurements.json'), JSON.stringify({
     system: process.platform, arch: process.arch, electron: process.versions.electron,
     scale: await js('devicePixelRatio'), profile: 'synthetic GitHub CLI fixture only',
     viewCaptures: shots, rendererErrors: errors,
-    flows: ['D19: loading / failed / retry / verified empty', 'D17: one final status in flow; departed page result ignored'],
+    flows: ['D19: loading / failed / retry / verified empty', 'D17: repository pin, MCP authorization, and manual rule scan outcomes supersede their own attempts; departed page result ignored'],
   }, null, 2));
   writeFileSync(stateFile(dir), 'ui-audit');
   console.log('BETA_UI_EVIDENCE_PASSED: ' + shots.length + ' real renderer captures');

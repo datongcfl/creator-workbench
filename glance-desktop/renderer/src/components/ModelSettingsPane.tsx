@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -38,11 +39,12 @@ const OUTBOUND_MCP_TOOLS: Array<{ name: string; desc: string }> = [
 interface ModelSettingsPaneProps {
   config: ModelConfigPublic | null;
   onConfigChange: (next: ModelConfigPublic) => void;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
   boundaryContent?: React.ReactNode;
   mcpSaving?: boolean;
   mcpActionError?: string | null;
   accessReadError?: string | null;
+  accessReason?: string | null;
   onMcpAuthorization?: (enabled: boolean) => Promise<void>;
 }
 
@@ -70,6 +72,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   mcpSaving = false,
   mcpActionError,
   accessReadError,
+  accessReason,
   onMcpAuthorization,
 }) => {
   const [subTab, setSubTab] = useState<AccessTab>('api');
@@ -86,11 +89,17 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   const [outboundLoading, setOutboundLoading] = useState(false);
   const [outboundError, setOutboundError] = useState<string | null>(null);
   const [mcpProbe, setMcpProbe] = useState<McpProbeResult | null>(null);
+  const mcpProbeAttempt = useRef(0);
   const [mcpProbing, setMcpProbing] = useState(false);
   const authorizationStatus = config?.mcpAuthorizationStatus || 'pending';
   const mcpLocalActionsEnabled = authorizationStatus === 'authorized';
   const authorizationPending = mcpSaving || authorizationStatus === 'pending';
   const authorizationUnknown = authorizationStatus === 'unavailable' || authorizationStatus === 'stopped';
+  const configReadError = config?.readError || '';
+  const localActionError = subTab === 'boundary' && mcpActionError ? mcpActionError : null;
+  const otherConfigReadError = localActionError && configReadError === localActionError ? ''
+    : localActionError && configReadError.endsWith('；' + localActionError)
+      ? configReadError.slice(0, -localActionError.length - 1) : configReadError;
   const active = config?.providers.find(p => p.id === config.activeId);
   let aiDestination = '';
   if (active?.kind === 'api') {
@@ -163,6 +172,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   };
 
   const handleSaveApiProvider = async () => {
+    const notify = onNotify.begin?.('save-api-provider') ?? onNotify;
     setSaving(true);
     try {
       const next = await window.workbenchAPI.saveModelProvider({
@@ -176,16 +186,17 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       if (!mountedRef.current) return;
       onConfigChange(next);
       setApiKey('');
-      onNotify(`已保存云端模型「${name}」（仅存本机）`);
+      notify(`已保存云端模型「${name}」（仅存本机）`);
     } catch (err) {
       if (!mountedRef.current) return;
-      onNotify(friendlyModelError(err, '保存模型失败'), 'error');
+      notify(friendlyModelError(err, '保存模型失败'), 'error');
     } finally {
       if (mountedRef.current) setSaving(false);
     }
   };
 
   const handleAddDetectedCli = async (cand: LocalCliCandidate) => {
+    const notify = onNotify.begin?.('add-cli:' + cand.preset) ?? onNotify;
     try {
       const next = await window.workbenchAPI.saveModelProvider({
         id: `cli_${cand.preset}`,
@@ -199,16 +210,17 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       });
       if (!mountedRef.current) return null;
       onConfigChange(next);
-      onNotify(`已接入并默认启用本机 ${cand.name}`);
+      notify(`已接入并默认启用本机 ${cand.name}`);
       return next;
     } catch (err) {
       if (!mountedRef.current) return null;
-      onNotify(friendlyModelError(err, '接入本机 CLI 失败'), 'error');
+      notify(friendlyModelError(err, '接入本机 CLI 失败'), 'error');
       return null;
     }
   };
 
   const handleSaveCustomCli = async () => {
+    const notify = onNotify.begin?.('save-custom-cli') ?? onNotify;
     setSaving(true);
     try {
       const next = await window.workbenchAPI.saveModelProvider({
@@ -225,17 +237,22 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       setCliName('');
       setCliCmd('');
       setCliArgs('');
-      onNotify('已保存自定义本机 CLI 并设为默认');
+      notify('已保存自定义本机 CLI 并设为默认');
     } catch (err) {
       if (!mountedRef.current) return;
-      onNotify(friendlyModelError(err, '保存 CLI 失败'), 'error');
+      notify(friendlyModelError(err, '保存 CLI 失败'), 'error');
     } finally {
       if (mountedRef.current) setSaving(false);
     }
   };
 
+  const [testConfigError, setTestConfigError] = useState<string | null>(null);
   const handleTest = async (id: string, label: string) => {
+    setTestConfigError(null);
     setTestingId(id);
+    setLastTestById(previous => {
+      const entries = { ...previous }; delete entries[id]; return entries;
+    });
     try {
       const res = await window.workbenchAPI.testModelProvider(id);
       if (!mountedRef.current) return;
@@ -250,14 +267,12 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
           at: new Date().toISOString(),
         },
       }));
-      if (res.ok) {
-        onNotify(`${label} 连通正常（${res.latencyMs}ms）`);
-      } else {
-        onNotify(`${label} 连通失败：${res.error || '请检查配置'}`, 'error');
-      }
-      const latest = await window.workbenchAPI.getModelConfig();
-      if (!mountedRef.current) return;
-      onConfigChange(latest);
+      // A settings reread is not the result of the already completed connection test.
+      void window.workbenchAPI.getModelConfig().then(latest => {
+        if (mountedRef.current) onConfigChange(latest);
+      }).catch(err => {
+        if (mountedRef.current) setTestConfigError(friendlyModelError(err, '测试已结束，但无法刷新模型设置'));
+      });
     } catch (err) {
       if (!mountedRef.current) return;
       const message = friendlyModelError(err, `${label} 测通失败`);
@@ -272,7 +287,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
           at: new Date().toISOString(),
         },
       }));
-      onNotify(message, 'error');
     } finally {
       if (mountedRef.current) setTestingId(null);
     }
@@ -288,82 +302,80 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   };
 
   const handleDelete = async (id: string, label: string) => {
+    const notify = onNotify.begin?.('delete-provider:' + id) ?? onNotify;
     try {
       const next = await window.workbenchAPI.deleteModelProvider(id);
       if (!mountedRef.current) return;
       onConfigChange(next);
-      onNotify(`已移除「${label}」`);
+      notify(`已移除「${label}」`);
     } catch (err) {
       if (!mountedRef.current) return;
-      onNotify(friendlyModelError(err, '移除模型失败'), 'error');
+      notify(friendlyModelError(err, '移除模型失败'), 'error');
     }
   };
 
   const handleSetActive = async (id: string, label: string) => {
+    const notify = onNotify.begin?.('default-provider') ?? onNotify;
     try {
       const next = await window.workbenchAPI.setActiveModel(id);
       if (!mountedRef.current) return;
       onConfigChange(next);
-      onNotify(`已将「${label}」设为默认 AI 引擎`);
+      notify(`已将「${label}」设为默认 AI 引擎`);
     } catch (err) {
       if (!mountedRef.current) return;
-      onNotify(friendlyModelError(err, '设置默认引擎失败'), 'error');
+      notify(friendlyModelError(err, '设置默认引擎失败'), 'error');
     }
   };
 
   const handleDailyLimit = async (limitStr: string) => {
+    const notify = onNotify.begin?.('daily-limit') ?? onNotify;
     try {
       const next = await window.workbenchAPI.updateAgentSettings({
         dailyLimit: Number(limitStr),
       });
       if (!mountedRef.current) return;
       onConfigChange(next);
-      onNotify(`每日调用熔断上限已设为 ${limitStr} 次`);
+      notify(`每日调用熔断上限已设为 ${limitStr} 次`);
     } catch (err) {
       if (!mountedRef.current) return;
-      onNotify(friendlyModelError(err, '每日上限保存失败'), 'error');
+      notify(friendlyModelError(err, '每日上限保存失败'), 'error');
     }
   };
 
   const handleCopyMcpConfig = async () => {
+    const notify = onNotify.begin?.('copy-mcp') ?? onNotify;
     const snippet = outboundInfo?.configSnippet;
     if (!snippet) {
-      onNotify(outboundError || 'MCP 配置尚未加载完成，请稍后重试', 'error');
+      notify(outboundError || 'MCP 配置尚未加载完成，请稍后重试', 'error');
       return;
     }
     try {
       await navigator.clipboard.writeText(snippet);
-      onNotify(mcpLocalActionsEnabled ? '已复制 12 工具 MCP 配置（已授权受控本地动作）' : '已复制只读 12 工具 MCP 配置');
+      notify(mcpLocalActionsEnabled ? '已复制 12 工具 MCP 配置（已授权受控本地动作）' : '已复制只读 12 工具 MCP 配置');
     } catch (err) {
-      onNotify(friendlyModelError(err, '复制 MCP 配置失败'), 'error');
+      notify(friendlyModelError(err, '复制 MCP 配置失败'), 'error');
     }
   };
 
   const handleProbeMcp = async () => {
+    const attempt = ++mcpProbeAttempt.current;
+    setMcpProbe(null);
     if (typeof window.workbenchAPI?.probeWorkbenchMcp !== 'function') {
       const message = '当前会话不支持自检 12 工具 MCP';
       setMcpProbe({ ok: false, latencyMs: 0, toolCount: 0, tools: [], diagnosticsOk: false, error: message });
-      onNotify(message, 'error');
       return;
     }
     setMcpProbing(true);
     try {
       const res = await window.workbenchAPI.probeWorkbenchMcp();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || attempt !== mcpProbeAttempt.current) return;
       setMcpProbe(res);
-      const modeLabel = mcpLocalActionsEnabled ? '已授权受控本地动作的 12 工具 MCP' : '只读 12 工具 MCP';
-      if (res.ok) {
-        onNotify(`${modeLabel} 自检通过：${res.toolCount} 个工具，诊断快照${res.diagnosticsOk ? '正常' : '异常'}（${res.latencyMs}ms）`);
-      } else {
-        onNotify(`${modeLabel} 自检失败：${res.error || '请查看详情'}`, 'error');
-      }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || attempt !== mcpProbeAttempt.current) return;
       const message = friendlyModelError(err, 'MCP 自检失败');
       setMcpProbe({ ok: false, latencyMs: 0, toolCount: 0, tools: [], diagnosticsOk: false, error: message });
-      onNotify(message, 'error');
     } finally {
-      if (mountedRef.current) setMcpProbing(false);
+      if (mountedRef.current && attempt === mcpProbeAttempt.current) setMcpProbing(false);
     }
   };
 
@@ -401,12 +413,14 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
         </div>
       </div>
 
-      {accessReadError && !config?.readError && <Banner status="error" title={accessReadError} collapsible={false} />}
-      {config?.readError && (
+      {accessReason && <p className="wb-meta-wrap" role="status" data-testid="access-setup-reason">{accessReason}</p>}
+      {testConfigError && <Banner status="warning" title="未能刷新模型设置" description={testConfigError} collapsible={false} />}
+      {accessReadError && !otherConfigReadError && <Banner status="error" title={accessReadError} collapsible={false} />}
+      {otherConfigReadError && (
         <Banner
           status="error"
           title="模型配置读取失败，原文件未改动"
-          description={config.readError}
+          description={otherConfigReadError}
         />
       )}
 
@@ -695,6 +709,8 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     checked={mcpLocalActionsEnabled}
                     disabled={authorizationPending || authorizationUnknown || !onMcpAuthorization}
                     onChange={() => {
+                      mcpProbeAttempt.current++;
+                      setMcpProbing(false);
                       setMcpProbe(null);
                       void onMcpAuthorization?.(!mcpLocalActionsEnabled);
                     }}

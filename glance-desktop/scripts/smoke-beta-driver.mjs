@@ -307,8 +307,9 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   })()`, 'M4 patrol AiEngineBar and zero-managed-repo guidance');
   await waitFor(`(() => {
     const text = document.body.textContent;
+    const labels = [...document.querySelectorAll('.wb-pane-head button')].map(button => button.textContent.trim());
     return text.includes('维护工单') && text.includes('托管契约') && text.includes('红线与降噪')
-      && text.includes('立即扫描（规则）') && text.includes('AI 生成维护单') && text.includes('新增变化')
+      && labels.includes('立即扫描（规则）') && labels.includes('配置 AI') && !labels.includes('AI 生成维护单') && text.includes('新增变化')
       && !text.includes('本次巡检失败') && !text.includes('本地维护记忆读取失败')
       && (text.includes('上次扫描：') || text.includes('缓存时间'));
   })()`, 'M2 patrol workspace loaded without errors');

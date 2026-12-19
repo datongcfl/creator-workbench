@@ -3,6 +3,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Banner } from '@astryxdesign/core/Banner';
 import { Theme } from '@astryxdesign/core/theme';
 import { Button } from '@astryxdesign/core/Button';
+import type { FeedbackReport, PageNotifier } from './page-feedback';
 import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
 import { InboxPane } from './components/InboxPane';
@@ -38,6 +39,7 @@ import type {
 interface PageFeedback {
   id: number;
   scope: number;
+  operation: string;
   body: string;
   type: 'info' | 'error';
 }
@@ -98,7 +100,8 @@ export const App: React.FC = () => {
 
   const [leftSection, setLeftSection] = useState<LeftSection>('repos');
   const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [feedback, setFeedback] = useState<PageFeedback | null>(null);
+  const [feedbacks, setFeedbacks] = useState<PageFeedback[]>([]);
+  const [accessReason, setAccessReason] = useState<string | null>(null);
   const [accessReadError, setAccessReadError] = useState<string | null>(null);
   const [mcpActionError, setMcpActionError] = useState<string | null>(null);
 
@@ -164,6 +167,7 @@ export const App: React.FC = () => {
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const splitterRef = useRef<HTMLDivElement | null>(null);
   const feedbackSeq = useRef(1);
+  const feedbackAttempts = useRef(new Map<string, number>());
   const feedbackScope = useRef({ section: 'repos' as LeftSection, revision: 0 });
   const dashboardSeq = useRef(0);
   const latestDashboardBatch = useRef(0);
@@ -171,30 +175,53 @@ export const App: React.FC = () => {
   const repoMetaPhaseRef = useRef<RepoMetaPhase>('idle');
   const repoMetaLoadSeq = useRef(0);
   const repoMetaSaveQueue = useRef<Promise<void>>(Promise.resolve());
-  const clearFeedback = useCallback(() => { setFeedback(null); }, []);
-
-  const openSection = useCallback((section: LeftSection) => {
+  const clearFeedback = useCallback(() => {
+    feedbackAttempts.current.clear();
+    setFeedbacks([]);
+  }, []);
+  const dismissFeedback = useCallback((id: number) => {
+    setFeedbacks(items => items.filter(item => item.id !== id));
+  }, []);
+  const openSection = useCallback((section: LeftSection, reason: string | null = null) => {
     if (section !== feedbackScope.current.section) {
       feedbackScope.current = { section, revision: feedbackScope.current.revision + 1 };
       clearFeedback();
     }
+    setAccessReason(section === 'models' ? reason : null);
     setLeftSection(section);
   }, [clearFeedback]);
 
-  const bindFeedback = useCallback(() => {
+  const bindFeedback = useCallback((): PageNotifier => {
     const scope = feedbackScope.current.revision;
-    return (body: string, type: PageFeedback['type'] = 'info') => {
-      if (accountStopped.current || scope !== feedbackScope.current.revision) return;
-      setFeedback({ id: feedbackSeq.current++, scope, body, type });
+    const isCurrentPage = () => !accountStopped.current && scope === feedbackScope.current.revision;
+    const publish = (operation: string, body: string, type: PageFeedback['type'] = 'info') => {
+      if (!isCurrentPage()) return;
+      const item = { id: feedbackSeq.current++, scope, operation, body, type };
+      // Unrelated unresolved failures remain until retried or dismissed, with one visible at a time.
+      setFeedbacks(items => [...items.filter(previous => previous.operation !== operation &&
+        (previous.type === 'error' || type === 'error')), item]);
     };
+    const report: PageNotifier = (body, type) => publish('page', body, type);
+    report.begin = (operation): FeedbackReport => {
+      if (!isCurrentPage()) return () => {};
+      const attempt = feedbackSeq.current++;
+      feedbackAttempts.current.set(operation, attempt);
+      setFeedbacks(items => items.filter(item => item.operation !== operation));
+      return (body, type) => {
+        if (feedbackAttempts.current.get(operation) === attempt) publish(operation, body, type);
+      };
+    };
+    return report;
   }, []);
   const notifyPage = useMemo(bindFeedback, [bindFeedback, leftSection, feedbackScope.current.revision]);
+  const latestInfo = feedbacks.find(item => item.type === 'info');
+  const feedback = [...feedbacks].reverse().find(item => item.type === 'error') ?? latestInfo;
 
   useEffect(() => {
     if (feedback?.type !== 'info') return;
-    const timer = window.setTimeout(() => setFeedback(old => old?.id === feedback.id ? null : old), 2600);
+    const timer = window.setTimeout(() => dismissFeedback(feedback.id), 2600);
     return () => window.clearTimeout(timer);
-  }, [feedback]);
+  }, [dismissFeedback, feedback]);
 
   const setModelConfig = useCallback((next: ModelConfigPublic) => {
     if (accountStopped.current) return;
@@ -209,7 +236,8 @@ export const App: React.FC = () => {
 
   const handleMcpAuthorization = useCallback(async (enabled: boolean) => {
     if (accountStopped.current || mcpSaveInFlight.current) return;
-    const notify = bindFeedback();
+    const feedback = bindFeedback();
+    const notify = feedback.begin?.('mcp-authorization') ?? feedback;
     mcpSaveInFlight.current = true;
     setMcpActionError(null);
     setMcpSaving(true);
@@ -268,8 +296,8 @@ export const App: React.FC = () => {
   }, [stopForAccountChange]);
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
     if (accountStopped.current) return;
-    const notify = bindFeedback();
-    if (forceRefresh) clearFeedback();
+    const feedback = bindFeedback();
+    const notify = forceRefresh ? feedback.begin?.('dashboard-refresh') ?? feedback : feedback;
     const requestId = beginDashboard();
     const acceptedAtStart = latestDashboardBatch.current;
     try {
@@ -289,7 +317,7 @@ export const App: React.FC = () => {
       const data = unavailableDashboard({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
       if (commitDashboard(requestId, data) && forceRefresh) notify(msg, 'error');
     }
-  }, [beginDashboard, bindFeedback, clearFeedback, commitDashboard]);
+  }, [beginDashboard, bindFeedback, commitDashboard]);
 
   const generateFromDashboard = useCallback(async (params: Parameters<WorkbenchAPI['generatePatrolJobs']>[0]) => {
     if (accountStopped.current) throw new Error('账号已变更，请重开工作台');
@@ -465,7 +493,8 @@ export const App: React.FC = () => {
   }, [clearFeedback, wbState.mode]);
 
   const handleUpdateAutoPatrol = useCallback(async (hours: number) => {
-    const notify = bindFeedback();
+    const feedback = bindFeedback();
+    const notify = feedback.begin?.('patrol-cadence') ?? feedback;
     try {
       const next = await window.workbenchAPI.updateAgentSettings({ autoPatrolHours: hours });
       setModelConfig(next);
@@ -526,11 +555,11 @@ export const App: React.FC = () => {
   };
 
   const renderFeedback = () => feedback && feedback.scope === feedbackScope.current.revision && (
-    <div className="wb-feedback" data-testid="page-feedback" data-kind={feedback.type}>
+    <div className="wb-feedback" data-testid="page-feedback" data-kind={feedback.type} data-operation={feedback.operation}>
       {feedback.type === 'error' ? (
         <Banner status="error" title={feedback.body} collapsible={false} />
       ) : <div className="wb-meta" role="status">{feedback.body}</div>}
-      <Button label="关闭消息" variant="ghost" size="sm" onClick={clearFeedback} />
+      <Button label="关闭消息" variant="ghost" size="sm" onClick={() => dismissFeedback(feedback.id)} />
     </div>
   );
 
@@ -573,6 +602,7 @@ export const App: React.FC = () => {
         mcpSaving={mcpSaving}
         mcpActionError={mcpActionError}
         accessReadError={accessReadError}
+        accessReason={accessReason}
         onMcpAuthorization={handleMcpAuthorization}
         boundaryContent={<LegacyRepoRecovery onConfirm={handleConfirmLegacy} />}
       />
@@ -607,7 +637,7 @@ export const App: React.FC = () => {
           repoMeta={repoMeta}
           providers={modelConfig?.providers || []}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-          onOpenAccess={() => openSection('models')}
+          onOpenAccess={() => openSection('models', '巡检的 AI 维护工单需要先接入云端模型或本机 CLI；规则扫描无需配置 AI。')}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           refreshToken={focusToken}
           dashboardSource={{ batch: snapshot, report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}

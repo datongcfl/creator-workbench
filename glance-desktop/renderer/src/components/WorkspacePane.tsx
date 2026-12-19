@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -60,7 +61,7 @@ interface WorkspacePaneProps {
   onOpenUrl: (url: string) => void;
   onSaveMeta: (repoKey: string, nextMeta: RepoMetaPatch) => Promise<void>;
   onUpdatePrefs: (patch: Partial<UiPrefs>) => void;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
   onRetry: () => void;
 }
 

@@ -1,3 +1,4 @@
+import type { PageNotifier } from '../page-feedback';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -24,7 +25,7 @@ interface InboxPaneProps {
   sourceError: string | null;
   syncing: boolean;
   onRefresh: () => Promise<void>;
-  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  onNotify: PageNotifier;
 }
 
 const VERDICT_LABEL: Record<ReviewCard['verdict'], string> = {

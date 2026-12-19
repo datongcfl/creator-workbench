@@ -64,6 +64,24 @@ const CATALOG_FILTERS: { value: CatalogFilter; label: string }[] = [
   { value: 'avoid', label: '踩坑淘汰' },
 ];
 
+const PartsViewTab: React.FC<{ value: PartsView; children: string }> = ({ value, children }) => (
+  <SegmentedControlItem value={value} label={children} />
+);
+
+function parseTagsInput(value: string): string[] {
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const raw of value.split(/[,，\s]+/)) {
+    const tag = raw.trim();
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(tag);
+  }
+  return tags;
+}
+
 function friendlyError(err: unknown, fallback = '操作失败'): string {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
   const match = raw.match(/[A-Z][A-Z0-9_]+\|/);
@@ -106,6 +124,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [editingFullName, setEditingFullName] = useState<string | null>(null);
   const [editStance, setEditStance] = useState<PartStance>('watch');
   const [editNote, setEditNote] = useState('');
+  const [editTags, setEditTags] = useState('');
 
   const [jobForm, setJobForm] = useState<JobFormState | null>(null);
   const [jobBusy, setJobBusy] = useState(false);
@@ -207,17 +226,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       if (!mountedRef.current) return;
       const nextCatalog = Array.isArray(items) ? items : [];
       setCatalog(nextCatalog);
-      const nextEntry = nextCatalog.find((entry) => entry.fullName.toLowerCase() === item.fullName.toLowerCase()) || null;
-      setResult((prev) => prev
-        ? {
-            ...prev,
-            items: prev.items.map((part) =>
-              part.fullName.toLowerCase() === item.fullName.toLowerCase()
-                ? { ...part, catalogEntry: catalogView(nextEntry) }
-                : part,
-            ),
-          }
-        : prev);
       onNotify(`已将 ${item.fullName} 记为${STANCE_META[stance].label}`);
     } catch (err) {
       if (mountedRef.current) onNotify(friendlyError(err, '保存个人配件库失败'), 'error');
@@ -293,6 +301,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         safeLicense: entry.safeLicense,
         stance: editStance,
         note: editNote,
+        tags: parseTagsInput(editTags),
       });
       if (!mountedRef.current) return;
       setCatalog(Array.isArray(items) ? items : []);
@@ -342,6 +351,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         .toLowerCase()
         .includes(keyword);
     });
+  const catalogByFullName = new Map(catalog.map((entry) => [entry.fullName.toLowerCase(), entry]));
 
   const renderJobForm = () => {
     if (!jobForm) return null;
@@ -402,7 +412,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         <div>
           <Heading level={5} className="wb-section-heading">开源配件猎手</Heading>
           <span className="wb-meta">
-            默认规则检索公开仓库，不把搜索词发给 AI 模型；只有显式点击「AI 选型推荐」才会结合本地依赖与个人配件库评估适配度。
+            默认规则检索公开仓库，不把搜索词发给 AI 模型；只有显式点击「AI 选型推荐」才会结合本地依赖与个人配件库评估适配度。收藏（Star）在只读 Beta 中仍禁用。
           </span>
         </div>
       </div>
@@ -414,8 +424,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         size="sm"
         layout="fill"
       >
-        <SegmentedControlItem value="find" label="找配件 " />
-        <SegmentedControlItem value="catalog" label="我的配件库" />
+        <PartsViewTab value="find">找配件</PartsViewTab>
+        <PartsViewTab value="catalog">我的配件库</PartsViewTab>
       </SegmentedControl>
 
       {jobCreated && (
@@ -542,8 +552,17 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 <div className="wb-meta">本地只读上下文：{result.localContextSummary}</div>
               )}
               {result.items.map((item) => {
-                const stance = item.catalogEntry?.stance;
+                const liveEntry = catalogByFullName.get(item.fullName.toLowerCase()) || null;
+                const liveCatalogEntry = catalogView(liveEntry);
+                const stance = liveEntry?.stance;
                 const stanceMeta = stance ? STANCE_META[stance] : null;
+                const defaultAvoidCaution = '你此前已将该配件标为淘汰/避坑';
+                const oldAvoid = item.catalogEntry?.stance === 'avoid';
+                const staleAvoidCaution = oldAvoid && stance !== 'avoid'
+                  && (!stance || item.caution === (item.catalogEntry?.note || defaultAvoidCaution));
+                const cautionText = stance === 'avoid'
+                  ? (liveEntry?.note || (oldAvoid ? defaultAvoidCaution : (item.caution || defaultAvoidCaution)))
+                  : (staleAvoidCaution ? null : item.caution);
                 return (
                   <div key={item.fullName} className="wb-part-card">
                     <Card padding={3} variant="default">
@@ -566,17 +585,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                           <div className="wb-meta wb-source-status">收藏状态未完整核验</div>
                         ) : null}
                         <div className="wb-repo-desc">{item.description}</div>
-                        {item.catalogEntry?.note && (
-                          <div className="wb-meta">我的配件库备注：{item.catalogEntry.note}</div>
+                        {liveCatalogEntry?.note && (
+                          <div className="wb-meta">我的配件库备注：{liveCatalogEntry.note}</div>
                         )}
                         <div className="wb-repo-memo">
                           适配度（难度 {item.difficulty}）：{item.fitReason}
                         </div>
-                        {typeof item.fitScore === 'number' && (
-                          <div className="wb-meta">AI 适配评分：{item.fitScore} / 100</div>
-                        )}
-                        {item.caution && (
-                          <Banner status="warning" title="避坑提示" description={item.caution} />
+                        {cautionText && (
+                          <Banner status="warning" title="避坑提示" description={cautionText} />
                         )}
                         <div className="wb-repo-foot">
                           <span className="wb-meta">
@@ -615,13 +631,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                                 licenseName: item.licenseName,
                                 stance: stance || null,
                               })}
-                            />
-                            <Button
-                              label="只读 Beta：收藏未启用"
-                              isDisabled={true}
-                              variant="ghost"
-                              size="sm"
-                              icon={<Star size={13} />}
                             />
                           </div>
                         </div>
@@ -727,6 +736,13 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                               placeholder="记录适用场景、坑点或接入注意事项..."
                               size="sm"
                             />
+                            <TextInput
+                              label="配件标签（逗号或空格分隔）"
+                              value={editTags}
+                              onChange={setEditTags}
+                              placeholder="如：markdown, editor, 暗色主题"
+                              size="sm"
+                            />
                             <div className="wb-card-actions">
                               <Button label="取消编辑" variant="ghost" size="sm" onClick={() => setEditingFullName(null)} />
                               <Button
@@ -759,6 +775,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                                   setEditingFullName(entry.fullName);
                                   setEditStance(entry.stance);
                                   setEditNote(entry.note);
+                                  setEditTags(entry.tags.join(', '));
                                 }}
                               />
                               <Button

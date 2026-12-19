@@ -524,10 +524,9 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
   if (!PART_STANCES.includes(stance)) throw new Error('配件定位无效，仅支持 preferred、watch、avoid');
   const note = readText('note', 1000, existing?.note ?? '', '配件备注');
 
-  const rawTags = [
-    ...(existing?.tags ?? []),
-    ...(Object.hasOwn(input, 'tags') ? input.tags : []),
-  ];
+  const rawTags = Object.hasOwn(input, 'tags')
+    ? input.tags
+    : (existing?.tags ?? []);
   if (!Array.isArray(rawTags)) throw new Error('配件标签无效');
   const tags = [];
   const tagSeen = new Set();
@@ -543,11 +542,13 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
   }
   if (tags.length > 8) throw new Error('配件标签最多 8 个');
 
+  if (Object.hasOwn(input, 'adoptedInRepos') && !Array.isArray(input.adoptedInRepos)) {
+    throw new Error('已采用仓库列表无效');
+  }
   const rawRepos = [
     ...(existing?.adoptedInRepos ?? []),
     ...(Object.hasOwn(input, 'adoptedInRepos') ? input.adoptedInRepos : []),
   ];
-  if (!Array.isArray(rawRepos)) throw new Error('已采用仓库列表无效');
   const adoptedInRepos = [];
   for (const repoKey of rawRepos) {
     if (typeof repoKey !== 'string' || !REPO_KEY_RE.test(repoKey)) throw new Error('已采用仓库 ID 无效');

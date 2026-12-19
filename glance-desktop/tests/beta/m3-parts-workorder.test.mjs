@@ -46,7 +46,6 @@ const catalogInput = (fullName, extra = {}) => ({
   licenseName: 'MIT License',
   safeLicense: true,
   stance: 'watch',
-  tags: [],
   note: '',
   ...extra,
 });
@@ -130,7 +129,7 @@ test('M3 account memory parts catalog validates, merges case-insensitively, caps
   assert.equal(merged[0].createdAt, FIXED_NOW);
   assert.equal(merged[0].updatedAt, '2026-12-19T00:01:00.000Z');
   assert.equal(merged[0].stance, 'watch');
-  assert.deepEqual(merged[0].tags, ['Markdown', 'editor']);
+  assert.deepEqual(merged[0].tags, ['markdown', 'editor']);
   assert.deepEqual(merged[0].adoptedInRepos, ['repo:1010']);
   assert.equal(memory.readAccountMemory(userData, 101).parts.items.length, 1);
 
@@ -139,7 +138,17 @@ test('M3 account memory parts catalog validates, merges case-insensitively, caps
     adoptedInRepos: ['repo:1010', 'repo:1011'],
   }, '2026-12-19T00:02:00.000Z');
   assert.deepEqual(mergedAgain[0].adoptedInRepos, ['repo:1010', 'repo:1011']);
+  assert.deepEqual(mergedAgain[0].tags, ['markdown', 'editor']);
   assert.equal(mergedAgain[0].createdAt, FIXED_NOW);
+
+  const clearedTags = saveCatalog(userData, 'OWNER/REPO', { tags: [] }, '2026-12-19T00:02:30.000Z');
+  assert.deepEqual(clearedTags[0].tags, []);
+  assert.throws(() => saveCatalog(userData, 'owner/repo', { tags: 'react' }), /配件标签无效/);
+  assert.throws(() => saveCatalog(userData, 'owner/repo', { tags: null }), /配件标签无效/);
+  assert.throws(() => saveCatalog(userData, 'owner/repo', { tags: 123 }), /配件标签无效/);
+  assert.throws(() => saveCatalog(userData, 'owner/repo', { tags: [1] }), /配件标签无效/);
+  assert.throws(() => saveCatalog(userData, 'owner/repo', { adoptedInRepos: 'repo:1010' }), /已采用仓库列表无效/);
+  assert.throws(() => saveCatalog(userData, 'owner/repo', { adoptedInRepos: null }), /已采用仓库列表无效/);
 
   assert.throws(() => saveCatalog(userData, 'bad-name'), /配件仓库名无效/);
   assert.throws(() => saveCatalog(userData, 'owner/repo', { url: 'http://github.com/owner/repo' }), /https:\/\/github\.com/);
@@ -231,6 +240,7 @@ test('M3 parts advisor keeps rule search zero-model, annotates catalog and local
           partRow('third/kit'),
           partRow('synthetic-oss/dark-markdown-kit'),
           partRow('dep-owner/marked'),
+          partRow('scope/pkg'),
         ],
       };
     },
@@ -245,14 +255,16 @@ test('M3 parts advisor keeps rule search zero-model, annotates catalog and local
     'synthetic-oss/dark-markdown-kit',
     'third/kit',
     'dep-owner/marked',
+    'scope/pkg',
     'bad-org/risky-kit',
   ]);
   assert.equal(result.items[0].catalogEntry.stance, 'preferred');
   assert.equal(result.items[1].catalogEntry.stance, 'watch');
   assert.equal(result.items[2].alreadyInDeps, true);
+  assert.equal(result.items[3].alreadyInDeps, true);
   assert.equal(result.items[1].alreadyInDeps, false);
-  assert.equal(result.items[3].catalogEntry.stance, 'avoid');
-  assert.match(result.items[3].caution, /SSR 会崩/);
+  assert.equal(result.items[4].catalogEntry.stance, 'avoid');
+  assert.match(result.items[4].caution, /SSR 会崩/);
   assert.equal(result.aiError, null);
 });
 
@@ -277,8 +289,8 @@ test('M3 parts advisor AI flow extracts terms, evaluates only real bridge repos,
       if (calls === 1) return JSON.stringify({ searchTerms: 'markdown editor' });
       return JSON.stringify({
         evaluations: [
-          { fullName: 'owner/alpha-kit', fitScore: 72, fitReason: '适合当前 React 技术栈', caution: '' },
-          { fullName: 'owner/beta-kit', fitScore: 91, fitReason: '更轻量', caution: '需确认暗色主题变量' },
+          { fullName: 'owner/alpha-kit', fitScore: 72, fitReason: '适合当前 React 技术栈', caution: '', difficulty: '高' },
+          { fullName: 'owner/beta-kit', fitScore: 91, fitReason: '更轻量', caution: '需确认暗色主题变量', difficulty: 'extreme' },
         ],
       });
     },
@@ -293,6 +305,7 @@ test('M3 parts advisor AI flow extracts terms, evaluates only real bridge repos,
   assert.equal(calls, 2);
   assert.equal(payloads[0].searchTerms, 'markdown editor');
   assert.match(prompts[0].systemPrompt, /只读/);
+  assert.match(prompts[1].systemPrompt, /difficulty/);
   assert.match(prompts[1].userPrompt, /owner\/alpha-kit/);
   assert.equal(result.mode, 'ai');
   assert.equal(result.providerName, 'Demo Provider');
@@ -300,7 +313,9 @@ test('M3 parts advisor AI flow extracts terms, evaluates only real bridge repos,
   assert.equal(result.items[0].fitScore, 91);
   assert.equal(result.items[0].fitReason, '更轻量');
   assert.equal(result.items[0].caution, '需确认暗色主题变量');
+  assert.equal(result.items[0].difficulty, '低');
   assert.equal(result.items[1].fitScore, 72);
+  assert.equal(result.items[1].difficulty, '高');
   assert.match(result.localContextSummary, /2 项依赖/);
 
   const fallbackPayloads = [];
@@ -508,14 +523,19 @@ test('M3 createPartIntegrationJob injects guardrails, verify commands, deps and 
     repoMeta,
     part,
     goal: '接入暗色 Markdown 预览并补充测试',
-    gateLevel: 'strict',
+    gateLevel: 'light',
     provider: { id: 'p1', name: 'Preferred Agent' },
     now: laterNow(120),
   });
   assert.equal(second.deduplicated, true);
   assert.equal(second.job.id, job.id);
   assert.equal(second.jobs.length, 1);
+  assert.equal(second.job.gateLevel, 'light');
+  assert.match(second.job.title, /补充测试/);
+  assert.match(second.job.rationale, /补充测试/);
   assert.match(second.job.brief.contextSummary, /补充测试/);
+  assert.match(second.job.brief.handoffPrompt, /原型探索（light）/);
+  assert.match(second.job.brief.handoffPrompt, /补充测试/);
   assert.equal(second.job.updatedAt, '2026-12-19T00:02:00.000Z');
 });
 
@@ -738,6 +758,114 @@ test('M3 micro-fixes keep policy-scoped baseline untouched and stale patrol time
   const bridge = fs.readFileSync(path.resolve(desktop, '..', 'glance-github', 'github-bridge.mjs'), 'utf8');
   assert.match(bridge, /beta\.allowDualGate && userDataDir/);
   assert.doesNotMatch(bridge, /beta\.allowModels && userDataDir/);
+});
+
+test('M3 active dedupe refreshes submitted WorkOrder fields and providers', async (t) => {
+  const userData = scratch(t);
+  enableContract(userData, 1010, { preferredProviderId: null });
+  const repo = { id: '1010', name: 'alpha' };
+  const repoMeta = { 'repo:1010': { status: 'active' } };
+  const part = { fullName: 'fresh/part-kit', url: 'https://github.com/fresh/part-kit', licenseName: 'MIT', stance: null };
+  const firstPart = await planner.createPartIntegrationJob({
+    userDataDir: userData,
+    accountId: 101,
+    repo,
+    repoMeta,
+    part,
+    goal: '初版目标',
+    gateLevel: 'light',
+    provider: { id: 'p1', name: 'Agent One' },
+    now: () => new Date(FIXED_NOW),
+  });
+  const secondPart = await planner.createPartIntegrationJob({
+    userDataDir: userData,
+    accountId: 101,
+    repo,
+    repoMeta,
+    part,
+    goal: '严格目标',
+    gateLevel: 'strict',
+    provider: { id: 'p2', name: 'Agent Two' },
+    now: laterNow(60),
+  });
+  assert.equal(secondPart.deduplicated, true);
+  assert.equal(secondPart.job.id, firstPart.job.id);
+  assert.equal(secondPart.job.gateLevel, 'strict');
+  assert.match(secondPart.job.title, /严格目标/);
+  assert.match(secondPart.job.rationale, /严格目标/);
+  assert.equal(secondPart.job.assignedProviderId, 'p2');
+  assert.equal(secondPart.job.assignedProviderName, 'Agent Two');
+  assert.match(secondPart.job.brief.handoffPrompt, /严格把关（strict）/);
+  assert.match(secondPart.job.brief.handoffPrompt, /严格目标/);
+  assert.equal(secondPart.job.updatedAt, '2026-12-19T00:01:00.000Z');
+
+  const firstManual = await planner.createManualWorkOrder({
+    userDataDir: userData,
+    accountId: 101,
+    repo,
+    repoMeta,
+    category: 'feature',
+    priority: 'P2',
+    gateLevel: 'light',
+    title: '统一开发标题',
+    rationale: '初版背景',
+    proposedSteps: ['旧步骤'],
+    provider: { id: 'p1', name: 'Agent One' },
+    now: () => new Date(FIXED_NOW),
+  });
+  const secondManual = await planner.createManualWorkOrder({
+    userDataDir: userData,
+    accountId: 101,
+    repo,
+    repoMeta,
+    category: 'feature',
+    priority: 'P0',
+    gateLevel: 'strict',
+    title: '统一开发标题',
+    rationale: '更新背景',
+    proposedSteps: ['新步骤'],
+    provider: { id: 'p2', name: 'Agent Two' },
+    now: laterNow(120),
+  });
+  assert.equal(secondManual.deduplicated, true);
+  assert.equal(secondManual.job.id, firstManual.job.id);
+  assert.equal(secondManual.job.gateLevel, 'strict');
+  assert.equal(secondManual.job.priority, 'P0');
+  assert.equal(secondManual.job.rationale, '更新背景');
+  assert.equal(secondManual.job.assignedProviderId, 'p2');
+  assert.equal(secondManual.job.assignedProviderName, 'Agent Two');
+  assert.deepEqual(secondManual.job.brief.proposedSteps, ['新步骤']);
+  assert.match(secondManual.job.brief.handoffPrompt, /严格把关（strict）/);
+  assert.match(secondManual.job.brief.handoffPrompt, /更新背景/);
+  assert.match(secondManual.job.brief.handoffPrompt, /新步骤/);
+});
+
+test('M3 archived repositories are rejected by planner and main handlers', async (t) => {
+  const userData = scratch(t);
+  const repo = { id: '1010', name: 'alpha' };
+  const repoMeta = { 'repo:1010': { status: 'archived' } };
+  await assert.rejects(planner.createPartIntegrationJob({
+    userDataDir: userData,
+    accountId: 101,
+    repo,
+    repoMeta,
+    part: { fullName: 'fresh/part-kit', url: 'https://github.com/fresh/part-kit', licenseName: 'MIT', stance: null },
+    now: () => new Date(FIXED_NOW),
+  }), /已归档仓库不可新建工单/);
+  await assert.rejects(planner.createManualWorkOrder({
+    userDataDir: userData,
+    accountId: 101,
+    repo,
+    repoMeta,
+    category: 'feature',
+    priority: 'P1',
+    gateLevel: 'light',
+    title: '归档仓库工单',
+    now: () => new Date(FIXED_NOW),
+  }), /已归档仓库不可新建工单/);
+  const main = read('main.js');
+  const needle = "if (repoMeta?.[params.repoKey]?.status === 'archived') throw new Error('已归档仓库不可新建工单');";
+  assert.equal(main.split(needle).length - 1, 2);
 });
 
 test('M3 36 invoke channels are symmetric across beta-ipc, preload, main and types, while dual-gate and MCP stay blocked', () => {

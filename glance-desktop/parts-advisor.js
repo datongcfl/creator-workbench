@@ -72,7 +72,7 @@ function annotateRuleItem(item, depNames, catalogMap) {
   const entry = catalogMap.get(item.fullName.toLowerCase()) || null;
   const catalogEntry = catalogView(entry);
   const repoName = item.fullName.split('/')[1]?.toLowerCase() || '';
-  const alreadyInDeps = repoName ? depNames.has(repoName) : false;
+  const alreadyInDeps = (repoName ? depNames.has(repoName) : false) || depNames.has(`@${item.fullName.toLowerCase()}`);
   let fitReason = `${item.starsText || '0'} 星 · ${item.licenseName || '许可未核验'}${item.activeRecently ? ' · 近一年持续维护' : ' · 更新较早'}。`;
   if (alreadyInDeps) fitReason += ' 本仓库依赖中已存在同名包。';
   const caution = entry?.stance === 'avoid'
@@ -133,8 +133,8 @@ function buildEvalSystemPrompt() {
     ANTI_TOOL_GUARD,
     '只允许评估用户消息中列出的真实候选仓库；任何列表外的仓库必须忽略，绝不能编造仓库、链接、功能或许可。',
     '只输出一个 JSON 对象，不要 Markdown 代码围栏或额外说明。JSON 结构必须严格为：',
-    '{"evaluations":[{"fullName":"owner/repo","fitScore":0,"fitReason":"...","caution":"..."}]}',
-    'fitScore 为 0~100 的整数；fitReason 说明与目标仓库技术栈/需求的适配理由；无风险时 caution 为空字符串。',
+    '{"evaluations":[{"fullName":"owner/repo","fitScore":0,"fitReason":"...","caution":"...","difficulty":"低|中|高"}]}',
+    'fitScore 为 0~100 的整数；fitReason 说明与目标仓库技术栈/需求的适配理由；无风险时 caution 为空字符串；difficulty 可选，仅允许 低、中、高 之一。',
   ].join('\n');
 }
 
@@ -370,7 +370,9 @@ async function huntPartsWithMemory(options = {}) {
         const caution = typeof evaluation.caution === 'string' && evaluation.caution.trim()
           ? clip(evaluation.caution, 300)
           : '';
-        evalMap.set(key, { fitScore, fitReason, caution });
+        const rawDifficulty = typeof evaluation.difficulty === 'string' ? evaluation.difficulty.trim() : '';
+        const difficulty = ['低', '中', '高'].includes(rawDifficulty) ? rawDifficulty : null;
+        evalMap.set(key, { fitScore, fitReason, caution, difficulty });
       }
       if (!evalMap.size) throw new Error('AI 未返回可用的配件评估');
       annotated = annotated.map((item) => {
@@ -381,6 +383,7 @@ async function huntPartsWithMemory(options = {}) {
           fitScore: evaluation.fitScore,
           fitReason: evaluation.fitReason || item.fitReason,
           caution: evaluation.caution || item.caution,
+          ...(evaluation.difficulty ? { difficulty: evaluation.difficulty } : {}),
         };
       });
       aiUsed = true;

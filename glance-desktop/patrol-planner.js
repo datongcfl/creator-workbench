@@ -895,6 +895,7 @@ async function createPartIntegrationJob(options = {}) {
   const nowMs = nowDate.getTime();
   const nowIso = nowIsoOf(nowDate);
   const meta = isRecord(repoMeta?.[repoKey]) ? repoMeta[repoKey] : {};
+  if (meta.status === 'archived') throw new Error('已归档仓库不可新建工单');
   const localPath = typeof meta.localPath === 'string' ? meta.localPath.trim() : '';
   let scan = null;
   let scanError = null;
@@ -961,8 +962,22 @@ async function createPartIntegrationJob(options = {}) {
       guardrailsApplied,
       verifyCommands,
     };
-    brief.handoffPrompt = buildHandoffPrompt({ ...active, brief });
-    const updated = { ...active, brief, updatedAt: nowIso };
+    const updatedBase = {
+      ...active,
+      origin: 'parts',
+      category: 'feature',
+      priority: 'P1',
+      gateLevel,
+      partRef,
+      title,
+      rationale,
+      assignedProviderId: assigned.id,
+      assignedProviderName: assigned.name,
+      brief,
+      updatedAt: nowIso,
+    };
+    brief.handoffPrompt = buildHandoffPrompt(updatedBase);
+    const updated = { ...updatedBase, brief };
     const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
     checkCancelled();
     writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
@@ -1056,6 +1071,7 @@ async function createManualWorkOrder(options = {}) {
   const nowMs = nowDate.getTime();
   const nowIso = nowIsoOf(nowDate);
   const meta = isRecord(repoMeta?.[repoKey]) ? repoMeta[repoKey] : {};
+  if (meta.status === 'archived') throw new Error('已归档仓库不可新建工单');
   const localPath = typeof meta.localPath === 'string' ? meta.localPath.trim() : '';
   let scan = null;
   let scanError = null;
@@ -1096,8 +1112,20 @@ async function createManualWorkOrder(options = {}) {
       guardrailsApplied,
       verifyCommands,
     };
-    brief.handoffPrompt = buildHandoffPrompt({ ...active, brief });
-    const updated = { ...active, brief, updatedAt: nowIso };
+    const updatedBase = {
+      ...active,
+      category,
+      priority,
+      gateLevel,
+      title: clip(titleText, 200),
+      rationale: clip(rationaleText || `人工新建工单：${titleText}`, 2000),
+      assignedProviderId: assigned.id,
+      assignedProviderName: assigned.name,
+      brief,
+      updatedAt: nowIso,
+    };
+    brief.handoffPrompt = buildHandoffPrompt(updatedBase);
+    const updated = { ...updatedBase, brief };
     const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
     checkCancelled();
     writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });

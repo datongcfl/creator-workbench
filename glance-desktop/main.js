@@ -1066,6 +1066,7 @@ function registerIpc() {
       if (accountStopped || quitting) throw accountChangedError();
       const userDataDir = app.getPath('userData');
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+      if (repoMeta?.[params.repoKey]?.status === 'archived') throw new Error('已归档仓库不可新建工单');
       const result = await createPartIntegrationJob({
         userDataDir,
         accountId,
@@ -1112,6 +1113,7 @@ function registerIpc() {
       if (accountStopped || quitting) throw accountChangedError();
       const userDataDir = app.getPath('userData');
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+      if (repoMeta?.[params.repoKey]?.status === 'archived') throw new Error('已归档仓库不可新建工单');
       const result = await createManualWorkOrder({
         userDataDir,
         accountId,

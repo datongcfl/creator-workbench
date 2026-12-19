@@ -145,6 +145,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const workspaceRequest = useRef(0);
   const policyQueue = useRef<Promise<unknown>>(Promise.resolve());
   const policiesRef = useRef<Record<string, PatrolPolicy>>({});
+  const mountedRef = useRef(true);
 
   const loadWorkspace = useCallback(async () => {
     if (typeof window.workbenchAPI.getPatrolWorkspace !== 'function') return;
@@ -269,9 +270,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   }, [hasActiveModel, loadWorkspace, onNotify, onOpenAccess, runPatrol, workspace]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadWorkspace();
     void runPatrol(false, false);
     return () => {
+      mountedRef.current = false;
       patrolRequest.current++;
       workspaceRequest.current++;
     };
@@ -363,11 +366,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         promoteToGuardrail: rejectPromote,
         ...(rejectMarkAvoid ? { markPartAvoid: true } : {}),
       },
-      rejectMarkAvoid
-        ? '已打回工单，并将该配件标为踩坑淘汰'
-        : rejectPromote
-          ? '已打回工单，并将原因沉淀为本仓库维护红线'
-          : '已打回工单',
+      rejectMarkAvoid && rejectPromote
+        ? '已打回工单，并已沉淀本仓库维护红线、将该配件标为踩坑淘汰'
+        : rejectMarkAvoid
+          ? '已打回工单，并已将该配件标为踩坑淘汰'
+          : rejectPromote
+            ? '已打回工单，并将原因沉淀为本仓库维护红线'
+            : '已打回工单',
     );
     if (res) {
       setRejectOpenId(null);
@@ -402,6 +407,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         rationale: newJobRationale.trim(),
         proposedSteps: newJobSteps.split(/\r?\n/).map((step) => step.trim()).filter(Boolean),
       });
+      if (!mountedRef.current) return;
       setWorkspace((prev) => prev
         ? { ...prev, jobs: res.jobs }
         : {
@@ -418,9 +424,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       setJobOriginFilter('all');
       onNotify(res?.deduplicated ? '已刷新同指纹的活跃工单' : '已新建开发工单');
     } catch (err) {
-      onNotify(friendlyError(err, '新建工单失败'), 'error');
+      if (mountedRef.current) onNotify(friendlyError(err, '新建工单失败'), 'error');
     } finally {
-      setNewJobBusy(false);
+      if (mountedRef.current) setNewJobBusy(false);
     }
   };
 

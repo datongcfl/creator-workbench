@@ -44,9 +44,9 @@ function readJson(file, fallback, validate = isRecord) {
   return value;
 }
 class StorageWriteError extends Error {
-  constructor(code, message) {
+  constructor(code, message, options) {
     // Electron preserves the message across IPC, but not custom Error fields.
-    super(`${code}|${message}`);
+    super(`${code}|${message}`, options);
     this.code = code;
   }
 }
@@ -169,6 +169,15 @@ function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
     if (result && typeof result.then === 'function') throw new Error('数据写入事务必须同步完成');
     completed = true;
     return result;
+  } catch (error) {
+    if (scope.committed && error?.code !== 'STORAGE_WRITE_UNCERTAIN') {
+      // A downstream failure (e.g. another file's lock) cannot say that no
+      // data was saved: this transaction already replaced at least one file.
+      throw new StorageWriteError('STORAGE_WRITE_UNCERTAIN',
+        '本次操作至少有一项数据已保存，未能确认全部保存。请先刷新核对实际数据，不要直接重试。',
+        { cause: error });
+    }
+    throw error;
   } finally {
     writeScope = scope.parent;
     heldLocks.delete(realFile);

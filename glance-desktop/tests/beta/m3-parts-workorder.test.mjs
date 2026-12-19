@@ -714,7 +714,13 @@ test('M3 rejected parts jobs persist guardrail and avoid feedback before termina
       promoteToGuardrail: true,
       markPartAvoid: true,
       now: () => new Date(FIXED_NOW),
-    }), /synthetic job write failure/);
+    }), (err) => {
+      assert.equal(err.code, 'STORAGE_WRITE_UNCERTAIN');
+      assert.match(err.message, /已保存.*未能确认全部保存/);
+      assert.equal(err.cause?.code, 'EIO');
+      assert.match(err.cause?.message, /synthetic job write failure/);
+      return true;
+    });
   } finally {
     fs.renameSync = originalRename;
   }

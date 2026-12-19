@@ -335,3 +335,50 @@ test('PR01 desktop IPC serializer preserves distinct storage outcomes for the re
     assert.equal(wrapped.message, `${code}|${message}`);
   }
 });
+
+test('PR01 rejected work order reports partially saved feedback when the job file is busy', { timeout: 25000 }, async t => {
+  const dir = scratch(t), planner = require('../../patrol-planner');
+  const userData = { userDataDir: dir, accountId: 101 };
+  const { job } = await planner.createManualWorkOrder({
+    ...userData, repo: { id: 1, name: 'fixture' }, title: 'Fixture order', rationale: 'Synthetic review feedback', category: 'feature',
+  });
+  planner.updateMaintenanceJob({ ...userData, jobId: job.id, status: 'dispatched' });
+  const jobFile = memory.memoryFilePath(dir, 101, 'jobs');
+  const previousJobBytes = fs.readFileSync(jobFile, 'utf8');
+  const holder = worker(`require('./guarded-json').withFileLock(process.argv[1], () => {
+    process.send('ready');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+  });`, [jobFile]);
+  holder.done.catch(() => {});
+  await awaitReady(holder.child);
+  try {
+    const feedback = '保留紧急维护红线';
+    assert.throws(() => planner.updateMaintenanceJob({
+      ...userData, jobId: job.id, status: 'rejected', feedbackNote: feedback, promoteToGuardrail: true,
+    }), err => {
+      assert.equal(err.code, 'STORAGE_WRITE_UNCERTAIN');
+      assert.equal(err.cause?.code, 'STORAGE_BUSY');
+      assert.match(err.message, /已保存/);
+      assert.match(err.message, /未能确认全部保存/);
+      assert.match(err.message, /刷新核对/);
+      assert.match(err.message, /不要直接重试/);
+      assert.doesNotMatch(err.message, /未提交文件|原文件未改动/);
+      const main = fs.readFileSync(path.join(desktop, 'main.js'), 'utf8');
+      const helper = main.slice(main.indexOf('function toSerializableIpcError'), main.indexOf('async function bridgeJsonRaw'));
+      const serialize = new Function('StorageReadError', `${helper}\nreturn toSerializableIpcError;`)(memory.StorageReadError);
+      const serialized = serialize(err, 'JOB_UPDATE_FAILED');
+      assert.equal(serialized.code, 'STORAGE_WRITE_UNCERTAIN');
+      assert.equal(serialized.message, err.message);
+      return true;
+    });
+    assert.equal(fs.readFileSync(jobFile, 'utf8'), previousJobBytes);
+    assert.equal(memory.readMemoryFile(dir, 101, 'jobs').jobs[0].status, 'dispatched');
+    assert.deepEqual(memory.readMemoryFile(dir, 101, 'guardrails').byRepo['repo:1'].map(row => row.rule), [feedback]);
+    assert.equal(fs.existsSync(path.join(path.dirname(jobFile), '.transaction.write-lock')), false);
+    assert.equal(fs.existsSync(jobFile + '.write-lock'), true);
+  } finally {
+    const exit = new Promise(resolve => holder.child.once('exit', resolve));
+    holder.child.kill('SIGKILL');
+    await exit;
+  }
+});

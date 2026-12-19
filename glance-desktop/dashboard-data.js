@@ -53,6 +53,17 @@ function validateBridgePayload(source, v) {
   if (source === 'activity') return { ...v, featured: v.featured.map(normalizeCardText) };
   return v;
 }
+// Search results and detail reads happen separately. Never run a review for a newer entry
+// under the old list row. Normalize valid times rather than comparing ISO spelling.
+function assertInboxRevision(version, detail) {
+  const time = (v) => typeof v === 'string' && v.length > 0 ? Date.parse(v) : NaN;
+  if (!record(version) || !record(detail) || !str(version.title) || version.title !== detail.title ||
+      !Number.isFinite(time(version.updatedAt)) || time(version.updatedAt) !== time(detail.updatedAt) ||
+      (version.headRefOid != null && (!text(version.headRefOid) || version.headRefOid !== detail.headRefOid))) {
+    throw new Error('审片条目已更新或无法核对版本，请刷新审片队列后重试。');
+  }
+}
+
 async function decodeBridgeResponse(response, signal) {
   try { return { ok: response.ok, status: response.status, json: await response.json() }; }
   catch (err) {
@@ -146,4 +157,4 @@ async function loadDashboardData(read, forceRefresh = false, { deadlines = {}, o
   if (forceRefresh && out.state !== 'complete') { out.refreshFailed = true; out.refreshError = out.dataError; }
   return out;
 }
-module.exports = { decodeBridgeResponse, loadDashboardData, validateBridgePayload, withDeadline };
+module.exports = { assertInboxRevision, decodeBridgeResponse, loadDashboardData, validateBridgePayload, withDeadline };

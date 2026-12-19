@@ -125,6 +125,7 @@ export interface InboxItem {
   updatedAt: string;
   updatedText: string;
   commentsCount: number;
+  headRefOid?: string;
 }
 
 export interface InboxDetail {
@@ -651,7 +652,10 @@ export interface WorkbenchAPI {
     items: InboxItem[];
   }>;
   getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
-  reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
+  reviewInboxItem: (params: {
+    repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null;
+    rowVersion: Pick<InboxItem, 'title' | 'updatedAt' | 'headRefOid'>;
+  }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
   runPatrol: (deep?: boolean, forceRefresh?: boolean) => Promise<PatrolReport>;
   huntParts: (params: {
     query: string;

@@ -17,6 +17,7 @@ import { renderPatrolJobCard } from './PatrolJobCard';
 import { JOB_ORIGIN_FILTERS, defaultPolicy, friendlyError } from './patrol-ui';
 import type {
   AiActivityPayload,
+  DashboardDataResponse,
   GateLevel,
   GeneratePatrolJobsResult,
   GuardrailMap,
@@ -48,7 +49,7 @@ interface PatrolPaneProps {
   onOpenAccess?: () => void;
   onUpdateAutoPatrol: (hours: number) => void;
   refreshToken?: number;
-  dashboardSource?: { report: PatrolReport | null; error: string | null; pending: boolean };
+  dashboardSource?: { batch: DashboardDataResponse | null; report: PatrolReport | null; error: string | null; pending: boolean };
   onGenerate?: WorkbenchAPI['generatePatrolJobs'];
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
@@ -80,8 +81,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [deltaSummary, setDeltaSummary] = useState<PatrolDeltaSummary | null>(null);
   const [loading, setLoading] = useState(!dashboardSource);
   const [aiLoading, setAiLoading] = useState(false);
-  const [operationError, setError] = useState<string | null>(null);
-  const error = operationError || dashboardSource?.error || null;
+  const [operationError, setOperationError] = useState<{
+    batch: DashboardDataResponse | null; title: string; message: string;
+  } | null>(null);
+  const currentBatch = useRef(dashboardSource?.batch ?? null);
+  currentBatch.current = dashboardSource?.batch ?? null;
+  const activeOperationError = operationError?.batch === currentBatch.current ? operationError : null;
+  const error = dashboardSource?.error ?? (!dashboardSource ? activeOperationError?.message : null) ?? null;
   const sharedPending = dashboardSource?.pending ?? false;
   const useDashboard = Boolean(dashboardSource);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -142,9 +148,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
   const runPatrol = useCallback(async (deep = false, forceRefresh = false) => {
     const requestId = ++patrolRequest.current;
+    const batch = currentBatch.current;
     if (deep) setAiLoading(true);
     else setLoading(true);
-    setError(null);
+    setOperationError(null);
     try {
       const res = await window.workbenchAPI.runPatrol(deep, forceRefresh);
       if (requestId !== patrolRequest.current) return;
@@ -157,8 +164,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     } catch (err) {
       if (requestId !== patrolRequest.current) return;
       const message = friendlyError(err, '仓库巡检失败');
-      setError(message);
-      onNotify(message, 'error');
+      if (batch === currentBatch.current) {
+        setOperationError({ batch, title: '独立巡检请求失败', message });
+        onNotify(message, 'error');
+      }
     } finally {
       if (requestId === patrolRequest.current) {
         setLoading(false);
@@ -179,9 +188,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       return;
     }
     const requestId = ++patrolRequest.current;
+    const batch = currentBatch.current;
     if (useAi) setAiLoading(true);
     else setLoading(true);
-    setError(null);
+    setOperationError(null);
     setAiNotice(null);
     if (useAi) setLastAiResult(null);
     try {
@@ -240,8 +250,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     } catch (err) {
       if (requestId !== patrolRequest.current) return;
       const message = friendlyError(err, '仓库巡检失败');
-      setError(message);
-      onNotify(message, 'error');
+      const title = useAi ? 'AI 生成维护工单失败' : '手动规则扫描未完成';
+      if (batch === currentBatch.current) setOperationError({ batch, title, message });
+      // This is the explicit work-order action, not a status for any newer dashboard batch.
+      onNotify(`${title}：${message}`, 'error');
     } finally {
       if (requestId === patrolRequest.current) {
         setLoading(false);
@@ -561,14 +573,19 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
   return (
     <div className="wb-pane">
-      {error && <Banner status="error" title="本次巡检失败" description={error} />}
+      {dashboardSource?.error && <Banner status="error" title={sharedPending ? "上次同步未能核对巡检数据" : "本次同步未能核对巡检数据"} description={dashboardSource.error} />}
+      {activeOperationError && !sharedPending && (
+        <div data-testid="patrol-operation-error" style={{ display: 'contents' }}>
+          <Banner status="error" title={activeOperationError.title} description={activeOperationError.message} />
+        </div>
+      )}
       {workspaceError && (
         <Banner status="error" title={workspace ? '本地维护记忆读取失败，显示上次结果' : '本地维护记忆读取失败，原文件未改动'} description={workspaceError} />
       )}
       <div className="wb-pane-head">
         <div>
           <Heading level={5} className="wb-section-heading">巡检与维护工单</Heading>
-          <span className="wb-meta">
+          <span className="wb-meta" data-testid="patrol-snapshot-time" data-checked-at={report?.checkedAt}>
             {report
               ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleString('zh-CN')}`
               : loading || sharedPending ? '正在扫描...' : '尚无成功巡检'}

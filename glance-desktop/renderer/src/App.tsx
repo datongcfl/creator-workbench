@@ -540,7 +540,7 @@ export const App: React.FC = () => {
           onOpenAccess={() => setLeftSection('models')}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           refreshToken={focusToken}
-          dashboardSource={{ report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
+          dashboardSource={{ batch: snapshot, report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
           onGenerate={generateFromDashboard}
           onNotify={showToast}
         />

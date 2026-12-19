@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { once } from 'node:events';
 import { createBridge, startBridgeServer } from '../../../glance-github/github-bridge.mjs';
-import { decodeBridgeResponse, loadDashboardData } from '../../dashboard-data.js';
+import { assertInboxRevision, decodeBridgeResponse, loadDashboardData } from '../../dashboard-data.js';
 import { scanLocalRepository } from '../../repo-local-scanner.js';
 
 const ok = (json) => ({ ok: true, status: 200, json });
@@ -133,4 +133,22 @@ test('a real bridge dashboard sync reads one owned-repo batch and keeps healthy 
   assert.equal(fresh.summary.totalRepos, 1);
   assert.equal(fresh.activity.featured[0].name, 'current');
   assert.equal(fresh.patrol.totalRepos, 1);
+});
+
+test('inbox revision must match before preview or AI review and cannot be assumed when timestamp is unavailable', () => {
+  const expected = { title: 'one', updatedAt: '2026-12-18T00:00:00Z', headRefOid: 'a'.repeat(40) };
+  assert.doesNotThrow(() => assertInboxRevision(expected, { ...expected, updatedAt: '2026-12-18T00:00:00.000+00:00' }));
+  assert.doesNotThrow(() => assertInboxRevision({ title: expected.title, updatedAt: expected.updatedAt }, expected));
+  for (const changed of [
+    { ...expected, title: 'different title' },
+    { ...expected, updatedAt: '2026-12-18T00:00:01Z' },
+    { ...expected, headRefOid: 'b'.repeat(40) },
+    { ...expected, headRefOid: undefined },
+    { ...expected, updatedAt: '' },
+    { ...expected, updatedAt: 'unknown' },
+  ]) {
+    assert.throws(() => assertInboxRevision(expected, changed), /请刷新审片队列/);
+  }
+  assert.throws(() => assertInboxRevision(null, expected), /请刷新审片队列/);
+  assert.throws(() => assertInboxRevision({ ...expected, updatedAt: '' }, { ...expected, updatedAt: '' }), /请刷新审片队列/);
 });

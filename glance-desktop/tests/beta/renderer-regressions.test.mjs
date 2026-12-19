@@ -1001,3 +1001,37 @@ test('parts never attaches a delayed result, error or restored page draft to a c
   await button(render({ repos: [] }), '找配件').props.onClick();
   assert.equal(waits.length, 3, 'unavailable target cannot turn into a global search');
 });
+
+test('a pending refresh never promotes a previous empty repository, star or activity list to a new confirmed zero', () => {
+  for (const mode of ['split', 'overview']) {
+    for (const activeTab of ['all', 'public', 'private', 'stars', 'activity']) {
+      const props = workspaceProps({ mode, activeTab, syncing: true });
+      const view = component('WorkspacePane');
+      const tree = view.render(props);
+      const pane = nodes(tree).find(n => n.props['data-testid'] === 'beta-first-sync');
+      const empty = nodes(pane).find(n => n.type === 'EmptyState');
+      assert.equal(pane.props['data-state'], 'loading', `${mode}/${activeTab}`);
+      assert.match(empty.props.description, /上次.*本次.*未确认/);
+      assert.doesNotMatch(`${empty.props.title}${empty.props.description}`, /本次已成功|当前账号没有|个人名下没有|暂无 GitHub/);
+      assert.equal(nodes(view.render({ ...props, syncing: false })).find(n => n.props['data-testid'] === 'beta-first-sync').props['data-state'], 'empty');
+    }
+  }
+});
+
+test('a manual patrol failure cannot describe a newly committed healthy global snapshot as failed', async () => {
+  const report = { checkedAt: '2026-12-19T04:03:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 };
+  const first = { patrol: report };
+  const second = { patrol: { ...report, checkedAt: '2026-12-19T04:04:00Z' } };
+  const props = {
+    autoPatrolHours: 0, onNotify: noop, onOpenUrl: noop, onUpdateAutoPatrol: noop,
+    dashboardSource: { batch: first, report, error: null, pending: false },
+    onGenerate: async () => { throw new Error('synthetic scan could not read its source'); },
+  };
+  const view = component('PatrolPane');
+  view.render(props); await view.effects();
+  await button(view.render(props), '立即扫描（规则）').props.onClick();
+  assert.ok(nodes(view.render(props)).some(n => n.props.description === 'synthetic scan could not read its source'), 'the failed action is visible before recovery');
+  const recovered = view.render({ ...props, dashboardSource: { batch: second, report: second.patrol, error: null, pending: false } });
+  assert.equal(nodes(recovered).some(n => typeof n.props.description === 'string' && /synthetic scan could not read its source/.test(n.props.description)), false);
+  assert.equal(nodes(recovered).some(n => n.props.title === '本次巡检失败'), false);
+});

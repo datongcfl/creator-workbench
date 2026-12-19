@@ -634,6 +634,7 @@ export function createBridge(options = {}) {
             createdAt,
             updatedAt,
             updatedText: formatRelativeZh(updatedAt),
+            ...(kind === 'pr' && typeof item.pull_request?.head?.sha === 'string' ? { headRefOid: item.pull_request.head.sha } : {}),
             commentsCount: Number(item.comments ?? item.commentsCount) || 0,
           };
         };

@@ -18,7 +18,7 @@ const {
 const { huntPartsWithMemory } = require('./parts-advisor');
 const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
-const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
+const { assertInboxRevision, decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
 const { BRIDGE_BASE, isAccountStoppedMessage, isAccountVerificationMessage, waitForBridgeReady } = require('./bridge-startup');
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
@@ -1225,13 +1225,14 @@ function registerIpc() {
   });
 
   handle('workbench:review-inbox-item', async (_ev, params) => {
-    const { repo, number, kind, forceAi, providerId } = params || {};
+    const { repo, number, kind, forceAi, providerId, rowVersion } = params || {};
     const qs = new URLSearchParams({
       repo: String(repo || ''),
       number: String(number || ''),
       kind: String(kind || 'pr'),
     });
     const detail = await bridgeJson(`/api/inbox/detail?${qs.toString()}`);
+    assertInboxRevision(rowVersion, detail);
     if (!forceAi) {
       const review = await agentEngine.reviewInboxItem(detail, false);
       return { detail, review };

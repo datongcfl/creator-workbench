@@ -135,6 +135,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         number: item.number,
         kind: item.kind,
         forceAi,
+        rowVersion: { title: item.title, updatedAt: item.updatedAt, headRefOid: item.headRefOid },
       });
       if (!reviewIsCurrent(requestId, boundSource)) return;
       if (res.detail.repo !== item.repo || res.detail.number !== item.number || res.detail.kind !== item.kind) {
@@ -144,7 +145,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       setReview(res.review);
     } catch (err) {
       if (!reviewIsCurrent(requestId, boundSource)) return;
-      const message = err instanceof Error ? err.message : '读取审片详情失败';
+      const message = err instanceof Error
+        ? err.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+        : '读取审片详情失败';
       setReviewError(message);
       onNotify(message, 'error');
     } finally {

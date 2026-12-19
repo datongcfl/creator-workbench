@@ -242,18 +242,18 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   const sourceStatus = sourceStates[activeSource];
   const sourceLabel = { repos: '仓库', stars: '星标', activity: '动态' }[activeSource];
   const hasSourceItems = (activeSource === 'activity' ? events : activeSource === 'stars' ? stars : repos).length > 0;
-  const confirmedEmpty = sourceStatus === 'complete' && !hasSourceItems && !query;
+  const confirmedEmpty = !syncing && sourceStatus === 'complete' && !hasSourceItems && !query;
   const noReliableSnapshot = sourceStatus === 'failed' && !hasSourceItems;
-  const viewState = sourceStatus === 'loading' ? 'loading'
+  const viewState = syncing || sourceStatus === 'loading' ? 'loading'
     : sourceStatus === 'complete' ? (hasSourceItems ? 'ready' : 'empty')
     : noReliableSnapshot ? 'unavailable' : sourceStatus === 'failed' ? 'stale' : sourceStatus;
   const showConnectionNotice = noReliableSnapshot && (activeSource === 'repos' ||
     Object.values(sourceStates).every(status => status === 'failed'));
   const sourceNotice = showConnectionNotice ? connectionNotice : null;
 
-  const repoKpi = (count: number) => sourceStates.repos === 'complete' ? count
+  const repoKpi = (count: number) => syncing ? '—' : sourceStates.repos === 'complete' ? count
     : sourceStates.repos === 'partial' ? `${count}+` : '—';
-  const starsKpi = sourceStates.stars === 'complete' ? stars.length
+  const starsKpi = syncing ? '—' : sourceStates.stars === 'complete' ? stars.length
     : sourceStates.stars === 'partial' ? `${stars.length}+` : '—';
   const repoKpiLabel = sourceStates.repos === 'partial' ? '（已返回）' : '';
 
@@ -363,6 +363,18 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     </div>
   );
   const renderMainList = (useGridInOverview = false) => {
+    if (syncing && (activeSource === 'activity' ? visibleEvents.length === 0 : allSortedCards.length === 0)) {
+      return (
+        <EmptyState
+          title={`正在同步${sourceLabel}`}
+          description={hasSourceItems
+            ? '上次快照没有符合当前筛选的条目，本次结果尚未确认。'
+            : '上次快照没有可显示结果，本次数量尚未确认。'}
+          isCompact
+        />
+      );
+    }
+
     if (sourceStatus === 'loading' && !hasSourceItems) {
       return (
         <div className="wb-scroll-list">

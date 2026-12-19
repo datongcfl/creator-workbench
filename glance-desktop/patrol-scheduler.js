@@ -2,7 +2,7 @@ function createPatrolScheduler({
   intervalMs = 30 * 60 * 1000,
   isBlocked = () => false,
   getEngine = () => null,
-  readSettings = (_hours) => ({ autoPatrolHours: 0 }),
+  readSettings = () => ({ autoPatrolHours: 0 }),
   fetchPatrol = async () => null,
   validatePatrol = (value) => value,
   setBackgroundError = () => {},
@@ -15,8 +15,7 @@ function createPatrolScheduler({
       if (isBlocked()) return;
       const engine = getEngine();
       if (!engine) return;
-      const cfg = engine.readModelsConfig();
-      const { autoPatrolHours } = readSettings(cfg.autoPatrolHours);
+      const { autoPatrolHours } = readSettings();
       if (!autoPatrolHours || isBlocked()) return;
       const usage = engine.readUsage();
       const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;

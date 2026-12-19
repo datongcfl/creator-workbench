@@ -404,19 +404,27 @@ function projectMaintenanceJobs(list) {
   return list.filter((_, index) => !drop.has(index));
 }
 
+function publicJobProjection(jobs) {
+  const jobCounts = { ready: 0, dispatched: 0, accepted: 0 };
+  for (const job of jobs) {
+    if (Object.hasOwn(jobCounts, job.status)) jobCounts[job.status]++;
+  }
+  return { jobs: projectMaintenanceJobs(jobs), jobCounts };
+}
+
 function publicWorkspaceSnapshot(memory) {
   return {
     policies: memory.policies.byRepo,
     rules: memory.rules.rules,
     guardrails: { global: memory.guardrails.global, byRepo: memory.guardrails.byRepo },
-    jobs: projectMaintenanceJobs(memory.jobs.jobs),
+    ...publicJobProjection(memory.jobs.jobs),
     baselineCapturedAt: memory.baseline.capturedAt,
   };
 }
 
 function normalizePolicy(existing, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('维护契约修改无效');
-  const allowed = ['enabled', 'scopes', 'cadenceDays', 'preferredProviderId', 'autonomyLevel', 'verifyCommands', 'notes'];
+  const allowed = ['enabled', 'scopes', 'cadenceDays', 'preferredProviderId', 'autonomyLevel', 'verifyCommands', 'notes', 'toggleScope', 'toggleEnabled'];
   if (Object.keys(patch).some((key) => !allowed.includes(key))) throw new Error('维护契约包含不支持的字段');
   const base = validPolicy(existing)
     ? existing
@@ -429,6 +437,15 @@ function normalizePolicy(existing, patch) {
         verifyCommands: [],
         notes: '',
       };
+  if (Object.hasOwn(patch, 'toggleScope')) {
+    if (!SCOPES.includes(patch.toggleScope) || Object.hasOwn(patch, 'scopes')) throw new Error('维护范围切换参数无效');
+    const scope = patch.toggleScope;
+    patch = { ...patch, scopes: base.scopes.includes(scope) ? base.scopes.filter(value => value !== scope) : [...base.scopes, scope] };
+  }
+  if (Object.hasOwn(patch, 'toggleEnabled')) {
+    if (patch.toggleEnabled !== true || Object.hasOwn(patch, 'enabled')) throw new Error('托管开关切换参数无效');
+    patch = { ...patch, enabled: !base.enabled };
+  }
   const next = { ...base, autonomyLevel: 'L0' };
   if (Object.hasOwn(patch, 'enabled')) {
     if (typeof patch.enabled !== 'boolean') throw new Error('维护开关必须为布尔值');
@@ -726,6 +743,7 @@ module.exports = {
   writeReposIndex,
   indexedRepoPrivacy,
   publicWorkspaceSnapshot,
+  publicJobProjection,
   projectMaintenanceJobs,
   normalizePolicy,
   savePatrolPolicy,

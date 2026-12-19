@@ -25,6 +25,7 @@ import type {
   RepoMetaPhase,
   RepoMetaMap,
   DashboardDataResponse,
+  GeneratePatrolJobsResult,
   DashboardSourceStates,
   DashboardSourceStatus,
   SourceMeta,
@@ -122,7 +123,9 @@ export const App: React.FC = () => {
   const [mcpSaving, setMcpSaving] = useState(false);
   const mcpSaveInFlight = useRef(false);
   const accessStateKey = useRef('');
-  const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, latestTrace: null });
+  const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, activeRuns: [], latestTrace: null });
+  const [patrolAiResult, setPatrolAiResult] = useState<GeneratePatrolJobsResult | null>(null);
+  const newestTrace = useRef<string | null>(null);
   const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
   const [focusToken, setFocusToken] = useState(0);
 
@@ -147,6 +150,7 @@ export const App: React.FC = () => {
   const splitterRef = useRef<HTMLDivElement | null>(null);
   const toastSeq = useRef(1);
   const dashboardSeq = useRef(0);
+  const latestDashboardBatch = useRef(0);
   const accountStopped = useRef(false);
   const repoMetaPhaseRef = useRef<RepoMetaPhase>('idle');
   const repoMetaLoadSeq = useRef(0);
@@ -204,7 +208,8 @@ export const App: React.FC = () => {
     repoMetaPhaseRef.current = 'idle';
     setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setSearchQuery(''); setToasts([]);
     setLeftSection('repos'); setAppearanceOpen(false);
-    setAiActivity({ activeRun: null, latestTrace: null });
+    setAiActivity({ activeRun: null, activeRuns: [], latestTrace: null });
+    setPatrolAiResult(null);
     applyModelConfig(null);
     setPartsPaneState({ targetRepoKey: '', query: '', result: null });
   }, []);
@@ -220,18 +225,29 @@ export const App: React.FC = () => {
       stopForAccountChange(data.connectionNotice);
       return false;
     }
+    if (data.batchSequence !== undefined && data.batchSequence <= latestDashboardBatch.current) {
+      setDashboard(prev => prev.pending === requestId ? { ...prev, pending: null, earlyRepos: null } : prev);
+      return false;
+    }
+    if (data.batchSequence !== undefined) latestDashboardBatch.current = data.batchSequence;
     setDashboard({ snapshot: data, pending: null, earlyRepos: null });
     return true;
   }, [stopForAccountChange]);
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
     if (accountStopped.current) return;
     const requestId = beginDashboard();
+    const acceptedAtStart = latestDashboardBatch.current;
     try {
       const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
       if (!commitDashboard(requestId, data) || !forceRefresh) return;
       if (data.state === 'complete' && !data.refreshFailed && !data.inboxError) showToast('已同步最新 GitHub 仓库、审片与星标');
       else showToast(`刷新未完全成功：${data.dataError || data.refreshError || '部分数据源未能核对'}`, 'error');
     } catch {
+      if (acceptedAtStart !== latestDashboardBatch.current) {
+        // This rejected IPC has no batch number; never discard a later verified batch for it.
+        setDashboard(prev => prev.pending === requestId ? { ...prev, pending: null, earlyRepos: null } : prev);
+        return;
+      }
       const msg = '无法连接本地工作台服务';
       const data = unavailableDashboard({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
       if (commitDashboard(requestId, data) && forceRefresh) showToast(msg, 'error');
@@ -243,6 +259,9 @@ export const App: React.FC = () => {
     const requestId = beginDashboard();
     try {
       const result = await window.workbenchAPI.generatePatrolJobs(params);
+      if (!accountStopped.current && params.useAi && (result.aiSummary || result.aiRawReply)) {
+        setPatrolAiResult(previous => (previous?.generatedAt || '') > (result.generatedAt || '') ? previous : result);
+      }
       if (result.snapshot) commitDashboard(requestId, result.snapshot);
       return result;
     } finally {
@@ -257,6 +276,11 @@ export const App: React.FC = () => {
       // Refreshes keep the preceding entire snapshot until the new batch commits.
       setDashboard(prev => !prev.snapshot && prev.pending === requestId ? { ...prev, earlyRepos: data } : prev);
     });
+    const unsubScheduled = window.workbenchAPI.onScheduledDashboard?.((data) => {
+      const sequence = data.batchSequence;
+      if (typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence <= latestDashboardBatch.current) return;
+      commitDashboard(dashboardSeq.current, data);
+    });
     fetchBridgeData(false);
     refreshModelConfig().catch(() => {
       showToast('本地巡检设置无法读取；原文件未改动。', 'error');
@@ -265,16 +289,15 @@ export const App: React.FC = () => {
     const unsubAiActivity = typeof window.workbenchAPI.onAiActivity === 'function'
       ? window.workbenchAPI.onAiActivity((payload: AiActivityPayload) => {
           if (accountStopped.current) {
-            setAiActivity({ activeRun: null, latestTrace: null });
+            setAiActivity({ activeRun: null, activeRuns: [], latestTrace: null });
             return;
           }
           const nextActiveRun = payload?.activeRun || null;
+          const activeRuns = payload?.activeRuns ?? (nextActiveRun ? [nextActiveRun] : []);
           const nextTrace = payload?.latestTrace || null;
-          setAiActivity((prev) => ({
-            activeRun: nextActiveRun,
-            latestTrace: nextTrace || (nextActiveRun ? prev.latestTrace : null),
-          }));
-          if (nextTrace && typeof window.workbenchAPI.getModelConfig === 'function') {
+          setAiActivity({ activeRun: nextActiveRun, activeRuns, latestTrace: nextTrace });
+          if (nextTrace && newestTrace.current !== nextTrace.id && typeof window.workbenchAPI.getModelConfig === 'function') {
+            newestTrace.current = nextTrace.id;
             window.workbenchAPI.getModelConfig()
               .then((next) => { if (!accountStopped.current) setModelConfig(next); })
               .catch(() => { /* callsToday refresh is best-effort */ });
@@ -316,12 +339,13 @@ export const App: React.FC = () => {
     return () => {
       window.removeEventListener('focus', handleWindowFocus);
       unsubRepos();
+      unsubScheduled?.();
       unsubAiActivity();
       unsubState();
       unsubSearch();
       unsubAppearance();
     };
-  }, [fetchBridgeData, refreshModelConfig, setModelConfig, showToast, stopForAccountChange]);
+  }, [commitDashboard, fetchBridgeData, refreshModelConfig, setModelConfig, showToast, stopForAccountChange]);
 
   const loadRepoMeta = useCallback(async (retry = false) => {
     const phase = repoMetaPhaseRef.current;
@@ -542,6 +566,7 @@ export const App: React.FC = () => {
           refreshToken={focusToken}
           dashboardSource={{ batch: snapshot, report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
           onGenerate={generateFromDashboard}
+          latestAiResult={patrolAiResult}
           onNotify={showToast}
         />
       );

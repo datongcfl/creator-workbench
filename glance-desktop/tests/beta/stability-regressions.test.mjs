@@ -124,14 +124,14 @@ test('scheduler ignores late failures after account stop or quit and honors sour
   let pushes = 0;
   let recorded = 0;
   const engine = {
-    readModelsConfig: () => ({ autoPatrolHours: 1 }),
+    readModelsConfig: () => { throw new Error('rule-only scheduler must not read model configuration'); },
     readUsage: () => ({ lastPatrolAt: '2000-01-01T00:00:00.000Z' }),
     recordPatrolTime: () => { recorded += 1; },
   };
   const base = {
     isBlocked: () => blocked,
     getEngine: () => engine,
-    readSettings: (hours) => ({ autoPatrolHours: hours }),
+    readSettings: () => ({ autoPatrolHours: 1 }),
     validatePatrol: (value) => value,
     setBackgroundError: (value) => errors.push(value),
     pushState: () => { pushes += 1; },

@@ -147,7 +147,7 @@ async function loadDashboardData(read, forceRefresh = false, { deadlines = {}, o
   if (out.activity) out.activity = { ...out.activity, featured: repos?.slice(0, 5) ?? [] };
   if (out.summary?.owner && out.repos && out.inbox) {
     const meta = (data) => ({ data, stale: data.stale, staleError: data.staleError, fetchedAt: data.fetchedAt });
-    out.patrol = buildPatrolSnapshot(out.summary.owner, meta(out.repos), meta(out.inbox));
+    out.patrol = buildPatrolSnapshot(out.summary.owner, meta(out.repos), meta(out.inbox), Date.now, { displayLimit: null });
   } else {
     out.patrolError = '无法核对本次仓库与审片数据，巡检结果尚未确认。';
   }

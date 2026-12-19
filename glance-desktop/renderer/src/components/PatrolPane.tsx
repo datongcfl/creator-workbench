@@ -28,6 +28,7 @@ import type {
   ModelProviderPublic,
   PatrolDeltaSummary,
   PatrolPolicy,
+  PatrolPolicyPatch,
   PatrolReport,
   PatrolScope,
   PatrolWorkspace,
@@ -51,6 +52,7 @@ interface PatrolPaneProps {
   refreshToken?: number;
   dashboardSource?: { batch: DashboardDataResponse | null; report: PatrolReport | null; error: string | null; pending: boolean };
   onGenerate?: WorkbenchAPI['generatePatrolJobs'];
+  latestAiResult?: GeneratePatrolJobsResult | null;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -71,6 +73,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   refreshToken = 0,
   dashboardSource,
   onGenerate,
+  latestAiResult,
   onNotify,
 }) => {
   const [view, setView] = useState<PatrolView>('jobs');
@@ -92,7 +95,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const useDashboard = Boolean(dashboardSource);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
-  const [lastAiResult, setLastAiResult] = useState<GeneratePatrolJobsResult | null>(null);
+  const [localAiResult, setLastAiResult] = useState<GeneratePatrolJobsResult | null>(null);
+  const lastAiResult = latestAiResult === undefined ? localAiResult : latestAiResult;
+  const [findingLimit, setFindingLimit] = useState(24);
+  useEffect(() => { setFindingLimit(24); }, [report?.batchId, report?.checkedAt]);
   const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
   const [expandedContracts, setExpandedContracts] = useState<Record<string, boolean>>({});
   const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
@@ -121,7 +127,22 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const patrolRequest = useRef(0);
   const workspaceRequest = useRef(0);
   const policyQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const policiesRef = useRef<Record<string, PatrolPolicy>>({});
+  const serverPolicies = useRef<Record<string, PatrolPolicy>>({});
+  const pendingPolicyEdits = useRef<Array<{ repoKey: string; patch: PatrolPolicyPatch }>>([]);
+  const mergedPolicies = useCallback(() => {
+    const policies = { ...serverPolicies.current };
+    for (const { repoKey, patch } of pendingPolicyEdits.current) {
+      const current = policies[repoKey] || defaultPolicy();
+      const { toggleScope, toggleEnabled, ...values } = patch;
+      policies[repoKey] = {
+        ...current, ...values,
+        ...(toggleScope ? { scopes: current.scopes.includes(toggleScope)
+          ? current.scopes.filter(scope => scope !== toggleScope) : [...current.scopes, toggleScope] } : {}),
+        ...(toggleEnabled ? { enabled: !current.enabled } : {}),
+      };
+    }
+    return policies;
+  }, []);
   const mountedRef = useRef(true);
 
   const applyLocalWorkspace = useCallback((update: React.SetStateAction<PatrolWorkspace | null>) => {
@@ -135,8 +156,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     try {
       const next = await window.workbenchAPI.getPatrolWorkspace();
       if (requestId !== workspaceRequest.current) return;
-      policiesRef.current = next?.policies || {};
-      setWorkspace(next);
+      if (pendingPolicyEdits.current.length === 0) serverPolicies.current = next?.policies || {};
+      setWorkspace(next ? { ...next, policies: mergedPolicies() } : next);
       setWorkspaceError(null);
     } catch (err) {
       if (requestId !== workspaceRequest.current) return;
@@ -144,7 +165,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       setWorkspaceError(message);
       onNotify(message, 'error');
     }
-  }, [onNotify]);
+  }, [mergedPolicies, onNotify]);
 
   const runPatrol = useCallback(async (deep = false, forceRefresh = false) => {
     const requestId = ++patrolRequest.current;
@@ -202,13 +223,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       setDeltaSummary(res.deltaSummary);
       applyLocalWorkspace((prev) => prev ? {
         ...prev,
-        jobs: res.jobs,
+        jobs: res.jobs, jobCounts: res.jobCounts,
         baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
       } : {
         policies: {},
         rules: [],
         guardrails: { global: [], byRepo: {} },
-        jobs: res.jobs,
+        jobs: res.jobs, jobCounts: res.jobCounts,
         baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
       });
       if (!workspace && typeof window.workbenchAPI.getPatrolWorkspace === 'function') {
@@ -219,7 +240,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           if (latest && workspaceVersion === workspaceRequest.current) {
             applyLocalWorkspace({
               ...latest,
-              jobs: res.jobs,
+              jobs: res.jobs, jobCounts: res.jobCounts,
               baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
             });
           }
@@ -277,22 +298,23 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     if (refreshToken > 0) void loadWorkspace();
   }, [refreshToken, loadWorkspace]);
 
-  const savePolicyPatch = useCallback((repoKey: string, patch: Partial<PatrolPolicy>) => {
+  const savePolicyPatch = useCallback((repoKey: string, patch: PatrolPolicyPatch) => {
     if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return Promise.resolve(false);
-    const currentPolicy = policiesRef.current[repoKey] || defaultPolicy();
-    const optimisticPolicy: PatrolPolicy = { ...currentPolicy, ...patch };
-    policiesRef.current = { ...policiesRef.current, [repoKey]: optimisticPolicy };
-    applyLocalWorkspace((prev) => prev
-      ? { ...prev, policies: { ...prev.policies, [repoKey]: optimisticPolicy } }
-      : prev);
+    const edit = { repoKey, patch };
+    pendingPolicyEdits.current.push(edit);
+    const publish = () => applyLocalWorkspace(prev => prev ? { ...prev, policies: mergedPolicies() } : prev);
+    publish();
+    const remove = () => { pendingPolicyEdits.current = pendingPolicyEdits.current.filter(item => item !== edit); };
     const run = async () => {
       try {
-        const policies = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
-        policiesRef.current = policies;
-        applyLocalWorkspace((prev) => prev ? { ...prev, policies } : prev);
+        serverPolicies.current = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
+        remove();
+        publish(); // Reapply every newer intent not covered by this reply.
         onNotify('维护契约已保存');
         return true;
       } catch (err) {
+        remove();
+        publish();
         onNotify(friendlyError(err, '维护契约保存失败'), 'error');
         void loadWorkspace();
         return false;
@@ -301,7 +323,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     const next = policyQueue.current.then(run, run);
     policyQueue.current = next.catch(() => {});
     return next;
-  }, [applyLocalWorkspace, loadWorkspace, onNotify]);
+  }, [applyLocalWorkspace, loadWorkspace, mergedPolicies, onNotify]);
 
   const submitJobUpdate = useCallback(async (
     jobId: string,
@@ -315,7 +337,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     setJobActionId(jobId);
     try {
       const res = await window.workbenchAPI.updateMaintenanceJob(jobId, patch);
-      applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, jobCounts: res.jobCounts, guardrails: res.guardrails } : prev);
       onNotify(successMsg);
       return res;
     } catch (err) {
@@ -335,7 +357,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       await navigator.clipboard.writeText(job.brief.handoffPrompt);
       if (typeof window.workbenchAPI.updateMaintenanceJob === 'function' && job.status === 'ready') {
         const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dispatched' });
-        applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+        applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, jobCounts: res.jobCounts, guardrails: res.guardrails } : prev);
         onNotify('已复制交接单，并将工单标记为已派发');
       } else {
         onNotify('已复制交接单');
@@ -408,12 +430,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       });
       if (!mountedRef.current) return;
       applyLocalWorkspace((prev) => prev
-        ? { ...prev, jobs: res.jobs }
+        ? { ...prev, jobs: res.jobs, jobCounts: res.jobCounts }
         : {
             policies: {},
             rules: [],
             guardrails: { global: [], byRepo: {} },
-            jobs: res.jobs,
+            jobs: res.jobs, jobCounts: res.jobCounts,
             baselineCapturedAt: null,
           });
       setNewJobOpen(false);
@@ -457,7 +479,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           });
       applyLocalWorkspace((prev) => prev ? { ...prev, rules } : prev);
       const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dismissed' });
-      applyLocalWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, jobCounts: res.jobCounts, guardrails: res.guardrails } : prev);
       setRejectOpenId(null);
       onNotify(action === 'snooze' ? '已暂缓 7 天，期间不再重复提醒' : '已忽略此类提醒，可在「红线与降噪」中恢复');
     } catch (err) {
@@ -505,9 +527,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   };
 
   const policies = workspace?.policies || {};
-  useEffect(() => {
-    policiesRef.current = workspace?.policies || {};
-  }, [workspace?.policies]);
+
   const rules = workspace?.rules || [];
   const guardrails: GuardrailMap = workspace?.guardrails || { global: [], byRepo: {} };
   const activeJobs = (workspace?.jobs || [])
@@ -524,6 +544,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     const key = `repo:${repo.id}`;
     return Boolean(policies[key]?.enabled) && repoMeta[key]?.status !== 'archived';
   }).length;
+  const stageCount = (stage: 'ready' | 'dispatched' | 'accepted') =>
+    workspace?.jobCounts?.[stage] ?? workspace?.jobs.filter(job => job.status === stage).length ?? 0;
   const workspaceCount = (value: number) => workspace && !workspaceError ? value : '未知';
   const suppressedCount = deltaSummary?.suppressedCount ?? 0;
   const newCount = deltaSummary?.newCount ?? (workspace?.jobs || []).filter((job) => job.delta === 'new').length;
@@ -556,6 +578,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         aiSummary: lastAiResult.aiSummary || null,
         aiRawReply: lastAiResult.aiRawReply || null,
         traceId: lastAiResult.traceId || null,
+        generatedAt: lastAiResult.generatedAt ?? null,
+        batchId: lastAiResult.report.batchId ?? null,
+        scanCheckedAt: lastAiResult.report.checkedAt,
       }
     : report?.aiSummary
       ? {
@@ -565,6 +590,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           aiSummary: report.aiSummary,
           aiRawReply: null as string | null,
           traceId: null as string | null,
+          generatedAt: null,
+          batchId: report.batchId ?? null,
+          scanCheckedAt: report.checkedAt,
         }
       : null;
 
@@ -671,6 +699,40 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
       {view === 'jobs' && (
         <>
+          <div data-testid="patrol-findings" className="wb-panel-section">
+            <Heading level={5} className="wb-section-heading">规则巡检发现</Heading>
+            {!report ? (
+              <div className="wb-meta">{presentation.description}</div>
+            ) : (
+              <>
+                <div className="wb-meta">
+                  {sharedPending || report.stale ? '上一批结果' : '本批已返回'} {report.findings.length} 条
+                  {report.sourceTruncated ? ' · 数据源未完整返回' : ''}
+                </div>
+                {report.findings.length === 0 ? (
+                  <div className="wb-meta">{presentation.title}</div>
+                ) : (
+                  <div className="wb-scroll-list">
+                    {report.findings.slice(0, findingLimit).map(finding => (
+                      <div key={finding.id} className="wb-panel-section" data-testid="patrol-raw-finding">
+                        <div className="wb-repo-head">
+                          <span className="wb-repo-title">{finding.title}</span>
+                          <Badge label={finding.priority} variant={finding.priority === 'P0' ? 'error' : finding.priority === 'P1' ? 'warning' : 'neutral'} />
+                        </div>
+                        <div className="wb-meta-wrap">{finding.repo} · {finding.reason}</div>
+                        <Button label="查看来源" variant="ghost" size="sm" onClick={() => onOpenUrl(finding.targetUrl || finding.repoUrl)} />
+                      </div>
+                    ))}
+                    {findingLimit < report.findings.length && (
+                      <Button label={`显示更多发现（已显示 ${findingLimit} / ${report.findings.length}）`}
+                        variant="secondary" size="sm" onClick={() => setFindingLimit(value => value + 24)} />
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
           {repoInputsKnown && workspace && !workspaceError && managedRepoCount === 0 && (
             <div className="wb-ai-managed-empty" data-testid="patrol-no-managed-banner">
               <Banner
@@ -692,11 +754,16 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             <Card padding={3} variant="default">
               <div className="wb-ai-conclusion-card" data-testid="patrol-ai-conclusion">
                 <div className="wb-ai-conclusion-head">
-                  <Badge label="本次 AI 结论" variant="info" />
+                  <Badge label={aiConclusion.batchId && aiConclusion.batchId === report?.batchId ? "本次 AI 结论" : "历史 AI 结论"} variant="info" />
                   <span className="wb-meta">
                     执行引擎：{aiConclusion.providerName}（{aiConclusion.providerKind === 'cli' ? '本机 CLI' : aiConclusion.providerKind === 'api' ? '云端 API' : '引擎类型未记录'}）
                     {typeof aiConclusion.durationMs === 'number' ? ` · 耗时 ${(aiConclusion.durationMs / 1000).toFixed(1)}s` : ''}
                   </span>
+                </div>
+                <div className="wb-meta-wrap">
+                  生成时间：{aiConclusion.generatedAt ? new Date(aiConclusion.generatedAt).toLocaleString('zh-CN') : '旧记录未记载'} ·
+                  扫描批次：{aiConclusion.batchId || '旧记录未记载'}
+                  {aiConclusion.scanCheckedAt ? ` · 扫描时间：${new Date(aiConclusion.scanCheckedAt).toLocaleString('zh-CN')}` : ''}
                 </div>
                 {aiConclusion.aiSummary ? (
                   <div className="wb-ai-conclusion-text">{aiConclusion.aiSummary}</div>
@@ -722,7 +789,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             <span aria-hidden="true">·</span>
             <span>新增变化 {workspaceCount(newCount)}</span>
             <span aria-hidden="true">·</span>
-            <span>待派发 {workspaceCount(activeJobs.length)}</span>
+            <span>待派发 {workspaceCount(stageCount('ready'))}</span>
+            <span aria-hidden="true">·</span>
+            <span>已派发 {workspaceCount(stageCount('dispatched'))}</span>
+            <span aria-hidden="true">·</span>
+            <span>已完成 {workspaceCount(stageCount('accepted'))}</span>
             <span aria-hidden="true">·</span>
             <span>已降噪 {workspaceCount(suppressedCount)}</span>
           </div>

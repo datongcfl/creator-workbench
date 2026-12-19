@@ -52,9 +52,13 @@ test('M4 IPC surface has exactly 37 invoke channels, no dormant handlers and onA
   const typesText = read('renderer/src/types.ts');
   const apiSlice = typesText.slice(typesText.indexOf('export interface WorkbenchAPI'), typesText.indexOf('declare global'));
   const typeMethods = [...apiSlice.matchAll(/^  ([A-Za-z0-9_]+):/gm)].map((match) => match[1]);
-  assert.equal(preloadMethods.length, 55);
-  assert.equal(typeMethods.length, 55);
+  assert.equal(preloadMethods.length, 56);
+  assert.equal(typeMethods.length, 56);
   assert.deepEqual(new Set(preloadMethods), new Set(typeMethods));
+  assert.ok(typeMethods.includes('onScheduledDashboard'));
+  assert.match(preloadText, /onScheduledDashboard: \(callback\) => \{[\s\S]*?ipcRenderer\.on\('workbench:scheduled-dashboard', listener\);[\s\S]*?ipcRenderer\.removeListener\('workbench:scheduled-dashboard', listener\)/);
+  assert.equal(mainText.split("webContents.send('workbench:scheduled-dashboard'").length - 1, 1);
+  assert.equal(isBetaInvokeAllowed('workbench:scheduled-dashboard'), false, 'notification does not expose any new IPC call');
   for (const method of ['onAiActivity', 'cancelAiRun', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp']) {
     assert.ok(typeMethods.includes(method), method);
   }

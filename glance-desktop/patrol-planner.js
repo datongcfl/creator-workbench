@@ -4,6 +4,7 @@ const {
   SCOPES,
   PRIORITIES,
   projectMaintenanceJobs: trimJobs,
+  publicJobProjection,
   MAX_BASELINE_FINGERPRINTS,
   REPO_KEY_RE,
   GATE_LEVELS,
@@ -556,6 +557,8 @@ async function generatePatrolJobs(options = {}) {
   let aiTraceId = null;
   const providerKind = provider ? (provider.kind === 'cli' ? 'cli' : 'api') : null;
   const traceBase = {
+    scanBatchId: report.batchId || null,
+    scanCheckedAt: report.checkedAt || null,
     taskType: 'patrol_plan',
     taskLabel: 'AI 维护规划',
     providerId: provider?.id || null,
@@ -926,7 +929,6 @@ async function generatePatrolJobs(options = {}) {
     writeMemoryFile(userDataDir, accountId, 'baseline', nextBaseline);
   }
 
-  const finalJobs = jobsChanged ? trimmedJobs : jobs;
   return {
     report,
     deltaSummary: {
@@ -939,7 +941,7 @@ async function generatePatrolJobs(options = {}) {
       baselineUpdated,
       baselineCapturedAt,
     },
-    jobs: finalJobs,
+    ...publicJobProjection(jobs),
     aiUsed,
     providerId: provider?.id || null,
     providerName: provider?.name || null,
@@ -1094,7 +1096,7 @@ function persistWorkOrder({ userDataDir, accountId }, {
     const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
     checkCancelled();
     writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
-    return { job: updated, jobs: trimJobs(nextJobs), deduplicated: true };
+    return { job: updated, ...publicJobProjection(nextJobs), deduplicated: true };
   }
   const brief = { contextSummary, proposedSteps, guardrailsApplied, verifyCommands, handoffPrompt: '' };
   const job = {
@@ -1113,10 +1115,9 @@ function persistWorkOrder({ userDataDir, accountId }, {
   };
   job.brief.handoffPrompt = buildHandoffPrompt(job);
   jobs.push(job);
-  const trimmed = trimJobs(jobs);
   checkCancelled();
   writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs });
-  return { job, jobs: trimmed, deduplicated: false };
+  return { job, ...publicJobProjection(jobs), deduplicated: false };
   });
 }
 
@@ -1407,7 +1408,7 @@ function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackN
   const nextJobs = jobEnvelope.jobs.map((job) => (job.id === jobId ? updatedJob : job));
   writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
   return {
-    jobs: trimJobs(nextJobs),
+    ...publicJobProjection(nextJobs),
     guardrails: { global: nextGuardrails.global, byRepo: nextGuardrails.byRepo },
     partsCatalog,
   };

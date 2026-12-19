@@ -12,6 +12,7 @@ import type {
   PatrolCadenceDays,
   PatrolPolicy,
   PatrolScope,
+  PatrolPolicyPatch,
   RepoItem,
   RepoMetaMap,
   RepoStatus,
@@ -28,7 +29,7 @@ export interface PatrolContractsViewProps {
   verifyDrafts: Record<string, string>;
   expandedContracts?: Record<string, boolean>;
   onToggleContractExpanded?: (repoKey: string) => void;
-  savePolicyPatch: (repoKey: string, patch: Partial<PatrolPolicy>) => Promise<boolean>;
+  savePolicyPatch: (repoKey: string, patch: PatrolPolicyPatch) => Promise<boolean>;
   onVerifyDraftChange: (repoKey: string, value: string) => void;
   onVerifyDraftClear: (repoKey: string) => void;
 }
@@ -115,7 +116,7 @@ export function renderPatrolContractsView({
                       label={policy.enabled ? '已开启维护' : '开启维护'}
                       variant={policy.enabled ? 'secondary' : 'primary'}
                       size="sm"
-                      onClick={() => { void savePolicyPatch(repoKey, { enabled: !policy.enabled }); }}
+                      onClick={() => { void savePolicyPatch(repoKey, { toggleEnabled: true }); }}
                     />
                   )}
                 </div>
@@ -138,12 +139,7 @@ export function renderPatrolContractsView({
                             className={`wb-sort-chip${selected ? ' is-active' : ''}`}
                             style={{ border: '1px solid var(--color-border)', height: 28 }}
                             aria-pressed={selected}
-                            onClick={() => {
-                              const scopes = selected
-                                ? policy.scopes.filter((item) => item !== scope)
-                                : [...policy.scopes, scope];
-                              void savePolicyPatch(repoKey, { scopes });
-                            }}
+                            onClick={() => { void savePolicyPatch(repoKey, { toggleScope: scope }); }}
                           >
                             {SCOPE_LABELS[scope]}
                           </button>

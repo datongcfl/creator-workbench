@@ -51,6 +51,11 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     ipcRenderer.on('workbench:dashboard-repos', listener);
     return () => ipcRenderer.removeListener('workbench:dashboard-repos', listener);
   },
+  onScheduledDashboard: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('workbench:scheduled-dashboard', listener);
+    return () => ipcRenderer.removeListener('workbench:scheduled-dashboard', listener);
+  },
   getInbox: () => ipcRenderer.invoke('workbench:get-inbox'),
   getInboxDetail: (params) => ipcRenderer.invoke('workbench:get-inbox-detail', params),
   reviewInboxItem: (params) => ipcRenderer.invoke('workbench:review-inbox-item', params),

@@ -16,7 +16,7 @@ const activate = label => `(() => {
   return true;
 })()`;
 
-export async function runBetaSmoke(mainWindow, dir) {
+export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSyntheticPatrol) {
   const { webContents } = mainWindow;
   async function waitFor(script, label) {
     const deadline = Date.now() + 14_000;
@@ -437,6 +437,97 @@ export async function runBetaSmoke(mainWindow, dir) {
       && !document.querySelector('[data-testid="ai-activity-banner"]'));
   })()`, 'M4 latest CLI trace summary after run finishes');
 
+  await waitFor(`(() => {
+    const findings = document.querySelector('[data-testid="patrol-findings"]');
+    const visible = [...(findings?.querySelectorAll('[data-testid="patrol-raw-finding"]') || [])];
+    return document.querySelector('[data-testid="patrol-no-managed-banner"]') &&
+      document.querySelector('[data-testid="ai-engine-empty"]') &&
+      visible.some(el => el.textContent.includes(${JSON.stringify(alphaRepo)})) &&
+      visible.some(el => el.textContent.includes(${JSON.stringify(secondaryRepo)}));
+  })()`, 'PR04 rule findings are visible before any contract or model is enabled');
+
+  // Run deferred synthetic work through the actual main-process task controller.
+  // No provider process is started and nothing is sent to an external service.
+  const syntheticTask = (name, kind) => {
+    let active;
+    const begin = new Promise(resolve => { active = resolve; });
+    const done = runSyntheticAiTask({ id: name, name, kind }, ({ run, signal, updateStep, record }) =>
+      new Promise((resolve, reject) => {
+        const finished = () => {
+          signal.removeEventListener('abort', stopped);
+          // Only material from the synthetic task reaches this temporary account profile.
+          record({ parsedSummary: '合成任务完成，未调用模型' }).then(() => resolve({}), reject);
+        };
+        const stopped = () => { signal.removeEventListener('abort', stopped); reject(new Error('synthetic cancellation')); };
+        active({ id: run.id, signal, finished, updateStep });
+        if (signal.aborted) stopped();
+        else signal.addEventListener('abort', stopped, { once: true });
+      })).then(() => ({ ok: true }), error => ({ ok: false, code: error.code }));
+    return { begin, done };
+  };
+  const firstNative = syntheticTask('合成任务甲', 'cli');
+  const secondNative = syntheticTask('合成任务乙', 'api');
+  const [nativeA, nativeB] = await Promise.all([firstNative.begin, secondNative.begin]);
+  const taskBanners = (ids) => `(() => JSON.stringify([...document.querySelectorAll('[data-testid="ai-activity-banner"]')].map(el => el.dataset.runId)) === JSON.stringify(${JSON.stringify(ids)}))()`;
+  await waitFor(taskBanners([nativeA.id, nativeB.id]), 'PR04 two native registry runs are shown');
+  await waitFor(activate('配件'), 'PR04 switch tabs while both runs are live');
+  await waitFor(taskBanners([nativeA.id, nativeB.id]), 'PR04 both native runs survive switching panes');
+  await waitFor(`(() => {
+    const run = [...document.querySelectorAll('[data-run-id]')].find(el => el.dataset.runId === ${JSON.stringify(nativeA.id)});
+    const button = run?.querySelector('[data-testid="ai-cancel-run-btn"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`, 'PR04 cancel only the first task through the real trusted IPC button');
+  assert.deepEqual(await firstNative.done, { ok: false, code: 'AI_RUN_CANCELLED' });
+  assert.equal(nativeB.signal.aborted, false);
+  nativeB.updateStep('乙仍在执行');
+  await waitFor(taskBanners([nativeB.id]), 'PR04 second native task survives the first task finishing');
+  await waitFor(`document.querySelector('[data-testid="ai-activity-banner"]')?.textContent.includes('乙仍在执行') === true`, 'PR04 the remaining task still receives its own progress');
+  nativeB.finished();
+  assert.deepEqual(await secondNative.done, { ok: true });
+  await waitFor(taskBanners([]), 'PR04 both independent native lifecycles settled');
+  await waitFor(activate('巡检'), 'PR04 return to the original raw findings pane');
+  await waitFor(activate('过程记录'), 'PR04 open the real trace list');
+  await waitFor(`(() => {
+    const drawer = document.querySelector('[data-testid="ai-trace-drawer"]');
+    const item = drawer?.querySelector('[data-testid="ai-trace-item"]');
+    const close = [...(drawer?.querySelectorAll('button') || [])].find(el => el.textContent.trim() === '关闭');
+    if (!item || !close) return false;
+    item.click();
+    close.click();
+    return true;
+  })()`, 'PR04 close the real drawer while a detail request is pending');
+  await waitFor(activate('过程记录'), 'PR04 reopen the drawer without resuming the closed detail');
+  await waitFor(`(() => {
+    const drawer = document.querySelector('[data-testid="ai-trace-drawer"]');
+    return Boolean(drawer?.querySelector('[data-testid="ai-trace-list"] [data-testid="ai-trace-item"]') &&
+      !drawer.textContent.includes('正在读取调用详情'));
+  })()`, 'PR04 native drawer reopens to a usable list');
+  await waitFor(activate('关闭'), 'PR04 leave the trace drawer before work-order checks');
+
+  // Tick the REAL scheduler with a synthetic source change. No model or contract has been configured.
+  await webContents.executeJavaScript('window.workbenchAPI.updateAgentSettings({ autoPatrolHours: 24 })');
+  const usageFile = join(dir, 'agent-usage.json');
+  const priorUsage = existsSync(usageFile) ? readJsonFile(usageFile) : {};
+  writeFileSync(usageFile, JSON.stringify({ ...priorUsage, date: new Date().toISOString().slice(0, 10),
+    calls: priorUsage.calls || 0, lastPatrolAt: '2000-01-01T00:00:00Z' }));
+  writeFileSync(stateFile(dir), 'queue-two');
+  await tickSyntheticPatrol();
+  assert.notEqual(readJsonFile(usageFile).lastPatrolAt, '2000-01-01T00:00:00Z', 'the configured scheduler advanced only after a successful rule scan');
+  await waitFor(`(() => {
+    const titles = [...document.querySelectorAll('[data-testid="patrol-raw-finding"]')].map(el => el.textContent);
+    const nav = [...document.querySelectorAll('[data-badge]')].find(el => el.textContent.trim() === '审片');
+    return titles.some(title => title.includes('#31')) && titles.some(title => title.includes('#32')) &&
+      document.querySelector('[data-testid="patrol-no-managed-banner"]') &&
+      document.querySelector('[data-testid="ai-engine-empty"]') && nav?.dataset.badge === '2';
+  })()`, 'PR04 scheduled rule findings and inbox badge arrive from the same batch');
+  assert.equal(existsSync(jobsFile) ? (readJsonFile(jobsFile).jobs || []).length : 0, 0, 'scheduled scan never creates work orders without contracts');
+  writeFileSync(stateFile(dir), 'populated');
+  await webContents.executeJavaScript('window.workbenchAPI.updateAgentSettings({ autoPatrolHours: 0 })');
+
+  console.log('BETA_PR04_NATIVE_TASKS_AND_FINDINGS_PASSED');
+
   await waitFor(activate('概览'), 'M4 overview control after split trace and live board checks');
   await waitFor(`document.querySelector('.wb-overview-shell') != null`, 'M4 overview layout restored');
 
@@ -453,6 +544,21 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1010']?.enabled === true, 'alpha contract');
   await waitFor(enableContract(secondaryRepo), 'enable secondary contract');
   await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1011']?.enabled === true, 'secondary contract');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(alphaRepo)});
+    const b = [...(card?.querySelectorAll('button') || [])];
+    const a = b.find(el => el.textContent.trim() === '修Bug');
+    const c = b.find(el => el.textContent.trim() === '功能');
+    if (!a || !c) return false;
+    a.click();
+    c.click();
+    return true;
+  })()`, 'PR04 enqueue two scope changes from the same live render');
+  await waitForDisk(() => {
+    const scopes = readJsonFile(policiesFile).byRepo?.['repo:1010']?.scopes || [];
+    return scopes.includes('bugfix') && scopes.includes('feature');
+  }, 'PR04 both rapid edits survived on disk');
+
   await waitFor(activate('维护工单'), 'patrol jobs tab');
   await waitFor(activate('立即扫描（规则）'), 'rule scan button');
   const alphaTitle = `${alphaRepo} 缺少中文简介`;
@@ -467,6 +573,10 @@ export async function runBetaSmoke(mainWindow, dir) {
     return jobs.some(job => job.title === alphaTitle && job.status === 'ready') &&
       jobs.some(job => job.title === secondaryTitle && job.status === 'ready');
   }, 'rule jobs');
+  await waitFor(`(() => {
+    const strip = document.querySelector('[data-testid="patrol-summary-strip"]');
+    return strip?.textContent.includes('待派发 2') && strip.textContent.includes('已派发 0') && strip.textContent.includes('已完成 0');
+  })()`, 'PR04 native stage counts distinguish ready, dispatched and completed');
   const initialJobs = readJsonFile(jobsFile).jobs;
   const alphaFingerprint = initialJobs.find(job => job.title === alphaTitle).fingerprint;
   const secondaryFingerprint = initialJobs.find(job => job.title === secondaryTitle).fingerprint;
@@ -536,10 +646,16 @@ export async function runBetaSmoke(mainWindow, dir) {
     const job = jobs.find(item => item.fingerprint === secondaryFingerprint);
     return job?.status === 'dismissed' && rules.some(rule => rule.repoKey === 'repo:1011' && rule.category === 'hygiene' && rule.fingerprint === secondaryFingerprint && rule.action === 'snooze');
   }, 'snooze rule and dismissed status');
-  await waitFor(`!document.body.textContent.includes(${JSON.stringify(alphaTitle)}) && !document.body.textContent.includes(${JSON.stringify(secondaryTitle)})`, 'handled jobs leave active list');
+  // The original findings remain visible; these assertions apply to the active job cards only.
+  const hasHandledActiveJob = `[...document.querySelectorAll('.wb-patrol-card')].some(el => el.textContent.includes(${JSON.stringify(alphaTitle)}) || el.textContent.includes(${JSON.stringify(secondaryTitle)}))`;
+  await waitFor(`!(${hasHandledActiveJob})`, 'handled jobs leave active list');
+  await waitFor(`(() => {
+    const titles = [...document.querySelectorAll('[data-testid="patrol-raw-finding"]')].map(el => el.textContent);
+    return titles.some(title => title.includes(${JSON.stringify(alphaTitle)})) && titles.some(title => title.includes(${JSON.stringify(secondaryTitle)}));
+  })()`, 'handling maintenance jobs does not hide their original findings');
   await waitFor(activate('立即扫描（规则）'), 'rescan after reject and snooze');
   await waitFor(`document.body.textContent.includes('本次扫描未发现需要新建或更新的维护工单')`, 'rescan reports no new work');
-  assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(alphaTitle)}) || document.body.textContent.includes(${JSON.stringify(secondaryTitle)})`), false, 'rejected or snoozed jobs must not resurrect');
+  assert.equal(await webContents.executeJavaScript(hasHandledActiveJob), false, 'rejected or snoozed jobs must not resurrect');
   const jobsAfterRescan = readJsonFile(jobsFile).jobs || [];
   assert.equal(jobsAfterRescan.some(job => job.status === 'ready' || job.status === 'dispatched'), false);
   assert.equal(jobsAfterRescan.filter(job => job.fingerprint === alphaFingerprint).length, 1);

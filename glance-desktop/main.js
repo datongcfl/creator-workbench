@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { createAiTaskRegistry } = require('./ai-task-registry');
 const { AgentEngine } = require('./agent-engine');
 const { AuditLog } = require('./audit-log');
 const beta = require('./beta-policy');
@@ -53,8 +54,7 @@ let accountStopped = false;
 let repoMetaReadyAccountId = null;
 let legacyRecoveryPreview = null;
 let githubHome = 'https://github.com';
-let activeAiRun = null;
-const activeAiControllers = new Map();
+const aiTasks = createAiTaskRegistry({ onChange: emitAiActivity });
 const partsSearchCache = new Map();
 const PARTS_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
 const PARTS_SEARCH_CACHE_MAX = 30;
@@ -292,8 +292,6 @@ function stopForAccountChange() {
   githubHome = 'https://github.com';
   runtimeRecentErrors = [];
   abortAllAiRuns();
-  activeAiRun = null;
-  emitAiActivity({ activeRun: null, latestTrace: null });
   patrolScheduler?.stop();
   refreshRuntimeDiagnostics();
   pushState();
@@ -454,8 +452,7 @@ function emitAiActivity(payload) {
 }
 
 function beginAiRun({ taskType, taskLabel, provider = null, accountId = null, repoKey = null, repoName = '' }) {
-  const run = {
-    id: `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+  return aiTasks.start({
     taskType,
     taskLabel,
     stepLabel: taskLabel,
@@ -465,33 +462,20 @@ function beginAiRun({ taskType, taskLabel, provider = null, accountId = null, re
     accountId: accountId || null,
     repoKey: repoKey || null,
     repoName: repoName || '',
-    startedAt: new Date().toISOString(),
-  };
-  const controller = new AbortController();
-  activeAiControllers.set(run.id, controller);
-  activeAiRun = run;
-  emitAiActivity({ activeRun: run, latestTrace: null });
-  return { ...run, controller };
+  });
 }
 
 function updateAiRunStep(runId, stepLabel) {
-  if (!activeAiRun || activeAiRun.id !== runId) return;
-  activeAiRun = { ...activeAiRun, stepLabel: redactSensitiveText(stepLabel || activeAiRun.stepLabel, 160) };
-  emitAiActivity({ activeRun: activeAiRun, latestTrace: null });
+  aiTasks.step(runId, redactSensitiveText(stepLabel || '', 160));
 }
 
 function finishAiRun(runId, latestTrace = null) {
-  activeAiControllers.delete(runId);
-  if (activeAiRun && activeAiRun.id === runId) activeAiRun = null;
   const trace = (!accountStopped && !quitting && latestTrace) ? toTraceSummary(latestTrace) : null;
-  emitAiActivity({ activeRun: accountStopped ? null : activeAiRun, latestTrace: trace });
+  aiTasks.finish(runId, trace);
 }
 
 function abortAllAiRuns() {
-  for (const controller of activeAiControllers.values()) {
-    try { controller.abort(); } catch { /* ignore abort errors */ }
-  }
-  activeAiControllers.clear();
+  aiTasks.clear();
 }
 
 function runTrackedAiTask(options, task) {
@@ -502,17 +486,20 @@ function runTrackedAiTask(options, task) {
     accountId = null,
     repoKey = null,
     repoName = '',
+    scanBatchId = null,
+    scanCheckedAt = null,
     fallbackCode = 'AI_TASK_FAILED',
     fallbackError = 'AI 任务失败',
     trace = true,
     resolveLatestTrace = null,
     onError = null,
   } = options;
-  const traceRec = trace ? makeTraceRecorder({ taskType, taskLabel, provider, accountId, repoKey, repoName }) : null;
+  const traceRec = trace ? makeTraceRecorder({ taskType, taskLabel, provider, accountId, repoKey, repoName, scanBatchId, scanCheckedAt }) : null;
   const run = beginAiRun({ taskType, taskLabel, provider, accountId, repoKey, repoName });
   const startedAt = new Date().toISOString();
   const accountStopError = (err) => Boolean(accountStopped || err?.code === 'GH_ACCOUNT_CHANGED');
-  const userCancelError = (err) => Boolean(err?.code === 'AI_RUN_CANCELLED');
+  const userCancelError = (err) => run.controller.signal.aborted || err?.code === 'AI_RUN_CANCELLED';
+  const cancelled = () => Object.assign(new Error('已中止本轮调用'), { code: 'AI_RUN_CANCELLED' });
   const resolveTrace = async (result, err) => {
     if (typeof resolveLatestTrace === 'function') {
       try {
@@ -538,6 +525,7 @@ function runTrackedAiTask(options, task) {
         record: traceRec ? traceRec.record : null,
       });
       if (accountStopped || quitting) throw accountChangedError();
+      if (userCancelError()) throw cancelled();
       finish(await resolveTrace(result, null));
       return result;
     } catch (err) {
@@ -562,7 +550,7 @@ function runTrackedAiTask(options, task) {
         stopForAccountChange();
         throw toSerializableIpcError(accountChangedError(), fallbackCode);
       }
-      throw toSerializableIpcError(err, fallbackCode);
+      throw toSerializableIpcError(userCancelError(err) ? cancelled() : err, fallbackCode);
     }
   })();
 }
@@ -635,6 +623,8 @@ function makeTraceRecorder(defaults) {
     const nowIso = new Date().toISOString();
     const entry = {
       taskType: payload.taskType || defaults.taskType,
+      scanBatchId: payload.scanBatchId || defaults.scanBatchId,
+      scanCheckedAt: payload.scanCheckedAt || defaults.scanCheckedAt,
       taskLabel: payload.taskLabel || defaults.taskLabel,
       accountId: payload.accountId !== undefined ? payload.accountId : defaults.accountId,
       repoKey: payload.repoKey !== undefined ? payload.repoKey : (defaults.repoKey ?? null),
@@ -689,7 +679,8 @@ function toSerializableIpcError(error, fallbackCode = 'MEMORY_OPERATION_FAILED')
     ? 'CONFIG_READ_FAILED'
     : error?.code === 'UNSAFE_LOCAL_PATH'
       ? 'UNSAFE_LOCAL_PATH'
-      : ['STORAGE_BUSY', 'STORAGE_COMMITTED_LOCK_ERROR', 'STORAGE_LOCK_ERROR', 'STORAGE_WRITE_UNCERTAIN'].includes(error?.code)
+      : ['STORAGE_BUSY', 'STORAGE_COMMITTED_LOCK_ERROR', 'STORAGE_LOCK_ERROR', 'STORAGE_WRITE_UNCERTAIN',
+        'AI_RUN_CANCELLED', 'AI_QUOTA_EXHAUSTED'].includes(error?.code)
         ? error.code
         : fallbackCode;
   const wrapped = new Error(`${code}|${raw}`);
@@ -1188,26 +1179,6 @@ function registerIpc() {
     return launchVSCode(folderPath);
   });
 
-  const readDashboard = async (forceRefresh, onSource) => {
-    const version = ++repoReadVersion;
-    const data = await loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), {
-      publicDiagnostics: true,
-      onSource: (source, payload) => {
-        if (version === repoReadVersion && !accountStopped && accountVerified) onSource?.(source, payload);
-      },
-    });
-    // Owner and data must come from the currently verified account, not a delayed batch.
-    if (data.repos && version === repoReadVersion) {
-      if (!accountVerified && !data.repos.stale) {
-        try { await checkedAccountId(); } catch { /* Do not publish until CLI verification succeeds. */ }
-      }
-      publishRepoProjection(currentAccountId, data.repos, version);
-    }
-    if (accountStopped) return { ...data, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
-      connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null,
-      activity: null, inbox: null, patrol: null };
-    return data;
-  };
   handle('workbench:load-dashboard-data', (event, forceRefresh, requestId) => readDashboard(forceRefresh, (source, payload) => {
     if (source === 'repos' && Number.isSafeInteger(requestId) && trusted(event)) {
       event.sender.send('workbench:dashboard-repos', { requestId, data: payload });
@@ -1671,14 +1642,9 @@ function registerIpc() {
   handle('workbench:cancel-ai-run', (_ev, runId) => {
     if (runId !== undefined && runId !== null && runId !== '') {
       if (typeof runId !== 'string' || runId.length > 100) throw new Error('AI 运行 ID 无效');
-      const controller = activeAiControllers.get(runId);
-      if (!controller) return { cancelled: false, count: 0 };
-      try { controller.abort(); } catch { /* ignore abort errors */ }
-      return { cancelled: true, count: 1 };
+      return aiTasks.cancel(runId);
     }
-    const count = activeAiControllers.size;
-    abortAllAiRuns();
-    return { cancelled: count > 0, count };
+    return aiTasks.cancel();
   });
 
   handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
@@ -1802,6 +1768,8 @@ function registerIpc() {
       if (useAi) {
         result = await runTrackedAiTask({
           taskType: 'patrol_plan',
+          scanBatchId: report.batchId,
+          scanCheckedAt: report.checkedAt,
           taskLabel: 'AI 维护规划',
           provider,
           accountId,
@@ -1819,6 +1787,8 @@ function registerIpc() {
         report: result.report,
         deltaSummary: result.deltaSummary,
         jobs: result.jobs,
+        jobCounts: result.jobCounts,
+        generatedAt: useAi ? new Date().toISOString() : null,
         aiUsed: result.aiUsed,
         providerId: result.providerId ?? provider?.id ?? null,
         providerName: result.providerName,
@@ -1921,14 +1891,50 @@ function registerIpc() {
   });
 }
 
+let dashboardSequence = 0;
+async function readDashboard(forceRefresh, onSource) {
+  const batchSequence = ++dashboardSequence;
+  const version = ++repoReadVersion;
+  const data = await loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), {
+    publicDiagnostics: true,
+    onSource: (source, payload) => {
+      if (version === repoReadVersion && !accountStopped && accountVerified) onSource?.(source, payload);
+    },
+  });
+  // Owner and data must come from the currently verified account, not a delayed batch.
+  if (data.repos && version === repoReadVersion) {
+    if (!accountVerified && !data.repos.stale) {
+      try { await checkedAccountId(); } catch { /* Do not publish until CLI verification succeeds. */ }
+    }
+    publishRepoProjection(currentAccountId, data.repos, version);
+  }
+  if (accountStopped) return { ...data, batchSequence, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
+    connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null,
+    activity: null, inbox: null, patrol: null };
+  return { ...data, batchSequence };
+}
+
 function startPatrolScheduler() {
   patrolScheduler = createPatrolScheduler({
     intervalMs: 30 * 60 * 1000,
     isBlocked: () => Boolean(accountStopped || quitting),
     getEngine: () => agentEngine,
-    readSettings: (hours) => readBetaSettings(app.getPath('userData'), hours),
-    fetchPatrol: () => bridgeJson('/api/patrol'),
-    validatePatrol: (value) => validateBridgePayload('patrol', value),
+    // Current patrol settings are independent of the optional model configuration.
+    readSettings: () => readBetaSettings(app.getPath('userData')),
+    fetchPatrol: async () => {
+      const accountId = await checkedAccountId();
+      const dashboard = await readDashboard(true);
+      if (!accountVerified || currentAccountId !== accountId || accountStopped || quitting || !dashboard.patrol) {
+        throw new Error(dashboard.patrolError || '无法确认定时巡检数据或账号');
+      }
+      const report = validateBridgePayload('patrol', dashboard.patrol);
+      // Publish the whole verified batch, not an independent patrol view with mismatched repository counts.
+      if (dashboard.batchSequence === dashboardSequence && mainWindow && !mainWindow.isDestroyed() &&
+          !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('workbench:scheduled-dashboard', dashboard);
+      }
+      return report;
+    },
     setBackgroundError: (value) => { backgroundError = value; },
     pushState,
   });
@@ -1981,7 +1987,9 @@ app.whenReady().then(async () => {
       const { runBetaSmoke, runAccessRestartSmoke } = await import('./scripts/smoke-beta-driver.mjs');
       const restartAccount = process.env.WORKBENCH_BETA_ACCESS_RESTART;
       if (restartAccount === '101' || restartAccount === '202') await runAccessRestartSmoke(mainWindow, betaSmokeDir, restartAccount);
-      else await runBetaSmoke(mainWindow, betaSmokeDir);
+      else await runBetaSmoke(mainWindow, betaSmokeDir, (provider, task) => runTrackedAiTask({
+        taskType: 'model_test', taskLabel: provider.name, provider,
+      }, task), () => (patrolScheduler || startPatrolScheduler()).tick());
       app.quit();
     } catch (err) {
       console.error('BETA_SMOKE_FAILED:', err.message);

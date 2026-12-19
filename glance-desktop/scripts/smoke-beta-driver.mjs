@@ -51,6 +51,13 @@ export async function runBetaSmoke(mainWindow, dir) {
 
   await waitFor(condition('unavailable', 'GitHub 数据暂不可用'), 'first-use offline status and actionable message');
   assert.equal(await webContents.executeJavaScript(condition('empty', 'CLI 账号个人名下没有仓库')), false);
+  await waitFor(activate('接入'), 'open access while CLI account is still unconfirmed');
+  await waitFor(activate('边界与数据'), 'open boundary while CLI account is still unconfirmed');
+  await waitFor(`(() => {
+    const box = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    return box?.disabled && document.querySelector('[data-testid="mcp-local-actions-panel"]')?.textContent.includes('正在确认');
+  })()`, 'unconfirmed authorization is pending and cannot be toggled');
+  await waitFor(activate('仓库'), 'return to offline repositories');
   writeFileSync(stateFile(dir), 'not-logged-in');
   await waitFor(activate('重试同步'), 'retry control');
   await waitFor(condition('unavailable', 'gh auth login --hostname github.com'), 'CLI login command after an explicit unauthenticated response');
@@ -844,6 +851,48 @@ export async function runBetaSmoke(mainWindow, dir) {
   // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
   await waitFor(activate('接入'), 'preview section before late old-account read');
   await waitFor(activate('边界与数据'), 'boundary tab before late old-account read');
+
+  const accessText = '(document.querySelector(\'[data-testid="access-boundaries"]\')?.textContent || "")';
+  await waitFor(accessText + '.includes("synthetic-beta（账号 101）")', 'verified CLI account beside independent website');
+  const toggleEnabled = 'document.querySelector(\'[data-testid="mcp-local-actions-toggle"]\')';
+  await waitFor(`(() => {
+    const box = ${toggleEnabled};
+    if (!box || box.checked || box.disabled) return false;
+    box.click();
+    return ${activate('巡检')};
+  })()`, 'leave access in the same renderer turn as authorizing');
+  await waitFor(activate('仓库'), 'switch to repositories');
+  await waitFor(activate('审片'), 'switch to inbox');
+  await waitFor(activate('接入'), 'return to access after page churn');
+  await waitFor(activate('边界与数据'), 'return to boundary after page churn');
+  await waitFor(toggleEnabled + '?.checked === true', 'grant survives leaving settings');
+  const fixtureCli = id => ({ id, name: id, kind: 'cli', command: 'synthetic-no-network', model: id, args: [] });
+  writeFileSync(damagedModelFile(dir), JSON.stringify({ activeId: 'engine-a', providers: [fixtureCli('engine-a'), fixtureCli('engine-b')] }));
+  const selected = await webContents.executeJavaScript('window.workbenchAPI.setActiveModel("engine-b").then(next => next.activeId)');
+  assert.equal(selected, 'engine-b');
+  await waitFor(accessText + '.includes("engine-b")', 'default engine change reaches the boundary page');
+  await waitForDisk(() => readJsonFile(diagnosticsFile).models.activeId === 'engine-b' &&
+    readJsonFile(join(dir,'beta-settings.json')).mcpAuthorizationByAccount?.['101'] === true, 'engine and bound authorization persisted');
+
+  const hasBoundGrant = () => readJsonFile(join(dir,'beta-settings.json')).mcpAuthorizationByAccount?.['101'] === true;
+  const verifiedBox = 'document.querySelector(\'[data-testid="mcp-local-actions-toggle"]\')';
+  writeFileSync(stateFile(dir), 'offline');
+  await waitFor(`(() => {
+    const box = ${verifiedBox};
+    const panel = document.querySelector('[data-testid="mcp-local-actions-panel"]');
+    return Boolean(box?.disabled && !box.checked && panel?.textContent.includes('正在确认'));
+  })()`, 'verified account becomes unconfirmed when the background CLI identity read fails');
+  await waitForDisk(() => {
+    const snapshot = readJsonFile(diagnosticsFile);
+    return snapshot.account.bound === false && snapshot.account.accountId === null && snapshot.account.stopped === false &&
+      snapshot.mcpLocalActionsEnabled === false;
+  }, 'offline CLI suspension recorded without falsely reporting account switch');
+  assert.equal(hasBoundGrant(), true, 'CLI outage does not revoke the stored grant');
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(`(() => { const box = ${verifiedBox}; return Boolean(box?.checked && !box.disabled); })()`,
+    'same account resumes grant after real CLI re-verification');
+  await waitForDisk(() => readJsonFile(diagnosticsFile).account.accountId === '101' &&
+    readJsonFile(diagnosticsFile).mcpLocalActionsEnabled === true, 'same-account grant active again');
   writeFileSync(stateFile(dir), 'slow-owned');
   await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
   await sleep(220);
@@ -870,4 +919,48 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);
   console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3.6 parts catalog state retention, P-004 bottom/tag layout, P-005/P-006 reject+avoid note preservation and adoption cleanup, P-007 history view with feedback notes, MCP local-actions toggle and 12-tool self-check verified; M4 policy text, AiEngineBar, expanded job brief and runtime diagnostics stop clearing verified');
+}
+
+export async function runAccessRestartSmoke(mainWindow, dir, account) {
+  const { webContents } = mainWindow;
+  const check = async (js, description) => {
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      if (!webContents.isLoadingMainFrame() && await webContents.executeJavaScript(js)) return;
+      await sleep(75);
+    }
+    throw new Error('Access restart: ' + description);
+  };
+  await check(activate('接入'), 'open access');
+  await check(activate('边界与数据'), 'open permissions');
+  await check(`(() => {
+    const panel = document.querySelector('[data-testid="access-boundaries"]');
+    const box = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    return Boolean(panel?.textContent.includes('账号 ${account}'))
+      && panel.textContent.includes('独立登录') && panel.textContent.includes('engine-b')
+      && box?.checked === ${account === '101'} && !box.disabled;
+  })()`, 'grant, account, independent website and default engine after actual restart');
+  const diagnosticsPath = join(dir, 'runtime-diagnostics.json');
+  const accountData = JSON.parse(readFileSync(diagnosticsPath, 'utf8'));
+  assert.equal(accountData.account.accountId, account);
+  assert.equal(accountData.mcpLocalActionsEnabled, account === '101');
+
+  const settingsPath = join(dir, 'beta-settings.json');
+  const readSettings = () => JSON.parse(readFileSync(settingsPath, 'utf8'));
+  const readDiagnostics = () => JSON.parse(readFileSync(diagnosticsPath, 'utf8'));
+  assert.equal(readSettings().mcpAuthorizationByAccount['101'], true);
+  const toggle = `document.querySelector('[data-testid="mcp-local-actions-toggle"]')`;
+  if (account === '202') {
+    await check(`(() => { const box = ${toggle}; if (!box || box.disabled || box.checked) return false; box.click(); return true; })()`, 'grant B independently');
+    await check(`(() => { const box = ${toggle}; return Boolean(box?.checked && !box.disabled); })()`, 'grant B confirmed');
+    assert.deepEqual(readSettings().mcpAuthorizationByAccount, { '101': true, '202': true });
+    assert.equal(readDiagnostics().account.accountId, '202');
+    assert.equal(readDiagnostics().mcpLocalActionsEnabled, true);
+  }
+  await check(`(() => { const box = ${toggle}; if (!box || box.disabled || !box.checked) return false; box.click(); return true; })()`, 'revoke only the current account');
+  await check(`(() => { const box = ${toggle}; return Boolean(box && !box.checked && !box.disabled); })()`, 'revoke visible after confirmation');
+  assert.equal(readSettings().mcpAuthorizationByAccount[account], false);
+  assert.equal(readDiagnostics().mcpLocalActionsEnabled, false);
+  if (account === '202') assert.equal(readSettings().mcpAuthorizationByAccount['101'], true, 'B revoke does not erase A');
+  console.log('BETA_ACCESS_RESTART_PASSED:' + account);
 }

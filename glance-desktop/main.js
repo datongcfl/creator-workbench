@@ -19,18 +19,19 @@ const { huntPartsWithMemory } = require('./parts-advisor');
 const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
 const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
-const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./bridge-startup');
+const { BRIDGE_BASE, isAccountStoppedMessage, isAccountVerificationMessage, waitForBridgeReady } = require('./bridge-startup');
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
 const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
 const {
   AiTraceStore, redactSensitiveText, toTraceSummary, writeRuntimeDiagnostics,
-  emptyPolicy, emptyMemorySummary, TASK_TYPES, TRACE_STATUSES,
+  emptyPolicy, emptyMemorySummary, TASK_TYPES, TRACE_STATUSES, readRuntimeDiagnostics,
 } = require('./ai-trace');
 const APP_VERSION = app.getVersion();
 const { launchVSCode, isSafeLocalDirectory } = require('./local-launch');
 const { isGitHubUrl, isOAuthPopupUrl, isSafeExternalUrl, resolveNavigationAction } = require('./url-policy');
-const { readBetaSettings, readBetaLocalActions, saveBetaSettings } = require('./beta-settings');
+const { readBetaSettings, readBoundMcpAuthorization, saveBoundMcpAuthorization, saveBetaSettings } = require('./beta-settings');
+const { effectiveMcpAuthorization } = require('./access-boundary');
 const { createDebouncedTask } = require('./debounced-task');
 const { createPatrolScheduler } = require('./patrol-scheduler');
 const {
@@ -46,6 +47,8 @@ const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
 let currentOwner = '';
 let currentAccountId = null;
+let accountVerified = false;
+let verificationEpoch = 0;
 let accountStopped = false;
 let repoMetaReadyAccountId = null;
 let legacyRecoveryPreview = null;
@@ -210,10 +213,15 @@ async function ensureBridgeService() {
   child.on('error', () => {}); // Startup listener reports errors; absorb late errors during cleanup.
   let bridgeReady = false;
   let stopQueued = false;
+  let verificationQueued = null;
   child.on('message', (message) => {
-    if (!isAccountStoppedMessage(message, BRIDGE_SESSION_TOKEN)) return;
-    if (bridgeReady) stopForAccountChange();
-    else stopQueued = true;
+    if (isAccountStoppedMessage(message, BRIDGE_SESSION_TOKEN)) {
+      if (bridgeReady) stopForAccountChange();
+      else stopQueued = true;
+    } else if (isAccountVerificationMessage(message, BRIDGE_SESSION_TOKEN)) {
+      if (bridgeReady) applyAccountVerification(message);
+      else verificationQueued = message;
+    }
   });
   try {
     await waitForBridgeReady(child, BRIDGE_SESSION_TOKEN);
@@ -227,6 +235,7 @@ async function ensureBridgeService() {
     child.stderr.resume();
   }
   if (stopQueued) stopForAccountChange();
+  else if (verificationQueued) applyAccountVerification(verificationQueued);
   child.once('exit', () => {
     if (!quitting) {
       if (betaSmokeDir) { console.error('BETA_SMOKE_FAILED: synthetic bridge exited'); app.exit(1); }
@@ -248,9 +257,31 @@ function updateBridgeOwner(owner) {
   }
 }
 
+function applyAccountVerification({ verified, accountId, owner }) {
+  if (accountStopped || quitting) return;
+  verificationEpoch++;
+  if (verified && currentAccountId && currentAccountId !== accountId) {
+    stopForAccountChange();
+    return;
+  }
+  if (verified && currentAccountId !== accountId) {
+    currentAccountId = accountId;
+    partsSearchCache.clear();
+    if (cachedRepos.accountId !== accountId) cachedRepos = { accountId: null, byKey: new Map() };
+  }
+  const changed = accountVerified !== verified || (verified && currentOwner !== owner);
+  accountVerified = verified;
+  if (verified && currentOwner !== owner) updateBridgeOwner(owner);
+  else if (changed) {
+    refreshRuntimeDiagnostics();
+    pushState();
+  }
+}
+
 function stopForAccountChange() {
   if (accountStopped) return;
   accountStopped = true;
+  accountVerified = false;
   repoMetaReadyAccountId = null;
   legacyRecoveryPreview = null;
   currentOwner = '';
@@ -292,7 +323,7 @@ function addRecentRuntimeError(source, message) {
 function buildRuntimeDiagnostics(overrides = {}) {
   const userDataDir = app.getPath('userData');
   const stopped = Boolean(accountStopped);
-  const accountId = stopped ? null : currentAccountId;
+  const accountId = stopped || !accountVerified ? null : currentAccountId;
   const bound = Boolean(accountId && !stopped);
   let models = {
     activeId: null,
@@ -378,7 +409,7 @@ function buildRuntimeDiagnostics(overrides = {}) {
 
   let mcpLocalActionsEnabled = false;
   try {
-    mcpLocalActionsEnabled = readBetaLocalActions(userDataDir);
+    mcpLocalActionsEnabled = readBoundMcpAuthorization(userDataDir, accountId);
   } catch (err) {
     errors.push({
       at: new Date().toISOString(),
@@ -389,6 +420,7 @@ function buildRuntimeDiagnostics(overrides = {}) {
 
   return {
     appVersion: APP_VERSION,
+    appPid: process.pid,
     appRunning: overrides.appRunning !== undefined ? overrides.appRunning : !quitting,
     policy: { ...emptyPolicy(), ...beta },
     mcpLocalActionsEnabled: stopped ? false : mcpLocalActionsEnabled,
@@ -675,18 +707,24 @@ async function bridgeJson(pathname, method = 'GET', body = undefined, options = 
   return json;
 }
 async function checkedAccountId() {
-  const session = await bridgeJson('/api/whoami');
-  const id = canonicalId(session?.accountId);
-  if (accountStopped || !id) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
-  updateBridgeOwner(session.owner);
-  const changed = currentAccountId !== id;
-  currentAccountId = id;
-  if (changed) {
-    partsSearchCache.clear();
-    if (cachedRepos.accountId !== id) cachedRepos = { accountId: null, byKey: new Map() };
+  const epoch = verificationEpoch;
+  try {
+    const session = await bridgeJson('/api/whoami');
+    const id = canonicalId(session?.accountId);
+    const owner = typeof session?.owner === 'string' && /^[A-Za-z0-9-]+$/.test(session.owner) ? session.owner : null;
+    if (accountStopped || !id || !owner) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
+    if (currentAccountId && currentAccountId !== id) {
+      stopForAccountChange();
+      throw new Error('GH_ACCOUNT_CHANGED|GitHub CLI 账号已变更，已停止同步');
+    }
+    // Do not let a delayed HTTP reply override a newer bridge verification result.
+    if (epoch === verificationEpoch) applyAccountVerification({ verified: true, accountId: id, owner });
+    if (!accountVerified) throw new Error('正在确认 GitHub CLI 账号，请重试同步');
+    return id;
+  } catch (error) {
+    if (epoch === verificationEpoch) applyAccountVerification({ verified: false });
+    throw error;
   }
-  if (changed || !accountStopped) refreshRuntimeDiagnostics();
-  return id;
 }
 
 async function readLegacyRecoveryInputs() {
@@ -734,6 +772,7 @@ function layoutViews() {
   }
 }
 
+let accessEpoch = 0;
 function pushState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const wc = githubView && !githubView.webContents.isDestroyed() ? githubView.webContents : null;
@@ -752,6 +791,8 @@ function pushState() {
     sortBy: prefs.sortBy,
     overviewCols: prefs.overviewCols,
     owner: currentOwner,
+    accountId: accountStopped || !accountVerified ? null : currentAccountId,
+    accessEpoch,
     accountNotice: accountStopped ? firstRunNotice('GH_ACCOUNT_CHANGED') : null,
     prefsReadError,
     githubHome,
@@ -957,7 +998,7 @@ function registerIpc() {
     const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all'));
     if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
     cacheAccountRepos(accountId, reposPayload.items);
-    refreshReposIndex(accountId, reposPayload.items);
+    if (!reposPayload.stale && !reposPayload.partial && !reposPayload.truncated) refreshReposIndex(accountId, reposPayload.items);
     const repo = reposPayload.items.find((item) => `repo:${item.id}` === repoKey);
     if (!repo) throw new Error('目标仓库不属于当前账号');
     return repo;
@@ -1153,10 +1194,10 @@ function registerIpc() {
     const dashboardRepos = data.repos?.items;
     if (!accountStopped && Array.isArray(dashboardRepos)) {
       try {
-        const accountId = currentAccountId || await checkedAccountId();
+        const accountId = accountVerified && currentAccountId ? currentAccountId : await checkedAccountId();
         if (!accountStopped && accountId) {
           cacheAccountRepos(accountId, dashboardRepos);
-          refreshReposIndex(accountId, dashboardRepos);
+          if (!data.repos?.stale && !data.repos?.partial && !data.repos?.truncated) refreshReposIndex(accountId, dashboardRepos);
         }
       } catch {
         // Identity verification failures surface through the regular bridge error path.
@@ -1498,6 +1539,7 @@ function registerIpc() {
     }
   });
 
+  let accessRevision = 0;
   const currentBetaConfig = () => {
     const config = agentEngine.getPublicModelConfig();
     let betaSettings = null;
@@ -1507,13 +1549,35 @@ function registerIpc() {
     } catch (err) {
       betaError = err?.message || '本地巡检设置读取失败，原文件未改动';
     }
+    const dir = app.getPath('userData');
+    const accountId = accountStopped || !accountVerified ? null : currentAccountId;
+    let mcpAuthorizationStatus = accountStopped ? 'stopped' : accountId ? 'off' : 'pending';
+    if (accountId) {
+      try {
+        const diskGrant = readBoundMcpAuthorization(dir, accountId);
+        const diagnostics = readRuntimeDiagnostics(dir);
+        const liveGrant = diagnostics?.appPid === process.pid && diagnostics?.account?.accountId === accountId &&
+          effectiveMcpAuthorization(dir, diagnostics, beta);
+        mcpAuthorizationStatus = liveGrant ? 'authorized' : diskGrant ? 'unavailable' : 'off';
+      } catch {
+        mcpAuthorizationStatus = 'unavailable';
+      }
+    }
     return {
       ...config,
+      accessRevision: ++accessRevision,
+      cliAccountId: accountId,
+      cliOwner: accountId ? currentOwner : null,
+      mcpAuthorizationStatus,
       autoPatrolHours: betaSettings ? betaSettings.autoPatrolHours : config.autoPatrolHours,
-      mcpLocalActionsEnabled: betaSettings ? betaSettings.mcpLocalActionsEnabled === true : false,
+      mcpLocalActionsEnabled: mcpAuthorizationStatus === 'authorized',
       ...(beta.allowModels ? {} : { providers: [], activeId: null }),
       readError: [config.readError, betaError].filter(Boolean).join('；') || null,
     };
+  };
+  const publishAccessChange = () => {
+    accessEpoch++;
+    pushState();
   };
   handle('workbench:get-model-config', currentBetaConfig);
 
@@ -1521,6 +1585,7 @@ function registerIpc() {
     try {
       agentEngine.saveModelProvider(provider);
       refreshRuntimeDiagnostics();
+      publishAccessChange();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1531,6 +1596,7 @@ function registerIpc() {
     try {
       agentEngine.deleteModelProvider(id);
       refreshRuntimeDiagnostics();
+      publishAccessChange();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1541,6 +1607,7 @@ function registerIpc() {
     try {
       agentEngine.setActiveModel(id);
       refreshRuntimeDiagnostics();
+      publishAccessChange();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1579,18 +1646,18 @@ function registerIpc() {
     }
   });
 
-  handle('workbench:update-agent-settings', (_ev, patch) => {
+  handle('workbench:update-agent-settings', async (_ev, patch) => {
     const next = betaSchedulePatch(patch);
-    const betaPatch = {};
-    if (Object.hasOwn(next, 'autoPatrolHours')) betaPatch.autoPatrolHours = next.autoPatrolHours;
-    if (Object.hasOwn(next, 'mcpLocalActionsEnabled')) betaPatch.mcpLocalActionsEnabled = next.mcpLocalActionsEnabled;
-    if (Object.keys(betaPatch).length) {
-      saveBetaSettings(app.getPath('userData'), betaPatch);
+    const dir = app.getPath('userData');
+    if (Object.hasOwn(next, 'mcpLocalActionsEnabled')) {
+      const accountId = await checkedAccountId();
+      if (accountStopped || quitting || !accountVerified || currentAccountId !== accountId) throw accountChangedError();
+      saveBoundMcpAuthorization(dir, accountId, next.mcpLocalActionsEnabled);
     }
-    if (Object.hasOwn(next, 'dailyLimit')) {
-      agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
-    }
+    if (Object.hasOwn(next, 'autoPatrolHours')) saveBetaSettings(dir, { autoPatrolHours: next.autoPatrolHours });
+    if (Object.hasOwn(next, 'dailyLimit')) agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
     refreshRuntimeDiagnostics();
+    publishAccessChange();
     return currentBetaConfig();
   });
 
@@ -1676,7 +1743,7 @@ function registerIpc() {
       const reposPayload = validateBridgePayload('repos', rawRepos);
       if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
       cacheAccountRepos(accountId, reposPayload.items);
-      refreshReposIndex(accountId, reposPayload.items);
+      if (!reposPayload.stale && !reposPayload.partial && !reposPayload.truncated) refreshReposIndex(accountId, reposPayload.items);
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
       const memory = readAccountMemory(userDataDir, accountId);
       const policies = memory.policies.byRepo;
@@ -1908,8 +1975,10 @@ app.whenReady().then(async () => {
 
   if (betaSmokeDir) {
     try {
-      const { runBetaSmoke } = await import('./scripts/smoke-beta-driver.mjs');
-      await runBetaSmoke(mainWindow, betaSmokeDir);
+      const { runBetaSmoke, runAccessRestartSmoke } = await import('./scripts/smoke-beta-driver.mjs');
+      const restartAccount = process.env.WORKBENCH_BETA_ACCESS_RESTART;
+      if (restartAccount === '101' || restartAccount === '202') await runAccessRestartSmoke(mainWindow, betaSmokeDir, restartAccount);
+      else await runBetaSmoke(mainWindow, betaSmokeDir);
       app.quit();
     } catch (err) {
       console.error('BETA_SMOKE_FAILED:', err.message);

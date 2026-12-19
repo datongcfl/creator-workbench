@@ -93,7 +93,10 @@ export const App: React.FC = () => {
   const [repoMetaError, setRepoMetaError] = useState<string | null>(null);
   const [inboxCount, setInboxCount] = useState<number | null>(null);
   const [inboxError, setInboxError] = useState<string | null>(null);
-  const [modelConfig, setModelConfig] = useState<ModelConfigPublic | null>(null);
+  const [modelConfig, applyModelConfig] = useState<ModelConfigPublic | null>(null);
+  const [mcpSaving, setMcpSaving] = useState(false);
+  const mcpSaveInFlight = useRef(false);
+  const accessStateKey = useRef('');
   const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, latestTrace: null });
   const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
   const [focusToken, setFocusToken] = useState(0);
@@ -140,6 +143,38 @@ export const App: React.FC = () => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const setModelConfig = useCallback((next: ModelConfigPublic) => {
+    if (accountStopped.current) return;
+    applyModelConfig(current => (current?.accessRevision ?? 0) > (next.accessRevision ?? 0) ? current : next);
+  }, []);
+
+  const refreshModelConfig = useCallback(async () => {
+    const next = await window.workbenchAPI.getModelConfig();
+    setModelConfig(next);
+  }, [setModelConfig]);
+
+  const handleMcpAuthorization = useCallback(async (enabled: boolean) => {
+    if (accountStopped.current || mcpSaveInFlight.current) return;
+    mcpSaveInFlight.current = true;
+    setMcpSaving(true);
+    try {
+      const next = await window.workbenchAPI.updateAgentSettings({ mcpLocalActionsEnabled: enabled });
+      setModelConfig(next);
+      if (next.mcpAuthorizationStatus === (enabled ? 'authorized' : 'off')) {
+        showToast(enabled ? '已开启 MCP 受控本地动作' : '已关闭 MCP 受控本地动作，当前恢复纯只读模式');
+      } else {
+        showToast('未能确认 MCP 授权状态，请核对账号与本地设置。', 'error');
+      }
+    } catch (err) {
+      void refreshModelConfig().catch(() => {});
+      const raw = err instanceof Error ? err.message : 'MCP 本地动作授权保存失败';
+      showToast(raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').replace(/^[A-Z][A-Z0-9_]+\|/, ''), 'error');
+    } finally {
+      mcpSaveInFlight.current = false;
+      setMcpSaving(false);
+    }
+  }, [refreshModelConfig, setModelConfig, showToast]);
+
   const stopForAccountChange = useCallback((notice: FirstRunNotice) => {
     if (accountStopped.current) return;
     accountStopped.current = true;
@@ -149,6 +184,7 @@ export const App: React.FC = () => {
     setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setInboxCount(null); setInboxError(null); setSearchQuery(''); setToasts([]);
     setLeftSection('repos'); setAppearanceOpen(false); setSourceStates(unavailableSources);
     setAiActivity({ activeRun: null, latestTrace: null });
+    applyModelConfig(null);
     setPartsPaneState({ targetRepoKey: '', query: '', result: null });
     setDataError(notice.title); setConnectionNotice(notice); setRefreshingData(false);
   }, []);
@@ -225,7 +261,7 @@ export const App: React.FC = () => {
       if (data.stale || data.partial || data.truncated) setDataError(data.staleError || data.partialError || data.truncationWarning || '仓库列表不完整');
     });
     fetchBridgeData(false);
-    window.workbenchAPI.getModelConfig().then(setModelConfig).catch(() => {
+    refreshModelConfig().catch(() => {
       showToast('本地巡检设置无法读取；原文件未改动。', 'error');
     });
 
@@ -251,6 +287,11 @@ export const App: React.FC = () => {
     const unsubState = window.workbenchAPI.onState((next) => {
       setWbState(next);
       if (next.accountNotice) stopForAccountChange(next.accountNotice);
+      const key = `${next.accountId || ''}:${next.accessEpoch ?? 0}`;
+      if (!accountStopped.current && key !== accessStateKey.current) {
+        accessStateKey.current = key;
+        void refreshModelConfig().catch(() => {});
+      }
       if (next.prefsReadError && next.prefsReadError !== warnedPrefs.current) showToast(next.prefsReadError, 'error');
       warnedPrefs.current = next.prefsReadError || null;
       if (next.backgroundError && next.backgroundError !== warnedBackground.current) showToast(next.backgroundError, 'error');
@@ -268,7 +309,10 @@ export const App: React.FC = () => {
     const unsubAppearance = window.workbenchAPI.onToggleAppearance(() => {
       setAppearanceOpen((prev) => !prev);
     });
-    const handleWindowFocus = () => setFocusToken((prev) => prev + 1);
+    const handleWindowFocus = () => {
+      setFocusToken((prev) => prev + 1);
+      if (!accountStopped.current) void refreshModelConfig().catch(() => {});
+    };
     window.addEventListener('focus', handleWindowFocus);
     window.workbenchAPI.requestState();
 
@@ -280,7 +324,7 @@ export const App: React.FC = () => {
       unsubSearch();
       unsubAppearance();
     };
-  }, [fetchBridgeData, showToast, stopForAccountChange]);
+  }, [fetchBridgeData, refreshModelConfig, setModelConfig, showToast, stopForAccountChange]);
 
   const loadRepoMeta = useCallback(async (retry = false) => {
     const phase = repoMetaPhaseRef.current;
@@ -373,7 +417,7 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : '配置保存失败，原文件未改动', 'error');
     }
-  }, [showToast]);
+  }, [showToast, setModelConfig]);
 
   const handleSplitterDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setIsDragging(true);
@@ -466,6 +510,8 @@ export const App: React.FC = () => {
         config={modelConfig}
         onConfigChange={setModelConfig}
         onNotify={showToast}
+        mcpSaving={mcpSaving}
+        onMcpAuthorization={handleMcpAuthorization}
         boundaryContent={<LegacyRepoRecovery onConfirm={handleConfirmLegacy} />}
       />
     );

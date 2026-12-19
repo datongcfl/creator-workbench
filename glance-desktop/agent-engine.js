@@ -398,7 +398,7 @@ class AgentEngine {
     try { usage = this.readUsage(); }
     catch (err) { usage = { calls: 0, lastPatrolAt: null }; usageError = err.message; }
     return {
-      activeId: beta.allowModels ? cfg.activeId : null,
+      activeId: beta.allowModels ? this.selectActiveProvider(cfg)?.id || null : null,
       dailyLimit: cfg.dailyLimit,
       autoPatrolHours: cfg.autoPatrolHours,
       callsToday: usage.calls,
@@ -498,10 +498,9 @@ class AgentEngine {
 
   setActiveModel(id) {
     const cfg = this.readModelsConfig();
-    if (cfg.providers.some((p) => p.id === id)) {
-      cfg.activeId = id;
-      this.writeModelsConfig(cfg);
-    }
+    if (!cfg.providers.some((p) => p.id === id)) throw new Error('指定的 AI 引擎不存在，请刷新接入列表后重试');
+    cfg.activeId = id;
+    this.writeModelsConfig(cfg);
     return this.getPublicModelConfig();
   }
 
@@ -517,10 +516,12 @@ class AgentEngine {
     return this.getPublicModelConfig();
   }
 
-  getActiveProvider() {
-    const cfg = this.readModelsConfig();
-    if (!cfg.activeId) return cfg.providers[0] || null;
+  selectActiveProvider(cfg) {
     return cfg.providers.find((p) => p.id === cfg.activeId) || cfg.providers[0] || null;
+  }
+
+  getActiveProvider() {
+    return this.selectActiveProvider(this.readModelsConfig());
   }
 
   getProviderById(id) {

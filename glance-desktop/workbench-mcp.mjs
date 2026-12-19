@@ -16,8 +16,10 @@ const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
 const { readJson, renameWithRetry } = require('./guarded-json.js');
 const { readAccountRepoMeta } = require('./account-repo-meta.js');
+const { effectiveMcpAuthorization } = require('./access-boundary.js');
 const {
   readMemoryFile,
+  indexedRepoPrivacy,
   writeMemoryFile,
   readAccountMemory,
   savePartCatalogItem,
@@ -149,7 +151,7 @@ function requireLocalActionAuth() {
       !ACCOUNT_ID_RE.test(diagnostics.account.accountId)) {
     throw new Error(BOUND_ACCOUNT_ERROR);
   }
-  if (diagnostics.mcpLocalActionsEnabled !== true) {
+  if (!effectiveMcpAuthorization(USER_DATA_DIR, diagnostics, policy)) {
     throw new Error(LOCAL_ACTION_DISABLED_ERROR);
   }
   return diagnostics.account.accountId;
@@ -577,6 +579,9 @@ async function executeSearchParts(input) {
 
 async function executeLocalAction(name, input) {
   const accountId = requireLocalActionAuth();
+  const isCancelled = () => {
+    try { return requireLocalActionAuth() !== accountId; } catch { return true; }
+  };
   return withLocalActionAudit(accountId, name, input, async () => {
     if (name === 'workbench_save_part_catalog_item') {
       if (Object.hasOwn(input, 'deleteFullName')) {
@@ -677,6 +682,7 @@ async function executeLocalAction(name, input) {
           provider: null,
           getProviderById: null,
           generatedBy,
+          isCancelled,
         });
       } else {
         const rationale = input.rationale == null ? '' : input.rationale;
@@ -694,6 +700,7 @@ async function executeLocalAction(name, input) {
           proposedSteps: input.proposedSteps,
           preferredProviderId: policyByRepo?.preferredProviderId || null,
           generatedBy,
+          isCancelled,
         });
       }
       return {
@@ -747,7 +754,7 @@ async function executeTool(name, args = {}) {
 
   if (name === 'workbench_get_diagnostics') {
     const snapshot = readDiagnosticsSnapshot();
-    const localEnabled = snapshot.diagnostics.mcpLocalActionsEnabled === true;
+    const localEnabled = snapshot.status === 'ok' && effectiveMcpAuthorization(USER_DATA_DIR, snapshot.diagnostics, policy);
     return {
       ...snapshot.diagnostics,
       appRunning: snapshot.status === 'ok' ? snapshot.diagnostics.appRunning : false,
@@ -907,7 +914,7 @@ async function executeTool(name, args = {}) {
             id: indexed.id,
             name: indexed.name,
             language: indexed.language,
-            isPrivate: indexed.isPrivate,
+            isPrivate: indexedRepoPrivacy(index, indexed),
             description: indexed.description,
           } : {}),
           ...(byRepo[repoKey] || {}),

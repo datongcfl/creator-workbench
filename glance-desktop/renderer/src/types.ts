@@ -96,6 +96,8 @@ export type LegacyRepoPreview = {
 };
 
 export interface WorkbenchState extends UiPrefs {
+  accountId?: string | null;
+  accessEpoch?: number;
   mode: ViewMode;
   splitWidth: number;
   owner: string;
@@ -521,6 +523,10 @@ export interface McpConfigPublic {
 }
 
 export interface ModelConfigPublic {
+  accessRevision?: number;
+  cliAccountId?: string | null;
+  cliOwner?: string | null;
+  mcpAuthorizationStatus?: 'pending' | 'off' | 'authorized' | 'unavailable' | 'stopped';
   activeId: string | null;
   dailyLimit: number;
   autoPatrolHours: number;

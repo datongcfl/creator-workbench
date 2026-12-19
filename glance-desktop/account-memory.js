@@ -5,6 +5,7 @@ const { isGitHubUrl } = require('./url-policy');
 
 const ACCOUNT_MEMORY_ROOT = 'workbench-memory-accounts';
 const MEMORY_VERSION = 1;
+const REPOS_INDEX_VERSION = 2;
 const REPO_KEY_RE = /^repo:[1-9][0-9]*$/;
 const SCOPES = Object.freeze(['deps', 'bugfix', 'feature', 'hygiene']);
 const CADENCES = Object.freeze([0, 7, 14, 30]);
@@ -195,14 +196,14 @@ function validRepoIndexItem(value) {
     idOk &&
     isText(value.name, 160, 1) &&
     isText(value.language, 60) &&
-    typeof value.isPrivate === 'boolean' &&
+    (value.isPrivate === null || typeof value.isPrivate === 'boolean') &&
     isText(value.description, 500);
 }
 
 function validReposIndex(value) {
   return isRecord(value) &&
     hasOnlyKeys(value, ['version', 'updatedAt', 'items']) &&
-    value.version === MEMORY_VERSION &&
+    [MEMORY_VERSION, REPOS_INDEX_VERSION].includes(value.version) &&
     isIso(value.updatedAt) &&
     Array.isArray(value.items) && value.items.length <= MAX_REPOS_INDEX &&
     value.items.every(validRepoIndexItem) &&
@@ -300,7 +301,7 @@ const FILES = Object.freeze({
   },
   reposIndex: {
     file: 'repos-index.json',
-    fallback: () => ({ version: MEMORY_VERSION, updatedAt: new Date(0).toISOString(), items: [] }),
+    fallback: () => ({ version: REPOS_INDEX_VERSION, updatedAt: new Date(0).toISOString(), items: [] }),
     valid: validReposIndex,
   },
 });
@@ -361,7 +362,8 @@ function writeReposIndex(userDataDir, accountId, repos) {
       id,
       name,
       language: typeof raw.language === 'string' ? raw.language.trim().slice(0, 60) : '',
-      isPrivate: raw.private === true,
+      isPrivate: raw.isPrivate === true || raw.private === true || raw.visibility === 'private' || raw.visibility === 'internal'
+        ? true : raw.isPrivate === false || raw.private === false || raw.visibility === 'public' ? false : null,
       description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 500) : '',
     };
     if (!validRepoIndexItem(item)) continue;
@@ -369,9 +371,14 @@ function writeReposIndex(userDataDir, accountId, repos) {
     items.push(item);
     if (items.length >= MAX_REPOS_INDEX) break;
   }
-  const envelope = { version: MEMORY_VERSION, updatedAt: new Date().toISOString(), items };
+  const envelope = { version: REPOS_INDEX_VERSION, updatedAt: new Date().toISOString(), items };
   writeMemoryFile(userDataDir, accountId, 'reposIndex', envelope);
   return envelope;
+}
+
+function indexedRepoPrivacy(index, item) {
+  // v1 indexed normalized repos as public by default; wait for a fresh rebuild.
+  return index.version === REPOS_INDEX_VERSION ? item.isPrivate : null;
 }
 
 function projectMaintenanceJobs(list) {
@@ -717,6 +724,7 @@ module.exports = {
   writeMemoryFile,
   readAccountMemory,
   writeReposIndex,
+  indexedRepoPrivacy,
   publicWorkspaceSnapshot,
   projectMaintenanceJobs,
   normalizePolicy,

@@ -22,30 +22,35 @@ try {
   writeFileSync(scopedMetaFile(dir), damagedScopedMeta);
   const env = { ...process.env, WORKBENCH_BETA_SMOKE_DIR: dir };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OWNER', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'WORKBENCH_SESSION_TOKEN', 'WORKBENCH_WRITE_TOKEN']) delete env[key];
-  const child = spawn(electron, [project, '--beta-smoke', ...(linuxHeadless ? ['--ozone-platform=headless'] : [])], { env, stdio: ['ignore', 'pipe', 'inherit'] });
-  let tail = '';
-  let passed = false;
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', chunk => {
-    process.stdout.write(chunk);
-    const text = tail + chunk;
-    passed ||= text.includes('BETA_SMOKE_PASSED:');
-    tail = text.slice(-64);
-  });
-  const timer = setTimeout(() => {
-    console.error('BETA_SMOKE_TIMEOUT');
-    child.kill();
-  }, 55_000);
-  try {
-    const code = await new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('close', resolve);
+
+  delete env.WORKBENCH_BETA_ACCESS_RESTART;
+  async function launch(stage, marker) {
+    const child = spawn(electron, [project, '--beta-smoke', ...(linuxHeadless ? ['--ozone-platform=headless'] : [])], {
+      env: { ...env, ...(stage ? { WORKBENCH_BETA_ACCESS_RESTART: stage } : {}) }, stdio: ['ignore', 'pipe', 'inherit'],
     });
-    if (!passed) console.error('BETA_SMOKE_INCOMPLETE: no successful completion marker');
-    process.exitCode = code === 0 && passed ? 0 : 1;
-  } finally {
-    clearTimeout(timer);
+    let tail = '';
+    let passed = false;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      process.stdout.write(chunk);
+      const text = tail + chunk;
+      passed ||= text.includes(marker);
+      tail = text.slice(-64);
+    });
+    const timer = setTimeout(() => { console.error('BETA_SMOKE_TIMEOUT'); child.kill(); }, 55_000);
+    try {
+      const code = await new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      if (code !== 0 || !passed) throw new Error('BETA_SMOKE_INCOMPLETE: ' + marker);
+    } finally { clearTimeout(timer); }
   }
+  await launch(null, 'BETA_SMOKE_PASSED:');
+  writeFileSync(stateFile(dir), 'switched');
+  await launch('202', 'BETA_ACCESS_RESTART_PASSED:202');
+  writeFileSync(stateFile(dir), 'populated');
+  await launch('101', 'BETA_ACCESS_RESTART_PASSED:101');
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 });
 }

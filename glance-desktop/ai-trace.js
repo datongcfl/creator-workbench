@@ -307,13 +307,14 @@ function validDiagnostics(value) {
   if (!isRecord(value)) return false;
   if (!hasOnlyKeys(value, [
     'version', 'updatedAt', 'appVersion', 'appRunning', 'policy', 'account',
-    'models', 'memorySummary', 'recentErrors', 'mcpLocalActionsEnabled',
+    'models', 'memorySummary', 'recentErrors', 'mcpLocalActionsEnabled', 'appPid',
   ])) return false;
   if (Object.hasOwn(value, 'mcpLocalActionsEnabled') && typeof value.mcpLocalActionsEnabled !== 'boolean') return false;
   if (value.version !== DIAGNOSTICS_VERSION) return false;
   if (typeof value.updatedAt !== 'string' || Number.isNaN(Date.parse(value.updatedAt))) return false;
   if (typeof value.appVersion !== 'string' || !value.appVersion || value.appVersion.length > 80) return false;
   if (typeof value.appRunning !== 'boolean') return false;
+  if (Object.hasOwn(value, 'appPid') && (!Number.isSafeInteger(value.appPid) || value.appPid < 1)) return false;
   if (!isRecord(value.policy) || !hasOnlyKeys(value.policy, POLICY_KEYS)) return false;
   if (!POLICY_KEYS.every((key) =>
     key === 'allowOutboundLocalMcpActions' && !Object.hasOwn(value.policy, key)
@@ -516,6 +517,7 @@ function writeRuntimeDiagnostics(userDataDir, diagnostics) {
     updatedAt: new Date().toISOString(),
     appVersion: clip(input.appVersion, 80, 'unknown'),
     appRunning: input.appRunning === true,
+    ...(Number.isSafeInteger(input.appPid) && input.appPid > 0 ? { appPid: input.appPid } : {}),
     policy,
     mcpLocalActionsEnabled: input.mcpLocalActionsEnabled === true,
     account,

@@ -533,7 +533,6 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         </div>
 
         <div className="wb-col">
-          <div className="wb-meta wb-scope-notice">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
           {renderSearchAndTabs(false)}
           {renderRepoMetaStatus()}
           {dataError && !sourceNotice && <div role="status">同步告警：{dataError}</div>}
@@ -595,7 +594,6 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
 
   return (
     <aside className="wb-sidebar">
-      <div className="wb-meta wb-scope-notice">左侧仅同步 CLI 账号个人名下的仓库，固定只读。右侧网页独立登录，操作由你本人完成。</div>
       {renderKpiGrid()}
       {renderSearchAndTabs(true)}
       {renderRepoMetaStatus()}

@@ -98,7 +98,7 @@ export function renderPatrolGuardrailsView({
   return (
     <div className="wb-scroll-list">
       <div className="wb-panel-section" style={{ gap: 8 }}>
-        <div className="wb-panel-label">维护红线（越用越懂你的踩坑记录）</div>
+        <div className="wb-panel-label">维护红线</div>
         <div className="wb-editor-row" style={{ alignItems: 'flex-end', flexWrap: 'wrap' }}>
           <select
             className="wb-select"

@@ -20,19 +20,19 @@ interface LastTestResult {
   at: string;
 }
 
-const OUTBOUND_MCP_TOOLS: Array<{ name: string; desc: string }> = [
-  { name: 'workbench_get_diagnostics', desc: '运行态诊断快照：版本、策略、账号绑定、模型与记忆摘要、最近错误' },
-  { name: 'workbench_list_ai_traces', desc: '按当前绑定账号列出 AI 调用轨迹摘要（已脱敏）' },
-  { name: 'workbench_get_ai_trace_detail', desc: '查看单次 AI 调用的输入摘要、系统提示词与原始输出' },
-  { name: 'workbench_list_work_orders', desc: '读取统一维护 / 配件 / 手工工单列表' },
-  { name: 'workbench_get_guardrails_and_rules', desc: '读取维护红线与降噪规则' },
-  { name: 'workbench_list_parts_catalog', desc: '读取个人配件库条目' },
-  { name: 'workbench_list_repos_meta', desc: '读取仓库索引、备注与维护契约（不含登录令牌）' },
-  { name: 'workbench_get_audit_log', desc: '读取当前账号的本地审计日志' },
-  { name: 'workbench_search_parts', desc: '只读检索公开开源配件，并标注个人配件库与本地依赖命中（无需开启本地动作）' },
-  { name: 'workbench_save_part_catalog_item', desc: '受控本地动作：新增/更新个人配件库条目，默认保留并追加原备注（禁止删除）' },
-  { name: 'workbench_create_work_order', desc: '受控本地动作：新建 ready 状态 L0 提案工单（禁止自批终态）' },
-  { name: 'workbench_add_guardrail', desc: '受控本地动作：新增维护红线（禁止删除或停用已有红线）' },
+const OUTBOUND_MCP_TOOLS = [
+  'workbench_get_diagnostics',
+  'workbench_list_ai_traces',
+  'workbench_get_ai_trace_detail',
+  'workbench_list_work_orders',
+  'workbench_get_guardrails_and_rules',
+  'workbench_list_parts_catalog',
+  'workbench_list_repos_meta',
+  'workbench_get_audit_log',
+  'workbench_search_parts',
+  'workbench_save_part_catalog_item',
+  'workbench_create_work_order',
+  'workbench_add_guardrail',
 ];
 
 interface ModelSettingsPaneProps {
@@ -402,9 +402,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       <div className="wb-pane-head">
         <div>
           <Heading level={5} className="wb-section-heading">接入中心</Heading>
-          <span className="wb-meta">
-            云端 API 与本机免 Key CLI（含 Antigravity CLI）统一接入；GitHub 业务保持只读
-          </span>
         </div>
       </div>
 
@@ -430,13 +427,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
 
       {subTab === 'api' && (
         <>
-          <Banner
-            status="info"
-            title="本机隔离存储，绝不上传仓库数据"
-            description="API Key 与本机模型配置保存在系统用户目录；可用时经系统加密后落盘，与 Git 仓库完全隔离。"
-            collapsible={false}
-          />
-
           <Card padding={3} variant="default">
             <div className="wb-repo-card-inner">
               <div className="wb-repo-head">
@@ -482,7 +472,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                         {p.model} · {p.apiKeyMasked}
                       </div>
                       <div className="wb-editor-row">
-                        {!isActive ? (
+                        {!isActive && (
                           <Button
                             label="设为默认"
                             variant="secondary"
@@ -490,8 +480,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                             icon={<Check size={13} />}
                             onClick={() => handleSetActive(p.id, p.name)}
                           />
-                        ) : (
-                          <span className="wb-meta">审片、巡检与维护单将优先调用它</span>
                         )}
                         <div className="wb-card-actions">
                           <Button
@@ -557,7 +545,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       {subTab === 'cli' && (
         <>
           <div className="wb-pane-head">
-            <span className="wb-panel-label">自动探测当前电脑已安装的 AI CLI</span>
+            <span className="wb-panel-label">本机 AI CLI</span>
             <Button
               label="重新扫描"
               variant="secondary"
@@ -585,12 +573,10 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                           </div>
                           <Badge label={c.command} variant="info" />
                         </div>
-                        <div className="wb-repo-desc">{c.desc}</div>
                         <div className="wb-meta" title={c.resolvedPath}>
                           路径：{c.resolvedPath}
                         </div>
                         <div className="wb-editor-row">
-                          <span className="wb-meta">走本机已登录订阅，无需额外 API Key</span>
                           <div className="wb-card-actions">
                             <Button
                               label="测通"
@@ -644,7 +630,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                         命令：{p.command} {p.args.join(' ')}
                       </div>
                       <div className="wb-editor-row">
-                        {!isActive ? (
+                        {!isActive && (
                           <Button
                             label="设为默认"
                             variant="secondary"
@@ -652,8 +638,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                             icon={<Check size={13} />}
                             onClick={() => handleSetActive(p.id, p.name)}
                           />
-                        ) : (
-                          <span className="wb-meta">审片、巡检与维护单正由它驱动</span>
                         )}
                         <div className="wb-card-actions">
                           <Button
@@ -702,26 +686,14 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
 
       {subTab === 'boundary' && (
         <div className="wb-panel-section" style={{ gap: 10 }}>
-          <Banner
-            status="info"
-            title="只读 Beta 边界"
-            description="GitHub 业务写入保持只读；云模型、本机 CLI 与对外只读诊断 MCP 已开放；双门自动执行与外部第三方 MCP 仍关闭。工作台不会修改你的本地项目源码或远端仓库。"
-            collapsible={false}
-          />
-          <div data-testid="beta-policy-readonly" className="wb-meta" style={{ lineHeight: 1.7 }}>
-            只读 Beta：云模型、本机 CLI 与对外只读诊断 MCP 已开放；GitHub 业务写入、双门自动执行与外部第三方 MCP 仍关闭。
-          </div>
           <Card padding={3} variant="default">
             <div className="wb-repo-card-inner" style={{ gap: 8 }}>
               <div className="wb-repo-head">
-                <span className="wb-panel-label">对外诊断与受控本地协作 MCP（9 只读 + 3 可选本地动作）</span>
+                <span className="wb-panel-label">对外诊断与受控本地协作 MCP</span>
                 <Badge
                   label={mcpLocalActionsEnabled ? '本地动作已授权 · 12 工具' : '纯只读 · 12 工具'}
                   variant={mcpLocalActionsEnabled ? 'warning' : 'success'}
                 />
-              </div>
-              <div className="wb-repo-desc">
-                外部 Agent（如 Codex CLI / Claude Code / Cursor）可经标准 MCP stdio 接入，读取脱敏诊断快照、AI 调用记录、统一工单、红线与个人配件库；不调用 GitHub 写入、不需要桥接 Token。默认纯只读，本地动作需在此处显式授权。
               </div>
               <div className="wb-repo-card-inner" style={{ gap: 6 }} data-testid="mcp-local-actions-panel">
                 <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, cursor: 'pointer' }}>
@@ -732,7 +704,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     disabled={mcpSaving}
                     onChange={() => { void handleToggleMcpLocalActions(); }}
                   />
-                  允许外部 MCP 执行受控本地动作（默认关闭）
+                  允许外部 MCP 执行受控本地动作
                 </label>
                 <div className="wb-meta" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                   当前模式：{mcpLocalActionsEnabled ? '已授权受控本地动作（可一键撤销）' : '纯只读'}
@@ -751,9 +723,8 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
               )}
               <div className="wb-ai-mcp-tool-list">
                 {OUTBOUND_MCP_TOOLS.map((tool) => (
-                  <div key={tool.name} className="wb-ai-mcp-tool-row">
-                    <code>{tool.name}</code>
-                    <span className="wb-meta">{tool.desc}</span>
+                  <div key={tool} className="wb-ai-mcp-tool-row">
+                    <code>{tool}</code>
                   </div>
                 ))}
               </div>
@@ -803,10 +774,11 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     <span className="wb-meta">诊断快照{mcpProbe.diagnosticsOk ? '正常' : '异常'}</span>
                   </div>
                   {mcpProbe.ok ? (
-                    <div className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
-                      已通过真实 stdio 子进程完成 initialize + tools/list + workbench_get_diagnostics（不调用任何写工具），且未传入任何桥接 Token。
-                      {mcpProbe.tools.length > 0 ? ` 工具：${mcpProbe.tools.map((tool) => tool.name).join('、')}` : ''}
-                    </div>
+                    mcpProbe.tools.length > 0 && (
+                      <div className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
+                        工具：{mcpProbe.tools.map((tool) => tool.name).join('、')}
+                      </div>
+                    )
                   ) : (
                     <pre className="wb-ai-pre">{mcpProbe.error || '只读 MCP 自检失败'}</pre>
                   )}

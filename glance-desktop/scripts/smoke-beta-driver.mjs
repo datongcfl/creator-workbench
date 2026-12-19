@@ -61,8 +61,11 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('接入'), 'access center control');
   await waitFor(activate('边界与数据'), 'boundary and data tab');
   await waitFor(`(() => {
-    const policy = document.querySelector('[data-testid="beta-policy-readonly"]');
-    return Boolean(policy && policy.textContent.includes('只读 Beta：云模型、本机 CLI 与对外只读诊断 MCP 已开放；GitHub 业务写入、双门自动执行与外部第三方 MCP 仍关闭。'));
+    const pane = document.querySelector('.wb-models-pane');
+    const panel = document.querySelector('[data-testid="mcp-local-actions-panel"]');
+    return Boolean(pane && panel
+      && panel.textContent.includes('当前模式：纯只读')
+      && pane.textContent.includes('纯只读 · 12 工具'));
   })()`, 'M4 read-only Beta boundary policy');
   await waitFor(`(() => {
     const pane = document.querySelector('.wb-models-pane');
@@ -80,7 +83,7 @@ export async function runBetaSmoke(mainWindow, dir) {
       && tools.includes('workbench_save_part_catalog_item')
       && tools.includes('workbench_create_work_order')
       && tools.includes('workbench_add_guardrail')
-      && pane.textContent.includes('9 只读 + 3 可选本地动作')
+      && pane.textContent.includes('对外诊断与受控本地协作 MCP')
       && pane.textContent.includes('纯只读 · 12 工具'));
   })()`, 'outbound MCP config with 12 tools');
   assert.equal(await webContents.executeJavaScript(`(() => {

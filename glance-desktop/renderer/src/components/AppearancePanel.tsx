@@ -45,7 +45,6 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
       <div className="wb-panel-head">
         <div>
           <Heading level={4}>外观与布局</Heading>
-          <div className="wb-panel-sublabel">实时切换，所见即所得并自动记住</div>
         </div>
         <Button
           label="返回列表"

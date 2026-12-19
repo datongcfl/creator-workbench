@@ -66,9 +66,9 @@ export const LegacyRepoRecovery: React.FC<{
     setAuditError('');
     try {
       const failed = await window.workbenchAPI.showLocalDataFolder();
-      if (mounted.current && failed) setAuditError('无法打开本地数据目录，请按说明手动查找。');
+      if (mounted.current && failed) setAuditError('无法打开本地数据目录。');
     } catch {
-      if (mounted.current) setAuditError('无法打开本地数据目录，请按说明手动查找。');
+      if (mounted.current) setAuditError('无法打开本地数据目录。');
     }
   }
 
@@ -76,7 +76,6 @@ export const LegacyRepoRecovery: React.FC<{
     <>
       <section aria-labelledby="beta-legacy-title" className="wb-panel-section">
         <h2 id="beta-legacy-title" className="wb-panel-label">恢复旧仓库备注</h2>
-        <p>旧文件只记了仓库短名，无法证明属于哪个账号。只有你确认确实属于所示 CLI 账号和仓库的条目，才选取并复制；不会覆盖任何现有本地资料，也不会发给 GitHub。</p>
         <div><Button size="sm" label="预览旧备注" onClick={load} isDisabled={busy} /></div>
         {busy && <p role="status">正在核验 CLI 账号和完整的个人仓库列表…</p>}
         {preview && <div data-testid="beta-legacy-preview">
@@ -109,8 +108,7 @@ export const LegacyRepoRecovery: React.FC<{
         {result && <p role="status" data-testid="beta-legacy-result">{result}</p>}
       </section>
       <section aria-labelledby="beta-audit-title" className="wb-panel-section">
-        <h2 id="beta-audit-title" className="wb-panel-label">旧审计记录（单独保留）</h2>
-        <p>打开数据目录后，可在本机查看或手动复制 <code>github-audit-log.jsonl</code>。旧记录不随备注归入任何账号，工作台不重写这份存档，也不上传。</p>
+        <h2 id="beta-audit-title" className="wb-panel-label">旧审计记录</h2>
         <div><Button size="sm" label="打开本地数据目录" onClick={openDataFolder} /></div>
         {auditError && <p role="status">{auditError}</p>}
       </section>

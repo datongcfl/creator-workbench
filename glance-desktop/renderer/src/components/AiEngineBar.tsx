@@ -369,7 +369,6 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
             <div className="wb-ai-trace-drawer-head">
               <div>
                 <span className="wb-panel-label">AI 过程记录</span>
-                <div className="wb-meta">每次模型/CLI 调用的脱敏输入、原文与降级原因</div>
               </div>
               <div className="wb-card-actions">
                 {detail && (

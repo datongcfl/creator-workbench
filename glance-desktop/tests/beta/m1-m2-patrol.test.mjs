@@ -1550,7 +1550,9 @@ test('M2 review regressions are wired in main, renderer and CLI boundaries', () 
   assert.match(app, /activeProvider\.hasKey === true/);
   const parts = read('renderer/src/components/PartsHunterPane.tsx');
   assert.doesNotMatch(parts, /label="AI 选型增强"/);
-  assert.match(parts, /规则检索公开仓库/);
+  assert.doesNotMatch(parts, /默认规则检索公开仓库/);
+  assert.match(parts, /data-testid="parts-search-rule-btn"/);
+  assert.match(parts, /data-testid="parts-search-ai-btn"/);
   const modelPane = read('renderer/src/components/ModelSettingsPane.tsx');
   assert.match(modelPane, /Error invoking remote method/);
   assert.match(modelPane, /mountedRef/);

@@ -49,7 +49,6 @@ export function renderPatrolContractsView({
         <div className="wb-repo-card-inner">
           <div className="wb-repo-head">
             <span className="wb-panel-label">自动巡检频率</span>
-            <span className="wb-meta">L0 只读规划：只生成工单，不会自动改代码或写入 GitHub</span>
           </div>
           <SegmentedControl
             value={String(autoPatrolHours)}
@@ -96,7 +95,7 @@ export function renderPatrolContractsView({
                 />
               </div>
               <div className="wb-meta">
-                本地目录：{meta.localPath ? meta.localPath : '未绑定（只做规则巡检，不做本地扫描）'}
+                本地目录：{meta.localPath || '未绑定'}
               </div>
               <div className="wb-panel-section" style={{ gap: 6 }}>
                 <span className="wb-panel-label">维护范围</span>

@@ -577,17 +577,19 @@ test('default and small typography retain the agreed minimums and narrow notices
     assert.match(scale(name), /--wb-size-desc: 14px;/);
     assert.match(scale(name), /--wb-size-meta: 12px;/);
   }
-  assert.match(css, /\.wb-scope-notice,[\s\S]*?white-space: normal;/);
+  assert.match(css, /\.wb-source-status \{[\s\S]*?white-space: normal;/);
   assert.match(css, /\.wb-connection-command \{[^}]*white-space: nowrap;[^}]*word-break: normal;/);
 });
 
-test('parts hunter states rule-only search even when a model is active', () => {
+test('parts hunter keeps rule search explicit even when a model is active', () => {
   const view = component('PartsHunterPane', {});
   const tree = view.render({ repos: [], onNotify: noop, onOpenUrl: noop, hasActiveModel: true });
   const body = text(tree);
-  assert.match(body, /规则检索公开仓库/);
+  assert.ok(button(tree, '找配件'));
+  assert.ok(button(tree, 'AI 选型推荐'));
   assert.equal(nodes(tree).some((node) => node.type === 'Badge' && node.props.label === 'AI 选型增强'), false);
   assert.equal(body.includes('AI 将自动提炼英文关键词并评估适配度'), false);
+  assert.equal(body.includes('默认规则检索公开仓库'), false);
 });
 
 test('patrol shows deleted provider wording, expired snooze, accurate KPI and opens repo links', async () => {

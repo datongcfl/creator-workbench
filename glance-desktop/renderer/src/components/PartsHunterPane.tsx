@@ -515,9 +515,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       <div className="wb-pane-head">
         <div>
           <Heading level={5} className="wb-section-heading">开源配件猎手</Heading>
-          <span className="wb-meta">
-            默认规则检索公开仓库，不把搜索词发给 AI 模型；只有显式点击「AI 选型推荐」才会结合本地依赖与个人配件库评估适配度。收藏（Star）在只读 Beta 中仍禁用。
-          </span>
         </div>
       </div>
 
@@ -574,9 +571,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
           </select>
           {targetRepo && (
             <div className="wb-meta">
-              本地上下文：{targetMeta?.localPath
-                ? `已绑定 ${targetMeta.localPath}，仅只读扫描依赖清单，不修改任何文件`
-                : '未绑定本地目录，仅使用仓库语言与描述辅助筛选'}
+              本地目录：{targetMeta?.localPath || '未绑定'}
             </div>
           )}
 

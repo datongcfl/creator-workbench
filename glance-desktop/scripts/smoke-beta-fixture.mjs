@@ -46,11 +46,16 @@ export function createFakeGh(dir) {
     if (args.length === 1 && args[0] === '--version') return 'gh version 2.99.0 (synthetic)';
     const state = readFileSync(stateFile(dir), 'utf8').trim();
     if (state === 'not-logged-in') throw Object.assign(new Error('Synthetic CLI error'), { stderr: 'To get started with GitHub CLI, please run: gh auth login' });
-    if (!['empty', 'star-only', 'populated', 'recreated', 'duplicate-repo-id', 'duplicate-repo-name', 'slow-owned', 'switched'].includes(state)) {
+    if (!['empty', 'star-only', 'populated', 'recreated', 'duplicate-repo-id', 'duplicate-repo-name', 'slow-owned', 'switched', 'queue-one', 'queue-two', 'inbox-offline'].includes(state)) {
       throw new Error('Synthetic GitHub offline');
     }
     const [subcommand, endpoint] = args;
     if (subcommand === 'auth' && endpoint === 'status') return 'Logged in to github.com as synthetic-beta';
+    if ((state === 'queue-one' || state === 'queue-two') && ['pr', 'issue'].includes(subcommand) && endpoint === 'view') {
+      const number = Number(args[2]);
+      return JSON.stringify({ number, state: 'OPEN', title: `synthetic queue item ${number}`,
+        body: `synthetic detail body #${number}`, headRefOid: '1234abc1234abc1234abc1234abc1234abc1234', comments: [], files: [], author: { login: 'synthetic-beta' } });
+    }
     if (subcommand === 'api') {
       const identity = state === 'switched' ? { id: 202, login: 'synthetic-second' } : { id: 101, login: 'synthetic-beta' };
       if (endpoint === 'user') {
@@ -73,7 +78,19 @@ export function createFakeGh(dir) {
         if (state === 'star-only' && endpoint.includes('/starred?')) return JSON.stringify([{ id: 3017, full_name: starOnlyRepo, html_url: `https://github.com/${starOnlyRepo}` }]);
         return '[]';
       }
-      if (endpoint?.startsWith('search/issues?')) return JSON.stringify({ items: [], total_count: 0 });
+      if ((state === 'queue-one' || state === 'queue-two') && endpoint?.endsWith('/readme')) return '{}';
+      if (endpoint?.startsWith('search/issues?')) {
+        if (state === 'inbox-offline') throw new Error('Synthetic inbox source unavailable');
+        const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1)).get('q') || '';
+        const kind = query.includes('is:pr') ? 'pr' : 'issue';
+        const numbers = state === 'queue-one' && kind === 'pr' ? [21] : state === 'queue-two' ? (kind === 'pr' ? [31] : [32]) : [];
+        const repoUrl = `https://github.com/${identity.login}/${alphaRepo}`;
+        return JSON.stringify({ total_count: numbers.length, items: numbers.map(number => ({
+          number, title: `synthetic queue item ${number}`, updated_at: '2026-12-01T00:00:00Z',
+          repository_url: `https://api.github.com/repos/${identity.login}/${alphaRepo}`,
+          html_url: `${repoUrl}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+        })) });
+      }
       if (endpoint?.startsWith('search/repositories?')) {
         return JSON.stringify({ items: state === 'populated' ? [syntheticPart] : [] });
       }

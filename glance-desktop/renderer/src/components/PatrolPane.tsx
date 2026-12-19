@@ -32,6 +32,7 @@ import type {
   PatrolWorkspace,
   RepoItem,
   RepoMetaMap,
+  WorkbenchAPI,
 } from '../types';
 
 interface PatrolPaneProps {
@@ -47,6 +48,8 @@ interface PatrolPaneProps {
   onOpenAccess?: () => void;
   onUpdateAutoPatrol: (hours: number) => void;
   refreshToken?: number;
+  dashboardSource?: { report: PatrolReport | null; error: string | null; pending: boolean };
+  onGenerate?: WorkbenchAPI['generatePatrolJobs'];
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -65,16 +68,22 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   onOpenAccess,
   onUpdateAutoPatrol,
   refreshToken = 0,
+  dashboardSource,
+  onGenerate,
   onNotify,
 }) => {
   const [view, setView] = useState<PatrolView>('jobs');
   const [jobListMode, setJobListMode] = useState<'active' | 'history'>('active');
-  const [report, setReport] = useState<PatrolReport | null>(null);
+  const [localReport, setReport] = useState<PatrolReport | null>(null);
+  const report = dashboardSource ? dashboardSource.report : localReport;
   const [workspace, setWorkspace] = useState<PatrolWorkspace | null>(null);
   const [deltaSummary, setDeltaSummary] = useState<PatrolDeltaSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!dashboardSource);
   const [aiLoading, setAiLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [operationError, setError] = useState<string | null>(null);
+  const error = operationError || dashboardSource?.error || null;
+  const sharedPending = dashboardSource?.pending ?? false;
+  const useDashboard = Boolean(dashboardSource);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [lastAiResult, setLastAiResult] = useState<GeneratePatrolJobsResult | null>(null);
@@ -109,6 +118,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const policiesRef = useRef<Record<string, PatrolPolicy>>({});
   const mountedRef = useRef(true);
 
+  const applyLocalWorkspace = useCallback((update: React.SetStateAction<PatrolWorkspace | null>) => {
+    if (!mountedRef.current) return;
+    workspaceRequest.current++;
+    setWorkspace(update);
+  }, []);
   const loadWorkspace = useCallback(async () => {
     if (typeof window.workbenchAPI.getPatrolWorkspace !== 'function') return;
     const requestId = ++workspaceRequest.current;
@@ -159,7 +173,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       if (onOpenAccess) onOpenAccess();
       return;
     }
-    if (typeof window.workbenchAPI.generatePatrolJobs !== 'function') {
+    const generate = onGenerate || window.workbenchAPI.generatePatrolJobs;
+    if (typeof generate !== 'function') {
       await runPatrol(useAi, forceRefresh);
       return;
     }
@@ -170,12 +185,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     setAiNotice(null);
     if (useAi) setLastAiResult(null);
     try {
-      const res = await window.workbenchAPI.generatePatrolJobs({ forceRefresh, useAi });
+      const res = await generate({ forceRefresh, useAi });
       if (requestId !== patrolRequest.current) return;
       setReport(res.report);
       if (useAi) setLastAiResult(res);
       setDeltaSummary(res.deltaSummary);
-      setWorkspace((prev) => prev ? {
+      applyLocalWorkspace((prev) => prev ? {
         ...prev,
         jobs: res.jobs,
         baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
@@ -187,11 +202,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
       });
       if (!workspace && typeof window.workbenchAPI.getPatrolWorkspace === 'function') {
+        const workspaceVersion = ++workspaceRequest.current;
         try {
           const latest = await window.workbenchAPI.getPatrolWorkspace();
-          if (requestId !== patrolRequest.current) return;
-          if (latest) {
-            setWorkspace({
+          if (requestId !== patrolRequest.current || !mountedRef.current) return;
+          if (latest && workspaceVersion === workspaceRequest.current) {
+            applyLocalWorkspace({
               ...latest,
               jobs: res.jobs,
               baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
@@ -232,18 +248,18 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         setAiLoading(false);
       }
     }
-  }, [hasActiveModel, loadWorkspace, onNotify, onOpenAccess, runPatrol, workspace]);
+  }, [applyLocalWorkspace, hasActiveModel, loadWorkspace, onNotify, onOpenAccess, onGenerate, runPatrol, workspace]);
 
   useEffect(() => {
     mountedRef.current = true;
     void loadWorkspace();
-    void runPatrol(false, false);
+    if (!useDashboard) void runPatrol(false, false);
     return () => {
       mountedRef.current = false;
       patrolRequest.current++;
       workspaceRequest.current++;
     };
-  }, [loadWorkspace, runPatrol]);
+  }, [loadWorkspace, runPatrol, useDashboard]);
 
   useEffect(() => {
     if (refreshToken > 0) void loadWorkspace();
@@ -254,14 +270,14 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     const currentPolicy = policiesRef.current[repoKey] || defaultPolicy();
     const optimisticPolicy: PatrolPolicy = { ...currentPolicy, ...patch };
     policiesRef.current = { ...policiesRef.current, [repoKey]: optimisticPolicy };
-    setWorkspace((prev) => prev
+    applyLocalWorkspace((prev) => prev
       ? { ...prev, policies: { ...prev.policies, [repoKey]: optimisticPolicy } }
       : prev);
     const run = async () => {
       try {
         const policies = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
         policiesRef.current = policies;
-        setWorkspace((prev) => prev ? { ...prev, policies } : prev);
+        applyLocalWorkspace((prev) => prev ? { ...prev, policies } : prev);
         onNotify('维护契约已保存');
         return true;
       } catch (err) {
@@ -273,7 +289,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     const next = policyQueue.current.then(run, run);
     policyQueue.current = next.catch(() => {});
     return next;
-  }, [loadWorkspace, onNotify]);
+  }, [applyLocalWorkspace, loadWorkspace, onNotify]);
 
   const submitJobUpdate = useCallback(async (
     jobId: string,
@@ -287,7 +303,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     setJobActionId(jobId);
     try {
       const res = await window.workbenchAPI.updateMaintenanceJob(jobId, patch);
-      setWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
       onNotify(successMsg);
       return res;
     } catch (err) {
@@ -296,7 +312,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     } finally {
       setJobActionId(null);
     }
-  }, [onNotify]);
+  }, [applyLocalWorkspace, onNotify]);
 
   const handleCopyHandoff = async (job: MaintenanceJob) => {
     setJobActionId(job.id);
@@ -307,7 +323,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       await navigator.clipboard.writeText(job.brief.handoffPrompt);
       if (typeof window.workbenchAPI.updateMaintenanceJob === 'function' && job.status === 'ready') {
         const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dispatched' });
-        setWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+        applyLocalWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
         onNotify('已复制交接单，并将工单标记为已派发');
       } else {
         onNotify('已复制交接单');
@@ -379,7 +395,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         proposedSteps: newJobSteps.split(/\r?\n/).map((step) => step.trim()).filter(Boolean),
       });
       if (!mountedRef.current) return;
-      setWorkspace((prev) => prev
+      applyLocalWorkspace((prev) => prev
         ? { ...prev, jobs: res.jobs }
         : {
             policies: {},
@@ -427,9 +443,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             until: null,
             reason: '忽略此类',
           });
-      setWorkspace((prev) => prev ? { ...prev, rules } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, rules } : prev);
       const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dismissed' });
-      setWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, guardrails: res.guardrails } : prev);
       setRejectOpenId(null);
       onNotify(action === 'snooze' ? '已暂缓 7 天，期间不再重复提醒' : '已忽略此类提醒，可在「红线与降噪」中恢复');
     } catch (err) {
@@ -444,7 +460,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     setGuardrailBusy(true);
     try {
       const guardrails: GuardrailMap = await window.workbenchAPI.saveRepoGuardrail(scopeKey, input);
-      setWorkspace((prev) => prev ? { ...prev, guardrails } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, guardrails } : prev);
       onNotify('维护红线已更新');
       return true;
     } catch (err) {
@@ -453,7 +469,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     } finally {
       setGuardrailBusy(false);
     }
-  }, [onNotify]);
+  }, [applyLocalWorkspace, onNotify]);
 
   const addGuardrail = async () => {
     const rule = newGuardrail.trim();
@@ -469,7 +485,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     if (typeof window.workbenchAPI.savePatrolRule !== 'function') return;
     try {
       const rules = await window.workbenchAPI.savePatrolRule({ deleteId: ruleId });
-      setWorkspace((prev) => prev ? { ...prev, rules } : prev);
+      applyLocalWorkspace((prev) => prev ? { ...prev, rules } : prev);
       onNotify('已恢复该类提醒');
     } catch (err) {
       onNotify(friendlyError(err, '恢复提醒失败'), 'error');
@@ -496,6 +512,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     const key = `repo:${repo.id}`;
     return Boolean(policies[key]?.enabled) && repoMeta[key]?.status !== 'archived';
   }).length;
+  const workspaceCount = (value: number) => workspace && !workspaceError ? value : '未知';
   const suppressedCount = deltaSummary?.suppressedCount ?? 0;
   const newCount = deltaSummary?.newCount ?? (workspace?.jobs || []).filter((job) => job.delta === 'new').length;
   const openTraceDetail = (traceId?: string | null) => {
@@ -539,13 +556,14 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         }
       : null;
 
-  const presentation = patrolPresentation(report, loading, error);
+  const presentation = patrolPresentation(report, loading || sharedPending, error);
+  const repoInputsKnown = !dashboardSource || (Boolean(report) && !report?.stale && !(report?.sourceTruncated ?? report?.truncated) && !sharedPending);
 
   return (
     <div className="wb-pane">
       {error && <Banner status="error" title="本次巡检失败" description={error} />}
       {workspaceError && (
-        <Banner status="error" title="本地维护记忆读取失败，原文件未改动" description={workspaceError} />
+        <Banner status="error" title={workspace ? '本地维护记忆读取失败，显示上次结果' : '本地维护记忆读取失败，原文件未改动'} description={workspaceError} />
       )}
       <div className="wb-pane-head">
         <div>
@@ -553,7 +571,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           <span className="wb-meta">
             {report
               ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleString('zh-CN')}`
-              : loading ? '正在扫描...' : '尚无成功巡检'}
+              : loading || sharedPending ? '正在扫描...' : '尚无成功巡检'}
+            {sharedPending && report && ' · 正在同步，暂显示上次结果'}
             {workspace?.baselineCapturedAt ? ` · 基线：${new Date(workspace.baselineCapturedAt).toLocaleString('zh-CN')}` : ''}
           </span>
         </div>
@@ -635,7 +654,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
       {view === 'jobs' && (
         <>
-          {managedRepoCount === 0 && (
+          {repoInputsKnown && workspace && !workspaceError && managedRepoCount === 0 && (
             <div className="wb-ai-managed-empty" data-testid="patrol-no-managed-banner">
               <Banner
                 status="warning"
@@ -682,13 +701,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           )}
 
           <div className="wb-patrol-summary" data-testid="patrol-summary-strip">
-            <span>托管 {managedRepoCount} 仓</span>
+            <span>托管 {repoInputsKnown && workspace && !workspaceError ? managedRepoCount : '未知'} 仓</span>
             <span aria-hidden="true">·</span>
-            <span>新增变化 {newCount}</span>
+            <span>新增变化 {workspaceCount(newCount)}</span>
             <span aria-hidden="true">·</span>
-            <span>待派发 {activeJobs.length}</span>
+            <span>待派发 {workspaceCount(activeJobs.length)}</span>
             <span aria-hidden="true">·</span>
-            <span>已降噪 {suppressedCount}</span>
+            <span>已降噪 {workspaceCount(suppressedCount)}</span>
           </div>
 
           <div className="wb-chip-row wb-patrol-filter-bar">
@@ -713,7 +732,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                 aria-pressed={jobListMode === 'active'}
                 onClick={() => setJobListMode('active')}
               >
-                待处理 ({activeJobs.length})
+                待处理 ({workspaceCount(activeJobs.length)})
               </button>
               <button
                 type="button"
@@ -722,7 +741,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                 aria-pressed={jobListMode === 'history'}
                 onClick={() => setJobListMode('history')}
               >
-                历史 ({historyJobs.length})
+                历史 ({workspaceCount(historyJobs.length)})
               </button>
               <Button
                 label="新建工单"
@@ -830,7 +849,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             </Card>
           )}
 
-          {loading && !report && jobListMode === 'active' && activeJobs.length === 0 ? (
+          {!workspace && workspaceError ? (
+            <EmptyState title="无法确认维护工单数量" description="本地读取失败，不代表没有工单。" isCompact />
+          ) : !workspace && (loading || sharedPending || !report) ? (
             <div className="wb-scroll-list">
               <Skeleton height={86} radius={3} />
               <Skeleton height={86} radius={3} />

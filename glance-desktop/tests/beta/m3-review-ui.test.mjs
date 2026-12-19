@@ -11,6 +11,12 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const noop = () => {};
 
 function component(name, api = {}) {
+  if (name === 'PartsHunterPane' && api.huntParts) {
+    const reply = api.huntParts;
+    api = { ...api, huntParts: async (input) => ({
+      scope: { query: input.query, repoKey: input.repoKey }, ...await reply(input),
+    }) };
+  }
   let cursor = 0;
   const slots = [];
   const pending = [];

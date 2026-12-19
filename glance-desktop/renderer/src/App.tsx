@@ -14,7 +14,6 @@ import { PatrolPane } from './components/PatrolPane';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
-  ActivityEvent,
   AiActivityPayload,
   ColorMode,
   FilterTab,
@@ -22,16 +21,15 @@ import type {
   LeftSection,
   LegacyRepoClaim,
   ModelConfigPublic,
-  RepoItem,
   RepoMetaPatch,
   RepoMetaPhase,
   RepoMetaMap,
+  DashboardDataResponse,
   DashboardSourceStates,
   DashboardSourceStatus,
   SourceMeta,
-  StarItem,
-  SummaryData,
   UiPrefs,
+  WorkbenchAPI,
   WorkbenchState,
 } from './types';
 
@@ -41,7 +39,17 @@ interface ToastItem {
   type: 'info' | 'error';
 }
 
-const unavailableSources: DashboardSourceStates = { repos: 'failed', stars: 'failed', activity: 'failed' };
+type DashboardView = {
+  snapshot: DashboardDataResponse | null;
+  pending: number | null;
+  earlyRepos: DashboardDataResponse['repos'];
+};
+const initialDashboard: DashboardView = { snapshot: null, pending: 0, earlyRepos: null };
+function unavailableDashboard(notice: FirstRunNotice): DashboardDataResponse {
+  return { state: 'failed', dataError: notice.title, refreshFailed: true, refreshError: notice.title,
+    connectionNotice: notice, summary: null, repos: null, stars: null, activity: null,
+    inbox: null, inboxError: notice.title, patrol: null, patrolError: notice.title };
+}
 
 const THEME_FONT_LOADERS: Partial<Record<WorkbenchState['themeSlug'], () => Promise<unknown>>> = {
   stone: () => import('@astryxdesign/theme-stone/fonts.css'),
@@ -83,16 +91,33 @@ export const App: React.FC = () => {
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [summary, setSummary] = useState<SummaryData | null>(null);
-  const [repos, setRepos] = useState<RepoItem[]>([]);
-  const [stars, setStars] = useState<StarItem[]>([]);
-  const [featured, setFeatured] = useState<RepoItem[]>([]);
-  const [events, setEvents] = useState<ActivityEvent[]>([]);
+  const [dashboard, setDashboard] = useState<DashboardView>(initialDashboard);
+  const { snapshot, pending } = dashboard;
+  const reposSource = snapshot?.repos ?? dashboard.earlyRepos;
+  const starsSource = snapshot?.stars ?? null;
+  const activitySource = snapshot?.activity ?? null;
+  const inboxSource = snapshot?.inbox ?? null;
+  const initialSync = pending !== null && !snapshot;
+  const sourceStates: DashboardSourceStates = {
+    repos: initialSync && !reposSource ? 'loading' : sourceStatus(reposSource),
+    stars: initialSync ? 'loading' : sourceStatus(starsSource),
+    activity: initialSync ? 'loading' : sourceStatus(activitySource),
+  };
+  const inboxStatus = initialSync ? 'loading' : sourceStatus(inboxSource);
+  const inboxBadge = inboxStatus === 'complete' ? (inboxSource?.items.length || undefined)
+    : inboxStatus === 'partial' && inboxSource?.items.length ? `${inboxSource.items.length}+`
+    : inboxStatus === 'loading' ? undefined : '!';
+  const summary = snapshot?.summary ?? null;
+  const repos = reposSource?.items ?? [];
+  const stars = starsSource?.items ?? [];
+  const featured = activitySource?.featured ?? [];
+  const events = activitySource?.events ?? [];
+  const dataError = snapshot?.dataError ?? (reposSource?.stale || reposSource?.partial || reposSource?.truncated ? '仓库列表尚未完整核验' : null);
+  const connectionNotice = snapshot?.connectionNotice ?? null;
+  const refreshingData = pending !== null && pending > 1;
   const [repoMeta, setRepoMeta] = useState<RepoMetaMap>({});
   const [repoMetaPhase, setRepoMetaPhase] = useState<RepoMetaPhase>('idle');
   const [repoMetaError, setRepoMetaError] = useState<string | null>(null);
-  const [inboxCount, setInboxCount] = useState<number | null>(null);
-  const [inboxError, setInboxError] = useState<string | null>(null);
   const [modelConfig, applyModelConfig] = useState<ModelConfigPublic | null>(null);
   const [mcpSaving, setMcpSaving] = useState(false);
   const mcpSaveInFlight = useRef(false);
@@ -116,10 +141,6 @@ export const App: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [refreshingData, setRefreshingData] = useState(false);
-  const [dataError, setDataError] = useState<string | null>(null);
-  const [sourceStates, setSourceStates] = useState<DashboardSourceStates>({ repos: 'loading', stars: 'loading', activity: 'loading' });
-  const [connectionNotice, setConnectionNotice] = useState<FirstRunNotice | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
@@ -179,86 +200,62 @@ export const App: React.FC = () => {
     if (accountStopped.current) return;
     accountStopped.current = true;
     dashboardSeq.current++;
-    setSummary(null); setRepos([]); setStars([]); setFeatured([]); setEvents([]);
+    setDashboard({ snapshot: unavailableDashboard(notice), pending: null, earlyRepos: null });
     repoMetaPhaseRef.current = 'idle';
-    setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setInboxCount(null); setInboxError(null); setSearchQuery(''); setToasts([]);
-    setLeftSection('repos'); setAppearanceOpen(false); setSourceStates(unavailableSources);
+    setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setSearchQuery(''); setToasts([]);
+    setLeftSection('repos'); setAppearanceOpen(false);
     setAiActivity({ activeRun: null, latestTrace: null });
     applyModelConfig(null);
     setPartsPaneState({ targetRepoKey: '', query: '', result: null });
-    setDataError(notice.title); setConnectionNotice(notice); setRefreshingData(false);
   }, []);
 
+  const beginDashboard = useCallback(() => {
+    const requestId = ++dashboardSeq.current;
+    setDashboard(prev => ({ ...prev, pending: requestId, earlyRepos: null }));
+    return requestId;
+  }, []);
+  const commitDashboard = useCallback((requestId: number, data: DashboardDataResponse) => {
+    if (accountStopped.current || requestId !== dashboardSeq.current) return false;
+    if (data.connectionNotice?.code === 'GH_ACCOUNT_CHANGED') {
+      stopForAccountChange(data.connectionNotice);
+      return false;
+    }
+    setDashboard({ snapshot: data, pending: null, earlyRepos: null });
+    return true;
+  }, [stopForAccountChange]);
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
     if (accountStopped.current) return;
-    const requestId = ++dashboardSeq.current;
-    if (forceRefresh) setRefreshingData(true);
-
+    const requestId = beginDashboard();
     try {
       const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
-      if (requestId !== dashboardSeq.current) return;
-      if (data.connectionNotice?.code === 'GH_ACCOUNT_CHANGED') { stopForAccountChange(data.connectionNotice); return; }
-      const sumJson = data.summary;
-      const reposJson = data.repos;
-      const starsJson = data.stars;
-      const actJson = data.activity;
-      const inboxJson = data.inbox;
-
-      setSummary(sumJson);
-      if (reposJson) setRepos(reposJson.items);
-      if (starsJson) setStars(starsJson.items);
-      if (actJson) { setFeatured(actJson.featured); setEvents(actJson.events); }
-      setDataError(data.dataError);
-      setSourceStates({ repos: sourceStatus(reposJson), stars: sourceStatus(starsJson), activity: sourceStatus(actJson) });
-      setConnectionNotice(data.connectionNotice);
-
-      if (data.inboxError || !inboxJson) {
-        const inboxErrMsg = data.inboxError || '待审收件箱读取失败';
-        setInboxCount(null);
-        setInboxError(inboxErrMsg);
-        setDataError(data.dataError || inboxErrMsg);
-
-      } else {
-        setInboxError(inboxJson.stale || inboxJson.truncated ? '收件箱为历史缓存或未完整返回' : null);
-        setInboxCount(inboxJson.totalCount);
-      }
-
-      const anyStale = Boolean(
-        sumJson?.stale || reposJson?.stale || starsJson?.stale || actJson?.stale || inboxJson?.stale,
-      );
-      if (forceRefresh) {
-        if (data.state !== 'complete' || data.refreshFailed || anyStale || Boolean(data.inboxError)) {
-          const msg =
-            data.dataError || data.refreshError || data.inboxError || '部分数据源回源失败，当前保留历史缓存';
-          setDataError(msg);
-          showToast(`刷新未完全成功：${msg}`, 'error');
-        } else {
-          showToast('已同步最新 GitHub 仓库、审片与星标');
-        }
-      }
+      if (!commitDashboard(requestId, data) || !forceRefresh) return;
+      if (data.state === 'complete' && !data.refreshFailed && !data.inboxError) showToast('已同步最新 GitHub 仓库、审片与星标');
+      else showToast(`刷新未完全成功：${data.dataError || data.refreshError || '部分数据源未能核对'}`, 'error');
     } catch {
-      if (requestId !== dashboardSeq.current) return;
       const msg = '无法连接本地工作台服务';
-      setSummary(null);
-      setDataError(msg);
-      setSourceStates(unavailableSources);
-      setConnectionNotice({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
-      if (forceRefresh) {
-        showToast(msg, 'error');
-      }
-    } finally {
-      if (requestId === dashboardSeq.current) {
-        setRefreshingData(false);
-      }
+      const data = unavailableDashboard({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
+      if (commitDashboard(requestId, data) && forceRefresh) showToast(msg, 'error');
     }
-  }, [showToast, stopForAccountChange]);
+  }, [beginDashboard, commitDashboard, showToast]);
+
+  const generateFromDashboard = useCallback(async (params: Parameters<WorkbenchAPI['generatePatrolJobs']>[0]) => {
+    if (accountStopped.current) throw new Error('账号已变更，请重开工作台');
+    const requestId = beginDashboard();
+    try {
+      const result = await window.workbenchAPI.generatePatrolJobs(params);
+      if (result.snapshot) commitDashboard(requestId, result.snapshot);
+      return result;
+    } finally {
+      setDashboard(prev => prev.pending === requestId ? { ...prev, pending: null } : prev);
+    }
+  }, [beginDashboard, commitDashboard]);
 
   useEffect(() => {
     const unsubRepos = window.workbenchAPI.onDashboardRepos(({ requestId, data }) => {
-      if (requestId !== dashboardSeq.current) return;
-      setRepos(data.items);
-      setSourceStates(prior => ({ ...prior, repos: sourceStatus(data) }));
-      if (data.stale || data.partial || data.truncated) setDataError(data.staleError || data.partialError || data.truncationWarning || '仓库列表不完整');
+      if (accountStopped.current || requestId !== dashboardSeq.current) return;
+      // On first load only, let repositories and their derived counts appear together.
+      // Refreshes keep the preceding entire snapshot until the new batch commits.
+      setDashboard(prev => !prev.snapshot && prev.pending === requestId ? { ...prev, earlyRepos: data } : prev);
     });
     fetchBridgeData(false);
     refreshModelConfig().catch(() => {
@@ -482,7 +479,7 @@ export const App: React.FC = () => {
         <SegmentedControlItem
           value="inbox"
           label="审片"
-          data-badge={inboxError ? '!' : inboxCount && inboxCount > 0 ? String(inboxCount) : undefined}
+          data-badge={inboxBadge === undefined ? undefined : String(inboxBadge)}
         />
         <SegmentedControlItem value="patrol" label="巡检" />
         <SegmentedControlItem value="parts" label="配件" />
@@ -490,11 +487,6 @@ export const App: React.FC = () => {
       </SegmentedControl>
     </div>
   );
-
-  const handleInboxCount = useCallback((count: number | null) => {
-    setInboxError(count === null ? '收件箱读取失败或数据不完整' : null);
-    setInboxCount(count);
-  }, []);
 
   const activeProvider = modelConfig?.providers?.find((provider) => provider.id === modelConfig.activeId);
   const hasActiveModel = Boolean(activeProvider && activeProvider.hasKey === true);
@@ -524,7 +516,11 @@ export const App: React.FC = () => {
           onConfigChange={setModelConfig}
           onOpenAccess={() => setLeftSection('models')}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-          onCountChange={handleInboxCount}
+          source={inboxSource}
+          sourceStatus={inboxStatus}
+          sourceError={snapshot?.inboxError ?? null}
+          syncing={pending !== null}
+          onRefresh={() => fetchBridgeData(true)}
           onNotify={showToast}
         />
       );
@@ -544,6 +540,8 @@ export const App: React.FC = () => {
           onOpenAccess={() => setLeftSection('models')}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           refreshToken={focusToken}
+          dashboardSource={{ report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
+          onGenerate={generateFromDashboard}
           onNotify={showToast}
         />
       );
@@ -590,6 +588,7 @@ export const App: React.FC = () => {
         currentUrl={wbState.url}
         dataError={dataError}
         sourceStates={sourceStates}
+        syncing={refreshingData && !!snapshot}
         connectionNotice={connectionNotice}
         searchInputRef={searchContainerRef}
         onTabChange={setActiveTab}

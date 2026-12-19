@@ -210,9 +210,9 @@ test('M3.6 desktop parts cache and dashboard repo cache are wired to the real da
   const main = fs.readFileSync(fileURLToPath(new URL('../../main.js', import.meta.url)), 'utf8');
   assert.match(main, /const partsSearchCache = new Map\(\);/);
   assert.match(main, /const PARTS_SEARCH_CACHE_TTL_MS = 3 \* 60 \* 1000;/);
-  assert.match(main, /const dashboardRepos = data\.repos\?\.items;/);
-  assert.match(main, /cacheAccountRepos\(accountId, dashboardRepos\);/);
-  assert.match(main, /refreshReposIndex\(accountId, dashboardRepos\);/);
+  assert.match(main, /publishRepoProjection\(currentAccountId, data\.repos, version\);/);
+  assert.match(main, /version !== repoReadVersion[\s\S]*?cacheAccountRepos\(accountId, payload\.items\);/);
+  assert.match(main, /refreshReposIndex\(accountId, payload\.items\);/);
   assert.match(main, /const cached = getCachedAccountRepo\(accountId, repoKey\);/);
   assert.match(main, /const cached = getCachedPartsSearch\(cacheKey\);/);
   assert.match(main, /setCachedPartsSearch\(cacheKey, validated\);/);

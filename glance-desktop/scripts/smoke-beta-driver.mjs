@@ -212,6 +212,39 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('同步 GitHub 数据'), 'sync populated first account');
   await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(alphaRepo)})`, 'first CLI account repository');
   assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(legacyNoteMarker)})`), false);
+  // Exercise the same renderer, preload, main and bridge as the desktop UI.
+  const inboxSnapshot = (badge, titles, text) => `(() => {
+    const nav = [...document.querySelectorAll('[data-badge]')].find(el => el.textContent.trim() === '审片');
+    const rows = [...document.querySelectorAll('.wb-inbox-title-btn')].map(el => el.textContent.trim()).sort();
+    return nav?.dataset.badge === ${JSON.stringify(badge)} &&
+      JSON.stringify(rows) === JSON.stringify(${JSON.stringify(titles)}) &&
+      document.body.textContent.includes(${JSON.stringify(text)});
+  })()`;
+  const firstRow = ['synthetic queue item 21'];
+  const nextRows = ['synthetic queue item 31', 'synthetic queue item 32'];
+  writeFileSync(stateFile(dir), 'queue-one');
+  await waitFor(activate('同步 GitHub 数据'), 'synchronize one inbox item from the desktop bar');
+  await waitFor(activate('审片'), 'inspect one-row inbox from the authoritative batch');
+  await waitFor(inboxSnapshot('1', firstRow, '全部 (1)'), 'badge, list and count agree after global sync');
+  await waitFor(activate('synthetic queue item 21'), 'read the first synthetic inbox detail');
+  await waitFor(`document.querySelector('.wb-review-card')?.textContent.includes('提交 1234abc') === true`, 'details correspond to the first list row');
+  writeFileSync(stateFile(dir), 'queue-two');
+  await waitFor(activate('刷新审片队列'), 'refresh from the inbox itself');
+  await waitFor(inboxSnapshot('2', nextRows, '全部 (2)'), 'refresh updates global badge with both new rows');
+  assert.equal(await webContents.executeJavaScript(`document.querySelector('.wb-review-card')?.textContent.includes('提交 1234abc') === true`), false);
+  const captureDir = process.env.WORKBENCH_BETA_SMOKE_CAPTURE_DIR;
+  if (captureDir) {
+    await waitFor(activate('概览'), 'overview mode for the sync screenshot');
+    await waitFor(`document.querySelector('.wb-overview-shell') != null`, 'overview renderer for the sync screenshot');
+    writeFileSync(join(captureDir, 'pr03-overview.png'), (await webContents.capturePage()).toPNG());
+  }
+  writeFileSync(stateFile(dir), 'inbox-offline');
+  await waitFor(activate('刷新审片队列'), 'retry during isolated inbox source outage');
+  await waitFor(inboxSnapshot('!', nextRows, '展示为历史缓存'), 'stale inbox rows cannot appear as current queue count');
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('刷新审片队列'), 'confirm recovery to truly empty inbox');
+  await waitFor(`document.body.textContent.includes('当前没有待审 PR 或 Issue')`, 'fresh empty state after recovery');
+  console.log('BETA_SYNC_SNAPSHOT_PASSED');
   await waitFor(activate('巡检'), 'M2 patrol view');
   await waitFor(`(() => {
     const bar = document.querySelector('[data-testid="ai-engine-bar"]');
@@ -241,6 +274,9 @@ export async function runBetaSmoke(mainWindow, dir) {
     return Boolean(body && splitter && !splitter.classList.contains('is-hidden')
       && body.getBoundingClientRect().width < window.innerWidth * 0.6);
   })()`, 'M4 split layout active before trace drawer check');
+  if (captureDir) {
+    writeFileSync(join(captureDir, 'pr03-split.png'), (await webContents.capturePage()).toPNG());
+  }
 
   // Blocker 1 regression: in default split mode the native githubView covers the right
   // side of the window, so the trace drawer must stay inside the left .wb-pane.

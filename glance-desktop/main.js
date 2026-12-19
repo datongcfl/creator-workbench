@@ -59,6 +59,7 @@ const partsSearchCache = new Map();
 const PARTS_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
 const PARTS_SEARCH_CACHE_MAX = 30;
 let cachedRepos = { accountId: null, byKey: new Map() };
+let repoReadVersion = 0;
 let runtimeRecentErrors = [];
 
 const TOP_BAR_HEIGHT = 48;
@@ -593,10 +594,16 @@ function getCachedAccountRepo(accountId, repoKey) {
   return cachedRepos.byKey.get(repoKey) || null;
 }
 
-function partsSearchCacheKey(accountId, query, searchTerms, language) {
+function publishRepoProjection(accountId, payload, version) {
+  if (!accountVerified || accountId !== currentAccountId || accountStopped || quitting ||
+      version !== repoReadVersion || !payload || payload.stale || payload.partial || payload.truncated) return;
+  cacheAccountRepos(accountId, payload.items);
+  refreshReposIndex(accountId, payload.items);
+}
+
+function partsSearchCacheKey(accountId, query, searchTerms, language, repoKey) {
   if (!accountId) return null;
-  const terms = String(searchTerms || '').trim() || String(query || '').trim();
-  return `${accountId}|${terms.toLowerCase()}|${String(language || '').trim().toLowerCase()}`;
+  return JSON.stringify([accountId, repoKey, query, searchTerms, language]);
 }
 
 function getCachedPartsSearch(key) {
@@ -995,10 +1002,10 @@ function registerIpc() {
     const accountId = currentAccountId || await checkedAccountId();
     const cached = getCachedAccountRepo(accountId, repoKey);
     if (cached) return cached;
+    const version = ++repoReadVersion;
     const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all'));
     if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
-    cacheAccountRepos(accountId, reposPayload.items);
-    if (!reposPayload.stale && !reposPayload.partial && !reposPayload.truncated) refreshReposIndex(accountId, reposPayload.items);
+    publishRepoProjection(accountId, reposPayload, version);
     const repo = reposPayload.items.find((item) => `repo:${item.id}` === repoKey);
     if (!repo) throw new Error('目标仓库不属于当前账号');
     return repo;
@@ -1181,31 +1188,31 @@ function registerIpc() {
     return launchVSCode(folderPath);
   });
 
-  handle('workbench:load-dashboard-data', async (event, forceRefresh, requestId) => {
+  const readDashboard = async (forceRefresh, onSource) => {
+    const version = ++repoReadVersion;
     const data = await loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), {
       publicDiagnostics: true,
       onSource: (source, payload) => {
-        if (!accountStopped && source === 'repos' && Number.isSafeInteger(requestId) && trusted(event)) {
-          event.sender.send('workbench:dashboard-repos', { requestId, data: payload });
-        }
+        if (version === repoReadVersion && !accountStopped && accountVerified) onSource?.(source, payload);
       },
     });
-    if (!accountStopped && data.summary) updateBridgeOwner(data.summary.owner);
-    const dashboardRepos = data.repos?.items;
-    if (!accountStopped && Array.isArray(dashboardRepos)) {
-      try {
-        const accountId = accountVerified && currentAccountId ? currentAccountId : await checkedAccountId();
-        if (!accountStopped && accountId) {
-          cacheAccountRepos(accountId, dashboardRepos);
-          if (!data.repos?.stale && !data.repos?.partial && !data.repos?.truncated) refreshReposIndex(accountId, dashboardRepos);
-        }
-      } catch {
-        // Identity verification failures surface through the regular bridge error path.
+    // Owner and data must come from the currently verified account, not a delayed batch.
+    if (data.repos && version === repoReadVersion) {
+      if (!accountVerified && !data.repos.stale) {
+        try { await checkedAccountId(); } catch { /* Do not publish until CLI verification succeeds. */ }
       }
+      publishRepoProjection(currentAccountId, data.repos, version);
     }
-    return accountStopped ? { ...data, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
-      connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null, activity: null, inbox: null } : data;
-  });
+    if (accountStopped) return { ...data, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
+      connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null,
+      activity: null, inbox: null, patrol: null };
+    return data;
+  };
+  handle('workbench:load-dashboard-data', (event, forceRefresh, requestId) => readDashboard(forceRefresh, (source, payload) => {
+    if (source === 'repos' && Number.isSafeInteger(requestId) && trusted(event)) {
+      event.sender.send('workbench:dashboard-repos', { requestId, data: payload });
+    }
+  }));
   handle('workbench:get-inbox', async () => validateBridgePayload('inbox', await bridgeJson('/api/inbox')));
 
   handle('workbench:get-inbox-detail', (_ev, { repo, number, kind }) => {
@@ -1341,11 +1348,10 @@ function registerIpc() {
       if (repoKey) {
         const repo = await requireAccountRepo(repoKey);
         repoContext = {
-          ...(repoContext || {}),
           repoKey,
-          name: (repoContext?.name || repo.name || '').slice(0, 160),
-          language: (repoContext?.language || repo.language || '').slice(0, 60),
-          description: (repoContext?.description || repo.description || '').slice(0, 300),
+          name: (repo.name || '').slice(0, 160),
+          language: (repo.language || '').slice(0, 60),
+          description: (repo.description || '').slice(0, 300),
         };
       }
       const accountId = currentAccountId || await checkedAccountId();
@@ -1371,7 +1377,7 @@ function registerIpc() {
         onTrace: ai ? ai.record : null,
         signal: ai ? ai.signal : null,
         searchBridge: async ({ query, searchTerms, language }) => {
-          const cacheKey = partsSearchCacheKey(accountId, query, searchTerms, language);
+          const cacheKey = partsSearchCacheKey(accountId, query, searchTerms, language, repoKey);
           const cached = getCachedPartsSearch(cacheKey);
           if (cached) return cached;
           const raw = await bridgeJson('/api/parts/search', 'POST', {
@@ -1735,15 +1741,10 @@ function registerIpc() {
       if (policyRepoKey && !isValidRepoKey(policyRepoKey)) throw new Error('目标仓库 ID 无效');
       const accountId = await checkedAccountId();
       const userDataDir = app.getPath('userData');
-      const [rawPatrol, rawRepos] = await Promise.all([
-        bridgeJson(forceRefresh ? '/api/patrol?refresh=1' : '/api/patrol'),
-        bridgeJson(forceRefresh ? '/api/repos?scope=all&refresh=1' : '/api/repos?scope=all'),
-      ]);
-      const report = validateBridgePayload('patrol', rawPatrol);
-      const reposPayload = validateBridgePayload('repos', rawRepos);
-      if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
-      cacheAccountRepos(accountId, reposPayload.items);
-      if (!reposPayload.stale && !reposPayload.partial && !reposPayload.truncated) refreshReposIndex(accountId, reposPayload.items);
+      const snapshot = await readDashboard(forceRefresh);
+      if (accountStopped) throw accountChangedError();
+      const { patrol: report, repos: reposPayload } = snapshot;
+      if (!report || !reposPayload) throw new Error(snapshot.patrolError || '无法确认本次巡检数据');
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
       const memory = readAccountMemory(userDataDir, accountId);
       const policies = memory.policies.byRepo;
@@ -1813,6 +1814,7 @@ function registerIpc() {
         refreshRuntimeDiagnostics();
       }
       return {
+        snapshot,
         report: result.report,
         deltaSummary: result.deltaSummary,
         jobs: result.jobs,

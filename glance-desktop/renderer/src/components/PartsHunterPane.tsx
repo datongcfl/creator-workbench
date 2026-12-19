@@ -266,14 +266,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
           : (preserveExisting ? existingResult : null);
         let merged: PartsHuntResult = res;
         if (res.mode === 'ai' && base && Array.isArray(base.items) && base.items.length > 0) {
-          const aiByName = new Map(res.items.map((item) => [item.fullName.toLowerCase(), item]));
-          const baseNames = new Set(base.items.map((item) => item.fullName.toLowerCase()));
-          const mergedItems = base.items.map((item) => {
-            const scored = aiByName.get(item.fullName.toLowerCase());
-            return scored ? { ...item, ...scored } : item;
+          const baseByName = new Map(base.items.map((item) => [item.fullName.toLowerCase(), item]));
+          const aiNames = new Set(res.items.map((item) => item.fullName.toLowerCase()));
+          const aiItems = res.items.map((item) => {
+            const baseItem = baseByName.get(item.fullName.toLowerCase());
+            return baseItem ? { ...baseItem, ...item } : item;
           });
-          const extra = res.items.filter((item) => !baseNames.has(item.fullName.toLowerCase()));
-          merged = { ...res, items: [...mergedItems, ...extra] };
+          const ruleOnly = base.items.filter((item) => !aiNames.has(item.fullName.toLowerCase()));
+          merged = { ...res, items: [...aiItems, ...ruleOnly] };
         }
         if (!ruleBaseRef.current || ruleBaseRef.current.key !== key) {
           ruleBaseRef.current = { key, result: merged };
@@ -721,10 +721,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               {result.localContextSummary && (
                 <div className="wb-meta">本地只读上下文：{result.localContextSummary}</div>
               )}
-              {result.items.map((item, itemIndex) => {
-                const unevaluated = result.mode === 'ai'
-                  && typeof result.evaluatedCount === 'number'
-                  && itemIndex >= result.evaluatedCount;
+              {result.items.map((item) => {
+                const unevaluated = result.mode === 'ai' && typeof item.fitScore !== 'number';
                 const liveEntry = catalogByFullName.get(item.fullName.toLowerCase()) || null;
                 const liveCatalogEntry = catalogView(liveEntry);
                 const stance = liveEntry?.stance;

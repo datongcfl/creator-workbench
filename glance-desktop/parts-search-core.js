@@ -1,11 +1,5 @@
 // Shared, pure read-only GitHub parts search helpers.
 // Used by both glance-github/github-bridge.mjs and glance-desktop/workbench-mcp.mjs.
-const SEARCH_QUALIFIERS = new Set([
-  'is', 'org', 'user', 'repo', 'in', 'stars', 'language', 'fork', 'archived',
-  'topic', 'license', 'created', 'pushed', 'size', 'mirror', 'template',
-  'good-first-issues', 'help-wanted-issues',
-]);
-
 const SAFE_LICENSES = new Set(['mit', 'apache-2.0', 'bsd-2-clause', 'bsd-3-clause', 'isc']);
 const FULL_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GITHUB_REPO_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/;
@@ -48,6 +42,9 @@ function buildPartsSearchQuery({ query, searchTerms, language, starsMin = 0 } = 
   const cleanLang = cleanLanguage(language);
   const freeText = String(searchTerms || '').trim() || String(query || '').trim();
   const tokens = tokenizeQuery(freeText, cleanLang);
+  if (tokens.length === 0) {
+    throw new Error('请输入有效的配件关键词（不要只填写 is:、org: 等搜索限定词）');
+  }
   const floor = Number.isFinite(Number(starsMin)) && Number(starsMin) > 0
     ? Math.floor(Number(starsMin))
     : 0;
@@ -172,7 +169,6 @@ async function searchPartsWithLadder({
 }
 
 module.exports = {
-  SEARCH_QUALIFIERS,
   SAFE_LICENSES,
   FULL_NAME_RE,
   GITHUB_REPO_URL_RE,

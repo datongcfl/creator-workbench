@@ -1023,22 +1023,30 @@ class AgentEngine {
     let result;
     const controller = new AbortController();
     let cancelPoll = null;
-    const cancelledError = () => {
-      const error = new Error('GH_ACCOUNT_CHANGED|账号已变更或工作台正在退出，已中止 AI 审片');
-      error.code = 'GH_ACCOUNT_CHANGED';
+    const accountCancelled = () => typeof options.isCancelled === 'function' && Boolean(options.isCancelled());
+    const externalAborted = () => Boolean(options.signal && options.signal.aborted);
+    const anyCancelled = () => accountCancelled() || externalAborted();
+    const cancelErrorFor = () => {
+      if (accountCancelled()) {
+        const error = new Error('GH_ACCOUNT_CHANGED|账号已变更或工作台正在退出，已中止 AI 审片');
+        error.code = 'GH_ACCOUNT_CHANGED';
+        return error;
+      }
+      const error = new Error('AI_RUN_CANCELLED|已取消本次 AI 审片');
+      error.code = 'AI_RUN_CANCELLED';
       return error;
     };
     try {
-      if (typeof options.isCancelled === 'function') {
-        if (options.isCancelled()) throw cancelledError();
+      if (anyCancelled()) throw cancelErrorFor();
+      if (typeof options.isCancelled === 'function' || options.signal) {
         cancelPoll = setInterval(() => {
-          if (typeof options.isCancelled === 'function' && options.isCancelled()) {
+          if (anyCancelled()) {
             try { controller.abort(); } catch { /* ignore abort errors */ }
           }
         }, 200);
       }
       const raw = await this.callProvider(provider, systemPrompt, userPrompt, 700, controller.signal);
-      if (typeof options.isCancelled === 'function' && options.isCancelled()) throw cancelledError();
+      if (anyCancelled()) throw cancelErrorFor();
       rawText = typeof raw === 'string' ? raw : '';
       let parsed;
       try {
@@ -1062,7 +1070,7 @@ class AgentEngine {
       };
       parsedSummary = clipSummary(result.summary, 500);
     } catch (err) {
-      const cancelled = (typeof options.isCancelled === 'function' && options.isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+      const cancelled = anyCancelled() || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED';
       traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
       if (!rawText && typeof err?.rawOutput === 'string') rawText = err.rawOutput;
       stderrPreview = typeof err?.stderrPreview === 'string' ? err.stderrPreview : '';
@@ -1077,7 +1085,7 @@ class AgentEngine {
     } finally {
       if (cancelPoll) clearInterval(cancelPoll);
     }
-    if (traceStatus === 'ok' && typeof options.isCancelled === 'function' && options.isCancelled()) {
+    if (traceStatus === 'ok' && anyCancelled()) {
       traceStatus = 'aborted';
       traceError = '已中止本轮调用';
       result = { ...ruleResult, aiError: traceError, aiRawReply };
@@ -1112,7 +1120,7 @@ class AgentEngine {
       } catch { /* trace failure must not hide review */ }
     }
     if (traceStatus === 'aborted') {
-      throw cancelledError();
+      throw cancelErrorFor();
     }
     return {
       ...result,
@@ -1172,21 +1180,30 @@ class AgentEngine {
 
     const controller = new AbortController();
     let cancelPoll = null;
-    if (typeof options.isCancelled === 'function') {
+    const accountCancelled = () => typeof options.isCancelled === 'function' && Boolean(options.isCancelled());
+    const externalAborted = () => Boolean(options.signal && options.signal.aborted);
+    const anyCancelled = () => accountCancelled() || externalAborted();
+    const cancelErrorFor = () => {
+      if (accountCancelled()) {
+        const error = new Error('GH_ACCOUNT_CHANGED|账号已变更或工作台正在退出，已中止 AI 巡检总结');
+        error.code = 'GH_ACCOUNT_CHANGED';
+        return error;
+      }
+      const error = new Error('AI_RUN_CANCELLED|已取消本次 AI 巡检总结');
+      error.code = 'AI_RUN_CANCELLED';
+      return error;
+    };
+    if (typeof options.isCancelled === 'function' || options.signal) {
       cancelPoll = setInterval(() => {
-        if (typeof options.isCancelled === 'function' && options.isCancelled()) {
+        if (anyCancelled()) {
           try { controller.abort(); } catch { /* ignore abort errors */ }
         }
       }, 200);
     }
     try {
-      if (typeof options.isCancelled === 'function' && options.isCancelled()) {
-        throw new Error('已中止本轮调用');
-      }
+      if (anyCancelled()) throw cancelErrorFor();
       const raw = await this.callProvider(provider, systemPrompt, userPrompt, 500, controller.signal);
-      if (typeof options.isCancelled === 'function' && options.isCancelled()) {
-        throw new Error('已中止本轮调用');
-      }
+      if (anyCancelled()) throw cancelErrorFor();
       const finishedAt = new Date().toISOString();
       const durationMs = Date.now() - start;
       const summary = AiTraceStore.appendTrace(this.userDataDir, {
@@ -1211,7 +1228,7 @@ class AgentEngine {
     } catch (err) {
       const finishedAt = new Date().toISOString();
       const durationMs = Date.now() - start;
-      const cancelled = (typeof options.isCancelled === 'function' && options.isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+      const cancelled = anyCancelled() || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED';
       const message = cancelled
         ? '已中止本轮调用'
         : redactSensitiveText(err?.message || 'AI 巡检总结失败', 600);
@@ -1225,6 +1242,7 @@ class AgentEngine {
         parsedSummary: '',
         error: message,
       });
+      if (cancelled) throw cancelErrorFor();
       return {
         ...patrolData,
         aiSummary: null,

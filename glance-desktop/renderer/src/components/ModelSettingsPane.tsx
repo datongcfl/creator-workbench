@@ -318,7 +318,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
     }
     try {
       await navigator.clipboard.writeText(snippet);
-      onNotify('已复制对外只读 MCP 配置');
+      onNotify(mcpLocalActionsEnabled ? '已复制 12 工具 MCP 配置（已授权受控本地动作）' : '已复制只读 12 工具 MCP 配置');
     } catch (err) {
       onNotify(friendlyModelError(err, '复制 MCP 配置失败'), 'error');
     }
@@ -345,7 +345,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
 
   const handleProbeMcp = async () => {
     if (typeof window.workbenchAPI?.probeWorkbenchMcp !== 'function') {
-      const message = '当前会话不支持自检对外只读 MCP';
+      const message = '当前会话不支持自检 12 工具 MCP';
       setMcpProbe({ ok: false, latencyMs: 0, toolCount: 0, tools: [], diagnosticsOk: false, error: message });
       onNotify(message, 'error');
       return;
@@ -355,14 +355,15 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       const res = await window.workbenchAPI.probeWorkbenchMcp();
       if (!mountedRef.current) return;
       setMcpProbe(res);
+      const modeLabel = mcpLocalActionsEnabled ? '已授权受控本地动作的 12 工具 MCP' : '只读 12 工具 MCP';
       if (res.ok) {
-        onNotify(`只读 MCP 自检通过：${res.toolCount} 个工具，诊断快照${res.diagnosticsOk ? '正常' : '异常'}（${res.latencyMs}ms）`);
+        onNotify(`${modeLabel} 自检通过：${res.toolCount} 个工具，诊断快照${res.diagnosticsOk ? '正常' : '异常'}（${res.latencyMs}ms）`);
       } else {
-        onNotify(`只读 MCP 自检失败：${res.error || '请查看详情'}`, 'error');
+        onNotify(`${modeLabel} 自检失败：${res.error || '请查看详情'}`, 'error');
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      const message = friendlyModelError(err, '只读 MCP 自检失败');
+      const message = friendlyModelError(err, 'MCP 自检失败');
       setMcpProbe({ ok: false, latencyMs: 0, toolCount: 0, tools: [], diagnosticsOk: false, error: message });
       onNotify(message, 'error');
     } finally {

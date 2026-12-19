@@ -58,6 +58,12 @@ function cancelledError() {
   return error;
 }
 
+function userCancelledError() {
+  const error = new Error('AI_RUN_CANCELLED|已取消本次 AI 维护规划');
+  error.code = 'AI_RUN_CANCELLED';
+  return error;
+}
+
 function fingerprintFinding(repoKey, category, finding) {
   const key = finding && (finding.id || finding.title) ? String(finding.id || finding.title) : '';
   return hashText(`${repoKey}|${category}|${key}`);
@@ -402,10 +408,15 @@ async function generatePatrolJobs(options = {}) {
     now = () => new Date(),
     aiTimeoutMs = 45000,
     isCancelled = () => false,
+    signal = null,
     onTrace = null,
   } = options;
+  const accountCancelled = () => typeof isCancelled === 'function' && Boolean(isCancelled());
+  const externalAborted = () => Boolean(signal && signal.aborted);
+  const anyCancelled = () => accountCancelled() || externalAborted();
+  const cancelErrorFor = () => (accountCancelled() ? cancelledError() : userCancelledError());
   const checkCancelled = () => {
-    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+    if (anyCancelled()) throw cancelErrorFor();
   };
   checkCancelled();
   if (!isRecord(report)) throw new Error('巡检报告无效，无法生成维护工单');
@@ -641,9 +652,9 @@ async function generatePatrolJobs(options = {}) {
           recentRejected,
           rules,
         });
-        if (typeof isCancelled === 'function') {
+        if (typeof isCancelled === 'function' || signal) {
           cancelPoll = setInterval(() => {
-            if (isCancelled()) controller.abort();
+            if (anyCancelled()) controller.abort();
           }, 200);
         }
         const raw = await withTimeout(
@@ -652,6 +663,7 @@ async function generatePatrolJobs(options = {}) {
           aiTimeoutMs,
           () => controller.abort(),
         );
+        checkCancelled();
         rawText = typeof raw === 'string' ? raw : '';
         const parsed = typeof raw === 'string' ? extractJsonSafe(raw) : null;
         if (!isRecord(parsed) || !Array.isArray(parsed.jobs)) {
@@ -684,7 +696,7 @@ async function generatePatrolJobs(options = {}) {
         aiRawReply = null;
         parsedSummary = clip(`已生成 ${aiJobs.length} 条 AI 工单${aiSummary ? `：${aiSummary}` : ''}`, 500);
       } catch (err) {
-        const cancelled = (typeof isCancelled === 'function' && isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+        const cancelled = anyCancelled() || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED';
         traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
         const rawFromErr = typeof err?.rawOutput === 'string' ? err.rawOutput : '';
         if (!rawText && rawFromErr) rawText = rawFromErr;
@@ -1026,6 +1038,7 @@ async function createPartIntegrationJob(options = {}) {
     scanRepository = scanLocalRepository,
     now = () => new Date(),
     isCancelled = () => false,
+    generatedBy = null,
   } = options;
   const checkCancelled = () => {
     if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
@@ -1151,7 +1164,7 @@ async function createPartIntegrationJob(options = {}) {
     origin: 'parts',
     gateLevel,
     partRef,
-    generatedBy: { mode: 'rule', providerName: null, providerKind: null, traceId: null },
+    generatedBy: isRecord(generatedBy) ? { ...generatedBy } : { mode: 'rule', providerName: null, providerKind: null, traceId: null },
     title,
     rationale,
     assignedProviderId: assigned.id,
@@ -1189,6 +1202,7 @@ async function createManualWorkOrder(options = {}) {
     scanRepository = scanLocalRepository,
     now = () => new Date(),
     isCancelled = () => false,
+    generatedBy = null,
   } = options;
   const checkCancelled = () => {
     if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
@@ -1300,7 +1314,7 @@ async function createManualWorkOrder(options = {}) {
     origin: 'manual',
     gateLevel,
     partRef: null,
-    generatedBy: { mode: 'rule', providerName: null, providerKind: null, traceId: null },
+    generatedBy: isRecord(generatedBy) ? { ...generatedBy } : { mode: 'rule', providerName: null, providerKind: null, traceId: null },
     title: clip(titleText, 200),
     rationale: clip(rationaleText || `人工新建工单：${titleText}`, 2000),
     assignedProviderId: assigned.id,

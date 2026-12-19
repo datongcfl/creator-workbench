@@ -603,18 +603,23 @@ async function executeLocalAction(name, input) {
       delete payload.caller;
       delete payload.appendNote;
       if (Object.hasOwn(payload, 'note') && typeof payload.note !== 'string') throw new Error('配件备注无效');
-      if (input.appendNote !== false && typeof payload.note === 'string' && payload.note.trim()) {
-        const newNote = payload.note.trim();
-        const oldNote = existing?.note?.trim() || '';
-        if (oldNote) {
-          if (oldNote.includes(newNote)) {
-            payload.note = oldNote;
-          } else {
-            const room = 1000 - oldNote.length - 1;
-            payload.note = room > 0 ? `${oldNote}\n${newNote.slice(0, room)}` : oldNote;
-          }
+      if (input.appendNote !== false && typeof payload.note === 'string') {
+        if (!payload.note.trim()) {
+          // Default append mode must never wipe an existing manual note with an empty update.
+          delete payload.note;
         } else {
-          payload.note = newNote;
+          const newNote = payload.note.trim();
+          const oldNote = existing?.note?.trim() || '';
+          if (oldNote) {
+            if (oldNote.includes(newNote)) {
+              payload.note = oldNote;
+            } else {
+              const room = 1000 - oldNote.length - 1;
+              payload.note = room > 0 ? `${oldNote}\n${newNote.slice(0, room)}` : oldNote;
+            }
+          } else {
+            payload.note = newNote;
+          }
         }
       }
       if (Object.hasOwn(input, 'removeAdoptedRepos')) {
@@ -651,6 +656,8 @@ async function executeLocalAction(name, input) {
       const repo = { id: repoItem.id, name: repoItem.name };
       const memory = readAccountMemory(USER_DATA_DIR, accountId);
       const policyByRepo = memory.policies?.byRepo?.[repoKey] || null;
+      const caller = clip(input.caller || 'External MCP Agent', 160) || 'External MCP Agent';
+      const generatedBy = { mode: 'mcp', providerName: caller, providerKind: null, traceId: null };
       let result;
       if (input.origin === 'parts') {
         if (!input.part || typeof input.part !== 'object' || Array.isArray(input.part)) {
@@ -669,6 +676,7 @@ async function executeLocalAction(name, input) {
           gateLevel,
           provider: null,
           getProviderById: null,
+          generatedBy,
         });
       } else {
         const rationale = input.rationale == null ? '' : input.rationale;
@@ -685,19 +693,15 @@ async function executeLocalAction(name, input) {
           rationale,
           proposedSteps: input.proposedSteps,
           preferredProviderId: policyByRepo?.preferredProviderId || null,
+          generatedBy,
         });
       }
-      const caller = clip(input.caller || 'External MCP Agent', 160) || 'External MCP Agent';
-      const generatedBy = { mode: 'mcp', providerName: caller, providerKind: null, traceId: null };
-      const forcedJob = { ...result.job, status: 'ready', generatedBy };
-      const nextJobs = result.jobs.map((job) => (job.id === forcedJob.id ? forcedJob : job));
-      writeMemoryFile(USER_DATA_DIR, accountId, 'jobs', { version: 1, jobs: nextJobs });
       return {
         accountId,
         created: true,
         deduplicated: Boolean(result.deduplicated),
-        job: forcedJob,
-        auditMeta: { repoKey, target: forcedJob.id },
+        job: result.job,
+        auditMeta: { repoKey, target: result.job.id },
       };
     }
 

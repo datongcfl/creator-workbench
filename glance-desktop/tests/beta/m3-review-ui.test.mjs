@@ -214,6 +214,72 @@ test('M3 parts hunter shows AI score once and renders AI difficulty', async () =
   assert.equal(body.includes('AI 适配评分'), false);
 });
 
+test('M3.6 parts hunter keeps AI order, appends rule-only items and marks unevaluated by fitScore', async () => {
+  const item = (fullName, fitScore) => ({
+    fullName,
+    url: `https://github.com/${fullName}`,
+    description: `desc ${fullName}`,
+    language: 'TypeScript',
+    starsText: '2',
+    safeLicense: true,
+    activeRecently: true,
+    alreadyStarred: false,
+    starState: 'not-starred',
+    difficulty: '低',
+    fitReason: '适配说明',
+    caution: '',
+    ...(typeof fitScore === 'number' ? { fitScore } : {}),
+  });
+  const baseItems = [item('owner/a'), item('owner/z'), item('owner/b'), item('owner/x')];
+  const aiItems = [item('owner/a', 80), item('owner/z'), item('owner/x', 90)];
+  let calls = 0;
+  const api = {
+    getPartsCatalog: async () => [],
+    huntParts: async (params) => {
+      calls += 1;
+      if (!params.useAi) {
+        return { mode: 'rule', effectiveQuery: 'part', truncated: false, items: baseItems };
+      }
+      return {
+        mode: 'ai',
+        providerName: 'Demo',
+        effectiveQuery: 'part',
+        truncated: false,
+        evaluatedCount: 2,
+        items: aiItems,
+      };
+    },
+  };
+  const view = component('PartsHunterPane', api);
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop, hasActiveModel: true };
+  let tree = view.render(props);
+  await view.effects();
+  tree = view.render(props);
+  nodes(tree).find(node => node.props.label === '搜索开源配件').props.onChange('part');
+  tree = view.render(props);
+  button(tree, 'AI 选型推荐').props.onClick();
+  await tick();
+  await tick();
+  tree = view.render(props);
+  assert.equal(calls, 2, 'progressive AI flow runs the rule search before AI scoring');
+  const cards = nodes(tree).filter(node => node.props?.['data-testid'] === 'parts-card');
+  const titleOf = (card) => text(nodes(card).find(node => node.props?.className === 'wb-repo-title'));
+  assert.deepEqual(cards.map(titleOf), ['owner/a', 'owner/z', 'owner/x', 'owner/b']);
+
+  const cardA = text(cards[0]);
+  assert.ok(badgeLabels(cards[0]).includes('匹配 80'));
+  assert.equal(cardA.includes('未纳入本次 AI 评估'), false);
+  const cardZ = text(cards[1]);
+  assert.equal(badgeLabels(cards[1]).some(label => String(label).startsWith('匹配 ')), false);
+  assert.match(cardZ, /未纳入本次 AI 评估/);
+  const cardX = text(cards[2]);
+  assert.ok(badgeLabels(cards[2]).includes('匹配 90'));
+  assert.equal(cardX.includes('未纳入本次 AI 评估'), false, 'a scored item sunk after rule-only or avoid items must not be marked unevaluated');
+  assert.match(cardX, /适配说明/);
+  const cardB = text(cards[3]);
+  assert.match(cardB, /未纳入本次 AI 评估/);
+});
+
 test('M3 review nits keep tab label clean, omit disabled star button and guard PatrolPane unmount', () => {
   const parts = readFileSync(fileURLToPath(new URL('../../renderer/src/components/PartsHunterPane.tsx', import.meta.url)), 'utf8');
   const patrol = readFileSync(fileURLToPath(new URL('../../renderer/src/components/PatrolPane.tsx', import.meta.url)), 'utf8');

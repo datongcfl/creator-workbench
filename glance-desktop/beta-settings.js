@@ -3,7 +3,7 @@ const { readJson, writeJson } = require('./guarded-json');
 const hours = (value) => [0, 24, 168].includes(value);
 const valid = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
   hours(value.autoPatrolHours) &&
-  typeof value.mcpLocalActionsEnabled === 'boolean' &&
+  (!Object.hasOwn(value, 'mcpLocalActionsEnabled') || typeof value.mcpLocalActionsEnabled === 'boolean') &&
   Object.keys(value).every((key) => key === 'autoPatrolHours' || key === 'mcpLocalActionsEnabled'));
 function readBetaSettings(dir, legacyHours = 0) {
   const stored = readJson(

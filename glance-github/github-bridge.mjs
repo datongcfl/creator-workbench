@@ -1169,10 +1169,12 @@ export function createBridge(options = {}) {
 
   async function searchParts({ query, searchTerms, language, minStars }) {
     const fallbackTerms = fallbackSearchTerms(query);
+    const providedTerms = typeof searchTerms === 'string' ? searchTerms.trim() : '';
+    const effectiveTerms = providedTerms || fallbackTerms;
     const requestedFloor = Number(minStars) > 0 ? Math.floor(Number(minStars)) : 100;
     const initial = partsSearchCore.buildPartsSearchQuery({
       query,
-      searchTerms: fallbackTerms,
+      searchTerms: effectiveTerms,
       language,
       starsMin: requestedFloor,
     });
@@ -1187,13 +1189,13 @@ export function createBridge(options = {}) {
     const ladder = await partsSearchCore.searchPartsWithLadder({
       runGhJson: (args, options) => runGhJson(args, options),
       query,
-      searchTerms: fallbackTerms,
+      searchTerms: effectiveTerms,
       language,
       minStars: requestedFloor,
       timeoutMs: 10000,
       now,
     });
-    const effectiveQuery = ladder.effectiveQuery || fallbackTerms || String(query || '').trim() || 'react';
+    const effectiveQuery = ladder.effectiveQuery || effectiveTerms || String(query || '').trim() || 'react';
     const raw = ladder.items;
 
     let data;

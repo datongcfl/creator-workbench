@@ -207,6 +207,11 @@ const NATIVE_CLI_RESOLVERS = {
   agy() { return null; },
 };
 
+function nodeModulesDirForPackageRoot(packageRoot) {
+  const parentDir = path.dirname(packageRoot);
+  return path.basename(parentDir).startsWith('@') ? path.dirname(parentDir) : parentDir;
+}
+
 function resolveKnownNativeCliFromShim(shimPath, stem) {
   if (process.platform !== 'win32') return null;
   const name = String(stem || '').toLowerCase();
@@ -226,7 +231,7 @@ function resolveKnownNativeCliFromShim(shimPath, stem) {
     : [name];
   const packageRoot = findPackageRootFromEntry(entry, expectedNames);
   if (!packageRoot) return null;
-  const nodeModulesDir = path.dirname(path.dirname(packageRoot));
+  const nodeModulesDir = nodeModulesDirForPackageRoot(packageRoot);
   try {
     return resolver({ packageRoot, nodeModulesDir, allowedRoots, entryPath: entry });
   } catch {
@@ -277,6 +282,7 @@ module.exports = {
   selectExecutableCandidate,
   resolveSafeCommand,
   resolveKnownNativeCliFromShim,
+  nodeModulesDirForPackageRoot,
   extractNodeEntryFromCmdShim,
   SAFE_WINDOWS_SHIMS,
 };

@@ -599,8 +599,8 @@ async function bridgeJsonRaw(pathname, method = 'GET', body = undefined, { signa
   if (decoded.json?.code === 'GH_ACCOUNT_CHANGED') stopForAccountChange();
   return accountStopped ? stoppedReply() : decoded;
 }
-async function bridgeJson(pathname, method = 'GET', body = undefined) {
-  const { ok, status, json } = await bridgeJsonRaw(pathname, method, body);
+async function bridgeJson(pathname, method = 'GET', body = undefined, options = {}) {
+  const { ok, status, json } = await bridgeJsonRaw(pathname, method, body, options);
   if (!ok) throw new Error(status === 403 ? '该操作在当前只读会话中不可用' : firstRunNotice(json?.code).title);
   return json;
 }
@@ -1139,7 +1139,8 @@ function registerIpc() {
           accountId,
           repoName,
           onTrace: traceRec.record,
-          isCancelled: () => Boolean(accountStopped || quitting || aiRun.controller.signal.aborted),
+          signal: aiRun.controller.signal,
+          isCancelled: () => Boolean(accountStopped || quitting),
         });
         if (accountStopped || quitting) throw accountChangedError();
         finishAiRun(aiRun.id, traceRec.getLatest());
@@ -1151,7 +1152,7 @@ function registerIpc() {
             await traceRec.record({
               taskType: 'inbox_review',
               taskLabel,
-              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' ? 'aborted' : 'error',
+              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED' ? 'aborted' : 'error',
               startedAt,
               finishedAt: new Date().toISOString(),
               durationMs: 0,
@@ -1337,7 +1338,8 @@ function registerIpc() {
         const result = await agentEngine.runDeepPatrol(patrolData, true, {
           accountId,
           provider,
-          isCancelled: () => Boolean(accountStopped || quitting || aiRun.controller.signal.aborted),
+          signal: aiRun.controller.signal,
+          isCancelled: () => Boolean(accountStopped || quitting),
         });
         if (accountStopped || quitting) throw accountChangedError();
         let latest = null;
@@ -1466,13 +1468,13 @@ function registerIpc() {
               query,
               searchTerms,
               ...(language ? { language } : {}),
-            });
+            }, { signal: AbortSignal.timeout(25000) });
             if (accountStopped || quitting) throw accountChangedError();
             const validated = validateBridgePayload('parts', raw);
             setCachedPartsSearch(cacheKey, validated);
             return validated;
           },
-          isCancelled: () => Boolean(accountStopped || quitting || aiRun?.controller.signal.aborted),
+          isCancelled: () => Boolean(accountStopped || quitting),
         });
         if (accountStopped || quitting) throw accountChangedError();
         if (useAi) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
@@ -1484,7 +1486,7 @@ function registerIpc() {
             await traceRec.record({
               taskType: 'parts_search_terms',
               taskLabel: firstStepLabel,
-              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' ? 'aborted' : 'error',
+              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED' ? 'aborted' : 'error',
               startedAt: new Date().toISOString(),
               finishedAt: new Date().toISOString(),
               durationMs: 0,
@@ -1875,7 +1877,8 @@ function registerIpc() {
         callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
           agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
         onTrace: traceRec ? traceRec.record : null,
-        isCancelled: () => Boolean(accountStopped || quitting || aiRun?.controller.signal.aborted),
+        signal: aiRun ? aiRun.controller.signal : null,
+        isCancelled: () => Boolean(accountStopped || quitting),
       });
       if (accountStopped || quitting) {
         throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
@@ -1909,7 +1912,7 @@ function registerIpc() {
           await traceRec.record({
             taskType: 'patrol_plan',
             taskLabel: 'AI 维护规划',
-            status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' ? 'aborted' : 'error',
+            status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED' ? 'aborted' : 'error',
             startedAt: new Date().toISOString(),
             finishedAt: new Date().toISOString(),
             durationMs: 0,

@@ -649,6 +649,18 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
     assert.equal(savedExisting.data.item.stance, 'watch');
     assert.deepEqual(savedExisting.data.item.adoptedInRepos, ['repo:1010']);
 
+    for (const blank of ['', '   ']) {
+      const blankNote = await callTool(client, 'workbench_save_part_catalog_item', {
+        fullName: 'owner/kit',
+        url: 'https://github.com/owner/kit',
+        stance: 'watch',
+        note: blank,
+        caller: 'MCP Agent A',
+      });
+      assert.equal(blankNote.error, undefined);
+      assert.equal(blankNote.data.item.note, '用户手工备注：必须保留\n外部 Agent 新增备注', 'blank note in default append mode must preserve the existing note');
+    }
+
     const savedNew = await callTool(client, 'workbench_save_part_catalog_item', {
       fullName: 'owner/new-kit',
       url: 'https://github.com/owner/new-kit',
@@ -718,6 +730,30 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
     assert.equal(orders.data.totalCount, 2);
     assert.ok(orders.data.items.every((job) => job.status === 'ready'));
     assert.ok(orders.data.items.every((job) => job.generatedBy.mode === 'mcp'));
+
+    const jobsBeforeDispatch = memory.readMemoryFile(dir, '101', 'jobs');
+    jobsBeforeDispatch.jobs.find((job) => job.id === manualOrder.data.job.id).status = 'dispatched';
+    memory.writeMemoryFile(dir, '101', 'jobs', jobsBeforeDispatch);
+    const dedupedOrder = await callTool(client, 'workbench_create_work_order', {
+      repoKey: 'repo:1010',
+      origin: 'manual',
+      category: 'feature',
+      priority: 'P1',
+      title: 'MCP 手工工单',
+      rationale: '背景',
+      proposedSteps: ['步骤一'],
+      caller: 'MCP Agent C',
+    });
+    assert.equal(dedupedOrder.error, undefined);
+    assert.equal(dedupedOrder.data.deduplicated, true);
+    assert.equal(dedupedOrder.data.job.status, 'dispatched', 'dedupe must not downgrade an active dispatched work order');
+    assert.equal(dedupedOrder.data.job.generatedBy.mode, 'mcp');
+    assert.equal(dedupedOrder.data.job.generatedBy.providerName, 'MCP Agent B', 'dedupe must keep the original attribution');
+    const jobsAfterDedupe = memory.readMemoryFile(dir, '101', 'jobs');
+    assert.equal(jobsAfterDedupe.jobs.length, 2);
+    const storedDispatched = jobsAfterDedupe.jobs.find((job) => job.id === manualOrder.data.job.id);
+    assert.equal(storedDispatched.status, 'dispatched');
+    assert.equal(storedDispatched.generatedBy.providerName, 'MCP Agent B');
 
     const added = await callTool(client, 'workbench_add_guardrail', {
       scope: 'repo:1010', rule: 'MCP 新增红线：禁止引入 GPL 依赖', caller: 'MCP Agent A',

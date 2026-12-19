@@ -151,7 +151,12 @@ export interface InboxDetail {
 
 export interface ReviewCard {
   mode: 'rule' | 'ai';
-  providerName?: string;
+  providerId?: string | null;
+  providerName?: string | null;
+  providerKind?: 'cli' | 'api' | null;
+  durationMs?: number;
+  traceId?: string | null;
+  aiRawReply?: string | null;
   verdict: 'approve' | 'changes' | 'reject';
   summary: string;
   risks: string[];
@@ -285,6 +290,13 @@ export interface PartCatalogInput {
   adoptedInRepos?: string[];
 }
 
+export interface JobGeneratedBy {
+  mode: 'rule' | 'ai';
+  providerName: string | null;
+  providerKind: 'api' | 'cli' | null;
+  traceId: string | null;
+}
+
 export interface MaintenanceJob {
   id: string;
   fingerprint: string;
@@ -305,6 +317,7 @@ export interface MaintenanceJob {
   origin?: JobOrigin;
   gateLevel?: GateLevel;
   partRef?: PartRef | null;
+  generatedBy?: JobGeneratedBy | null;
 }
 
 export interface PatrolWorkspace {
@@ -331,7 +344,13 @@ export interface GeneratePatrolJobsResult {
   deltaSummary: PatrolDeltaSummary;
   jobs: MaintenanceJob[];
   aiUsed: boolean;
+  providerId?: string | null;
   providerName: string | null;
+  providerKind?: 'cli' | 'api' | null;
+  aiSummary?: string | null;
+  aiRawReply?: string | null;
+  durationMs?: number;
+  traceId?: string | null;
   aiError: string | null;
 }
 
@@ -364,7 +383,13 @@ export interface PartCandidate {
 
 export interface PartsHuntResult {
   mode: 'rule' | 'ai';
+  providerId?: string | null;
   providerName?: string | null;
+  providerKind?: 'cli' | 'api' | null;
+  aiSummary?: string | null;
+  aiRawReply?: string | null;
+  durationMs?: number;
+  traceId?: string | null;
   aiError?: string | null;
   effectiveQuery: string;
   localContextSummary?: string | null;
@@ -424,7 +449,64 @@ export interface McpProbeResult {
   latencyMs: number;
   toolCount: number;
   tools: Array<{ name: string; description: string }>;
-  error?: string;
+  diagnosticsOk?: boolean;
+  error?: string | null;
+}
+
+export interface OutboundMcpInfo {
+  scriptPath: string;
+  userDataDir: string;
+  configSnippet: string;
+}
+
+export interface AiTraceSummary {
+  id: string;
+  taskType: 'patrol_plan' | 'patrol_summary' | 'parts_search_terms' | 'parts_eval' | 'inbox_review' | 'model_test';
+  taskLabel: string;
+  accountId: string | null;
+  repoKey: string | null;
+  repoName: string;
+  providerId: string | null;
+  providerName: string | null;
+  providerKind: 'api' | 'cli' | null;
+  providerTarget: string;
+  status: 'ok' | 'fallback' | 'error' | 'aborted';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  parsedSummary: string;
+  error: string | null;
+}
+
+export interface AiTraceEntry extends AiTraceSummary {
+  systemPromptPreview: string;
+  inputSummary: string;
+  rawOutput: string;
+  stderrPreview: string;
+}
+
+export interface AiTraceListResult {
+  items: AiTraceSummary[];
+  parseErrorCount: number;
+}
+
+export interface AiActiveRun {
+  id: string;
+  taskType: string;
+  taskLabel: string;
+  stepLabel: string;
+  providerId: string | null;
+  providerName: string | null;
+  providerKind: 'api' | 'cli' | null;
+  accountId: string | null;
+  repoKey: string | null;
+  repoName: string;
+  startedAt: string;
+}
+
+export interface AiActivityPayload {
+  activeRun: AiActiveRun | null;
+  latestTrace: AiTraceSummary | null;
 }
 
 export interface McpConfigPublic {
@@ -667,6 +749,7 @@ export interface WorkbenchAPI {
   onState: (callback: (state: WorkbenchState) => void) => () => void;
   onFocusSearch: (callback: () => void) => () => void;
   onToggleAppearance: (callback: () => void) => () => void;
+  onAiActivity: (callback: (payload: AiActivityPayload) => void) => () => void;
   getRepoMeta: () => Promise<RepoMetaMap>;
   previewLegacyRepoMeta: () => Promise<LegacyRepoPreview>;
   confirmLegacyRepoMeta: (revision: string, claim: LegacyRepoClaim) => Promise<RepoMetaMap>;
@@ -690,7 +773,7 @@ export interface WorkbenchAPI {
     items: InboxItem[];
   }>;
   getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
-  reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
+  reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
   approveInboxItem: (params: {
     repo: string;
     number: number;
@@ -723,6 +806,7 @@ export interface WorkbenchAPI {
     repoContext?: { name?: string; language?: string; description?: string; repoKey?: string } | null;
     useAi?: boolean;
     repoKey?: string | null;
+    providerId?: string | null;
   }) => Promise<PartsHuntResult>;
   getPartsCatalog: () => Promise<PartCatalogEntry[]>;
   savePartCatalogItem: (input: PartCatalogInput) => Promise<PartCatalogEntry[]>;
@@ -752,16 +836,29 @@ export interface WorkbenchAPI {
   saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
   deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;
   setActiveModel: (id: string) => Promise<ModelConfigPublic>;
-  testModelProvider: (id: string) => Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>;
+  testModelProvider: (id: string) => Promise<{
+    ok: boolean;
+    latencyMs: number;
+    reply?: string;
+    error?: string | null;
+    providerId?: string | null;
+    providerName?: string | null;
+    providerKind?: 'api' | 'cli' | null;
+    traceId?: string | null;
+  }>;
   detectLocalClis: () => Promise<LocalCliCandidate[]>;
   updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number }) => Promise<ModelConfigPublic>;
   getPatrolWorkspace: () => Promise<PatrolWorkspace>;
   savePatrolPolicy: (repoKey: string, patch: Partial<PatrolPolicy>) => Promise<PatrolPoliciesMap>;
   savePatrolRule: (ruleInput: Partial<PatrolRule> & { deleteId?: string }) => Promise<PatrolRule[]>;
   saveRepoGuardrail: (repoKey: string, guardrailInput: { id?: string; rule?: string; active?: boolean; delete?: boolean; deleteId?: string; source?: string }) => Promise<GuardrailMap>;
-  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string }) => Promise<GeneratePatrolJobsResult>;
+  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string; providerId?: string | null }) => Promise<GeneratePatrolJobsResult>;
   updateMaintenanceJob: (jobId: string, patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean; markPartAvoid?: boolean }) => Promise<{ jobs: MaintenanceJob[]; guardrails: GuardrailMap; partsCatalog: PartCatalogEntry[] }>;
   getAuditLog: (params?: { limit?: number; repo?: string }) => Promise<AuditLogResponse>;
+  getAiTraces: (params?: { limit?: number; taskType?: string | null; status?: string | null }) => Promise<AiTraceListResult>;
+  getAiTraceDetail: (id: string) => Promise<AiTraceEntry | null>;
+  getOutboundMcpInfo: () => Promise<OutboundMcpInfo>;
+  probeWorkbenchMcp: () => Promise<McpProbeResult>;
 }
 
 declare global {

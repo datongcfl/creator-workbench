@@ -423,6 +423,9 @@ export const App: React.FC = () => {
       return (
         <InboxPane
           hasActiveModel={hasActiveModel}
+          modelConfig={modelConfig}
+          onConfigChange={setModelConfig}
+          onOpenAccess={() => setLeftSection('models')}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onCountChange={handleInboxCount}
           onNotify={showToast}
@@ -434,6 +437,8 @@ export const App: React.FC = () => {
         <PatrolPane
           autoPatrolHours={modelConfig?.autoPatrolHours ?? 0}
           hasActiveModel={hasActiveModel}
+          modelConfig={modelConfig}
+          onConfigChange={setModelConfig}
           repos={repos}
           repoMeta={repoMeta}
           providers={modelConfig?.providers || []}
@@ -450,6 +455,8 @@ export const App: React.FC = () => {
           repos={repos}
           repoMeta={repoMeta}
           hasActiveModel={hasActiveModel}
+          modelConfig={modelConfig}
+          onConfigChange={setModelConfig}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onOpenAccess={() => setLeftSection('models')}
           onOpenPatrolJobs={() => setLeftSection('patrol')}

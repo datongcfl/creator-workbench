@@ -191,7 +191,7 @@ function validJob(value) {
       'id', 'fingerprint', 'repoKey', 'repoName', 'category', 'priority', 'delta',
       'title', 'rationale', 'assignedProviderId', 'assignedProviderName', 'status',
       'brief', 'feedback', 'createdAt', 'updatedAt',
-      'origin', 'gateLevel', 'partRef',
+      'origin', 'gateLevel', 'partRef', 'generatedBy',
     ]) &&
     isText(value.id, 100, 1) &&
     isText(value.fingerprint, 256, 1) &&
@@ -211,7 +211,17 @@ function validJob(value) {
     (!Object.hasOwn(value, 'origin') || JOB_ORIGINS.includes(value.origin)) &&
     (!Object.hasOwn(value, 'gateLevel') || GATE_LEVELS.includes(value.gateLevel)) &&
     (!Object.hasOwn(value, 'partRef') || validPartRef(value.partRef)) &&
+    (!Object.hasOwn(value, 'generatedBy') || value.generatedBy === null || validGeneratedBy(value.generatedBy)) &&
     isIso(value.createdAt) && isIso(value.updatedAt);
+}
+
+function validGeneratedBy(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['mode', 'providerName', 'providerKind', 'traceId']) &&
+    (value.mode === 'rule' || value.mode === 'ai') &&
+    (value.providerName === null || isText(value.providerName, 160, 1)) &&
+    (value.providerKind === null || value.providerKind === 'api' || value.providerKind === 'cli') &&
+    (value.traceId === null || isText(value.traceId, 100, 1));
 }
 
 function normalizeJobDefaults(job) {
@@ -221,6 +231,7 @@ function normalizeJobDefaults(job) {
     origin: job.origin ?? 'patrol',
     gateLevel: job.gateLevel ?? 'standard',
     partRef: job.partRef ?? null,
+    generatedBy: job.generatedBy ?? null,
   };
 }
 

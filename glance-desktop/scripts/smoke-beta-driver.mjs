@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPart } from './smoke-beta-fixture.mjs';
@@ -34,6 +34,7 @@ export async function runBetaSmoke(mainWindow, dir) {
   const guardrailsFile = join(memoryDir, 'repo-guardrails.json');
   const jobsFile = join(memoryDir, 'maintenance-jobs.json');
   const partsCatalogFile = join(memoryDir, 'parts-catalog.json');
+  const diagnosticsFile = join(dir, 'runtime-diagnostics.json');
   const readJsonFile = (file) => JSON.parse(readFileSync(file, 'utf8'));
   async function waitForDisk(check, label) {
     const deadline = Date.now() + 14_000;
@@ -61,8 +62,50 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('边界与数据'), 'boundary and data tab');
   await waitFor(`(() => {
     const policy = document.querySelector('[data-testid="beta-policy-readonly"]');
-    return Boolean(policy && /只读 Beta/.test(policy.textContent) && /云模型与本机 CLI 已可接入/.test(policy.textContent) && /MCP 仍关闭/.test(policy.textContent));
-  })()`, 'read-only Beta boundary policy');
+    return Boolean(policy && policy.textContent.includes('只读 Beta：云模型、本机 CLI 与对外只读诊断 MCP 已开放；GitHub 业务写入、双门自动执行与外部第三方 MCP 仍关闭。'));
+  })()`, 'M4 read-only Beta boundary policy');
+  await waitFor(`(() => {
+    const pane = document.querySelector('.wb-models-pane');
+    const config = document.querySelector('[data-testid="outbound-mcp-config"]');
+    const tools = [...document.querySelectorAll('.wb-ai-mcp-tool-row code')].map(el => el.textContent.trim());
+    return Boolean(pane && config
+      && config.textContent.includes('mcpServers')
+      && config.textContent.includes('workbench-mcp.mjs')
+      && config.textContent.includes('WORKBENCH_USER_DATA')
+      && !config.textContent.includes('WORKBENCH_SESSION_TOKEN')
+      && tools.length === 8
+      && tools.includes('workbench_get_diagnostics')
+      && tools.includes('workbench_get_ai_trace_detail')
+      && pane.textContent.includes('纯只读 · 8 工具'));
+  })()`, 'outbound read-only MCP config with 8 tools');
+  assert.equal(await webContents.executeJavaScript(`(() => {
+    const config = document.querySelector('[data-testid="outbound-mcp-config"]');
+    return Boolean(config && (config.textContent.includes('WORKBENCH_SESSION_TOKEN') || /ghp_|github_pat_|Bearer[ ]/.test(config.textContent)));
+  })()`), false, 'outbound MCP config must not contain bridge tokens or credentials');
+  await waitFor(activate('自检只读 MCP'), 'outbound read-only MCP self-check button');
+  await waitFor(`(() => {
+    const result = document.querySelector('[data-testid="outbound-mcp-probe-result"]');
+    return Boolean(result && result.textContent.includes('自检通过')
+      && result.textContent.includes('工具 8 个')
+      && result.textContent.includes('诊断快照正常')
+      && result.textContent.includes('workbench_get_diagnostics')
+      && result.textContent.includes('workbench_list_ai_traces'));
+  })()`, 'outbound read-only MCP self-check passes with 8 tools and diagnostics');
+  await waitForDisk(() => {
+    const diagnostics = readJsonFile(diagnosticsFile);
+    return diagnostics.version === 1
+      && diagnostics.appVersion === '1.2.5-beta.3'
+      && diagnostics.appRunning === true
+      && diagnostics.policy?.readOnly === true
+      && diagnostics.policy?.allowOutboundReadOnlyMcp === true
+      && diagnostics.policy?.allowMcp === false
+      && diagnostics.policy?.allowGitHubWrites === false
+      && diagnostics.account?.stopped === false;
+  }, 'M4 runtime diagnostics snapshot');
+  const diagnosticsRaw = readFileSync(diagnosticsFile, 'utf8');
+  assert.equal(diagnosticsRaw.includes('apiKeyEncrypted'), false, 'diagnostics must not contain encrypted key material');
+  assert.equal(diagnosticsRaw.includes('WORKBENCH_SESSION_TOKEN'), false, 'diagnostics must not contain session token names');
+  assert.equal(existsSync(join(dir, '.bridge-session-token')), false, 'outbound read-only MCP must never write a bridge session token file');
   await waitFor(`(() => {
     const pane = document.querySelector('.wb-models-pane');
     return Boolean(pane && pane.textContent.includes('ai-models.json.bak'));
@@ -91,6 +134,12 @@ export async function runBetaSmoke(mainWindow, dir) {
   writeFileSync(scopedMetaFile(dir), JSON.stringify({ [smokeMetaKey]: scopedMetaRow }));
   await waitFor(activate('重试加载仓库备注'), 'retry scoped metadata without requiring repository source');
   await waitFor(metaStatus('ready', false), 'successful metadata recovery enables actions');
+  await waitForDisk(() => {
+    const diagnostics = readJsonFile(diagnosticsFile);
+    return diagnostics.account?.bound === true
+      && diagnostics.account?.accountId === '101'
+      && diagnostics.account?.stopped === false;
+  }, 'M4 runtime diagnostics bound account after account-scoped read');
   await waitFor(activate('置顶仓库'), 'pin through UI');
   await waitFor(`document.querySelector('button[aria-label="取消置顶"]') != null`, 'pin result returned');
   assert.deepEqual(JSON.parse(readFileSync(scopedMetaFile(dir), 'utf8'))[smokeMetaKey], { ...scopedMetaRow, pinned: true });
@@ -111,6 +160,18 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(legacyNoteMarker)})`), false);
   await waitFor(activate('巡检'), 'M2 patrol view');
   await waitFor(`(() => {
+    const bar = document.querySelector('[data-testid="ai-engine-bar"]');
+    const log = document.querySelector('[data-testid="ai-process-log-button"]');
+    const banner = document.querySelector('[data-testid="patrol-no-managed-banner"]');
+    return Boolean(bar
+      && bar.textContent.includes('当前 AI 引擎')
+      && (bar.querySelector('[data-testid="ai-engine-select"]') || bar.textContent.includes('尚未接入 AI 引擎'))
+      && log && log.textContent.includes('过程记录')
+      && banner
+      && banner.textContent.includes('尚未开启任何仓库的托管契约，AI 维护规划只会针对已开启契约的非归档仓库生成工单')
+      && banner.textContent.includes('前往开启托管契约'));
+  })()`, 'M4 patrol AiEngineBar and zero-managed-repo guidance');
+  await waitFor(`(() => {
     const text = document.body.textContent;
     return text.includes('维护工单') && text.includes('托管契约') && text.includes('红线与降噪')
       && text.includes('立即扫描（规则）') && text.includes('AI 生成维护单') && text.includes('新增变化')
@@ -119,7 +180,7 @@ export async function runBetaSmoke(mainWindow, dir) {
   })()`, 'M2 patrol workspace loaded without errors');
 
   // M2 real interaction chain: enable contracts -> generate rule jobs -> verify disk -> reject/snooze -> rescan without resurrection.
-  await waitFor(activate('托管契约'), 'patrol contracts tab');
+  await waitFor(activate('前往开启托管契约'), 'M4 zero-managed banner opens contracts tab');
   const enableContract = name => `(() => {
     const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(name)});
     const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === '开启维护');
@@ -135,7 +196,11 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('立即扫描（规则）'), 'rule scan button');
   const alphaTitle = `${alphaRepo} 缺少中文简介`;
   const secondaryTitle = `${secondaryRepo} 缺少中文简介`;
-  await waitFor(`document.querySelector('.wb-patrol-card')?.textContent.includes(${JSON.stringify(alphaTitle)})`, 'rule job shown in UI');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(alphaTitle)}));
+    return Boolean(card && card.textContent.includes('规则生成')
+      && [...card.querySelectorAll('button')].some(el => el.textContent.trim() === '展开详情 / 预览交接单'));
+  })()`, 'rule job shown in UI with generatedBy badge and expand control');
   await waitForDisk(() => {
     const jobs = readJsonFile(jobsFile).jobs || [];
     return jobs.some(job => job.title === alphaTitle && job.status === 'ready') &&
@@ -144,6 +209,11 @@ export async function runBetaSmoke(mainWindow, dir) {
   const initialJobs = readJsonFile(jobsFile).jobs;
   const alphaFingerprint = initialJobs.find(job => job.title === alphaTitle).fingerprint;
   const secondaryFingerprint = initialJobs.find(job => job.title === secondaryTitle).fingerprint;
+  const alphaJob = initialJobs.find(job => job.title === alphaTitle);
+  assert.ok(alphaJob?.brief, 'generated rule job must include a brief');
+  assert.ok(alphaJob.brief.contextSummary, 'generated brief must include contextSummary');
+  assert.ok(alphaJob.brief.proposedSteps.length > 0, 'generated brief must include proposedSteps');
+  assert.ok(alphaJob.brief.handoffPrompt, 'generated brief must include handoffPrompt');
   const cardButton = (title, label) => `(() => {
     const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(title)}));
     const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === ${JSON.stringify(label)});
@@ -151,6 +221,21 @@ export async function runBetaSmoke(mainWindow, dir) {
     btn.click();
     return true;
   })()`;
+  await waitFor(cardButton(alphaTitle, '展开详情 / 预览交接单'), 'M4 expand job brief control');
+  await waitFor(`(() => {
+    const detail = document.querySelector(${JSON.stringify(`[data-testid="job-brief-${alphaJob.id}"]`)});
+    if (!detail) return false;
+    const text = detail.textContent;
+    return text.includes('上下文分析')
+      && text.includes('建议步骤')
+      && text.includes('已应用红线')
+      && text.includes('验收命令')
+      && text.includes('完整交接单原文')
+      && text.includes(${JSON.stringify(alphaJob.brief.contextSummary)})
+      && text.includes(${JSON.stringify(alphaJob.brief.proposedSteps[0])})
+      && text.includes(${JSON.stringify(alphaJob.brief.handoffPrompt)});
+  })()`, 'M4 expanded job brief shows contextSummary, proposedSteps and full handoff prompt');
+  await waitFor(cardButton(alphaTitle, '收起详情'), 'M4 collapse job brief control');
   await waitFor(cardButton(alphaTitle, '打回 / 记红线'), 'open reject form');
   await waitFor(`(() => {
     const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(alphaTitle)}));
@@ -336,11 +421,25 @@ export async function runBetaSmoke(mainWindow, dir) {
   await sleep(220);
   writeFileSync(stateFile(dir), 'switched');
   await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
+  await waitForDisk(() => {
+    const diagnostics = readJsonFile(diagnosticsFile);
+    return diagnostics.version === 1
+      && diagnostics.account?.stopped === true
+      && diagnostics.account?.accountId === null
+      && diagnostics.account?.bound === false
+      && diagnostics.account?.owner === ''
+      && diagnostics.memorySummary?.managedRepoCount === 0
+      && diagnostics.memorySummary?.activeJobCount === 0
+      && diagnostics.memorySummary?.guardrailCount === 0
+      && diagnostics.memorySummary?.activeRuleCount === 0
+      && diagnostics.memorySummary?.partsCatalogCount === 0;
+  }, 'M4 runtime diagnostics cleared after account stop');
+  assert.equal(existsSync(join(dir, '.bridge-session-token')), false, 'bridge session token must never be written to disk');
   await sleep(1500);
   for (const hidden of [alphaRepo, betaRepo, secondaryRepo, scopedMetaRow.note, legacyNoteMarker, unselectedLegacyMarker])
     assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(hidden)})`), false);
   assert.equal(readFileSync(legacyNoteFile(dir), 'utf8'), legacyNoteContents);
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);
-  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3 parts catalog, AI-free rule search, part job feedback and manual work order verified');
+  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3 parts catalog, AI-free rule search, part job feedback and manual work order verified; M4 policy text, read-only MCP self-check with 8 tools, AiEngineBar, expanded job brief and runtime diagnostics stop clearing verified');
 }

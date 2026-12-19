@@ -115,19 +115,28 @@ test('corrupt model/history reports errors and local audit does not hide malform
   assert.equal(fs.readFileSync(path.join(dir, 'gate-history.json'), 'utf8'), '{bad json');
 });
 
-test('standalone MCP is unavailable rather than started as a hidden service', async t => {
+test('standalone outbound MCP speaks read-only stdio without creating hidden local records', async t => {
   const dir = temp(t);
-  const { code, stderr } = await new Promise((resolve, reject) => {
+  const { code, stdout, stderr } = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.resolve(import.meta.dirname, '..', 'workbench-mcp.mjs')], {
-      env: { ...process.env, WORKBENCH_USER_DATA: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+      env: { ...process.env, WORKBENCH_USER_DATA: dir }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', c => { stdout += c; });
     child.stderr.on('data', c => { stderr += c; });
     child.once('error', reject);
-    child.once('close', code => resolve({ code, stderr }));
+    child.once('close', code => resolve({ code, stdout, stderr }));
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'gate-engine-test', version: '1' } } }) + '\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    child.stdin.end();
   });
-  assert.equal(code, 1);
-  assert.match(stderr, /Beta|MCP/);
-  assert.deepEqual(fs.readdirSync(dir), [], 'disabled service must not create local records');
+  assert.equal(code, 0, stderr);
+  const messages = stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  const init = messages.find(message => message.id === 1);
+  const list = messages.find(message => message.id === 2);
+  assert.ok(init?.result?.serverInfo?.name);
+  assert.equal(list?.result?.tools?.length, 8);
+  assert.deepEqual(fs.readdirSync(dir), [], 'read-only MCP must not create local records before a request');
 });
 
 test('Beta write gateway never invokes executors even when the caller requests writes', async t => {

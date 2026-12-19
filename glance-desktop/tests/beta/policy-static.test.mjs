@@ -8,6 +8,7 @@ test('fixed Beta policy disables GitHub writes and MCP while enabling safe model
   assert.match(policy, /readOnly: true/);
   assert.match(policy, /allowGitHubWrites: false/);
   assert.match(policy, /allowMcp: false/);
+  assert.match(policy, /allowOutboundReadOnlyMcp: true/);
   assert.match(policy, /allowModels: true/);
   assert.match(policy, /allowDualGate: false/);
   assert.doesNotMatch(policy, /process\.env/);
@@ -25,11 +26,15 @@ test('all desktop IPC uses a trusted top-frame wrapper', () => {
   assert.match(source('ipc-session.js'), /fs\.realpathSync\.native\(fileURLToPath\(url\)\)/);
   assert.match(source('ipc-session.js'), /actual === expected/);
 });
-test('standalone MCP exits before local record resolution', () => {
+test('standalone outbound MCP gates on the dedicated read-only policy before local record resolution', () => {
   const mcp = source('workbench-mcp.mjs');
-  const gate = mcp.indexOf("require('./beta-policy.js').allowMcp");
+  const gate = mcp.indexOf('policy.allowOutboundReadOnlyMcp');
   assert.ok(gate >= 0 && gate < mcp.indexOf('const USER_DATA_DIR'));
   assert.match(mcp, /process\.exit\(1\)/);
+  assert.doesNotMatch(mcp, /WORKBENCH_SESSION_TOKEN/);
+  assert.doesNotMatch(mcp, /saveAccountRepoMeta/);
+  assert.doesNotMatch(mcp, /workbench_save_repo_note/);
+  assert.doesNotMatch(mcp, /workbench_get_gate_history/);
 });
 
 test('Beta guard logging does not append to the separate legacy audit archive', () => {

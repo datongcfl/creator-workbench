@@ -94,6 +94,7 @@ test('M1 policy and agy preset enable model planning while keeping writes and MC
     allowModels: true,
     allowDualGate: false,
     allowMcp: false,
+    allowOutboundReadOnlyMcp: true,
   });
   assert.equal(SAFE_WINDOWS_SHIMS.has('agy'), true);
   const agy = KNOWN_CLI_TEMPLATES[0];

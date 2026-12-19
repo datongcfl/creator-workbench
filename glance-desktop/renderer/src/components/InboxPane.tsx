@@ -11,10 +11,14 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Check, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
-import type { AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ReviewCard } from '../types';
+import { AiEngineBar } from './AiEngineBar';
+import type { AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
 
 interface InboxPaneProps {
   hasActiveModel?: boolean;
+  modelConfig?: ModelConfigPublic | null;
+  onConfigChange?: (next: ModelConfigPublic) => void;
+  onOpenAccess?: () => void;
   onOpenUrl: (url: string) => void;
   onCountChange: (count: number | null) => void;
   onSendToGate?: (draft: GatePrefillDraft) => void;
@@ -35,6 +39,9 @@ const VERDICT_VARIANT: Record<ReviewCard['verdict'], 'success' | 'warning' | 'er
 
 export const InboxPane: React.FC<InboxPaneProps> = ({
   hasActiveModel = false,
+  modelConfig,
+  onConfigChange,
+  onOpenAccess,
   onOpenUrl,
   onCountChange,
   onSendToGate,
@@ -52,6 +59,11 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const [detail, setDetail] = useState<InboxDetail | null>(null);
   const [review, setReview] = useState<ReviewCard | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
+  const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
+  const openTraceDetail = (traceId?: string | null) => {
+    if (!traceId) return;
+    setTraceFocus((prev) => ({ id: traceId, token: prev.token + 1 }));
+  };
   const reviewRequest = useRef(0);
   const inboxRequest = useRef(0);
   const auditRequest = useRef(0);
@@ -245,6 +257,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const visibleItems = items.filter((item) =>
     filterKind === 'all' ? true : item.kind === filterKind,
   );
+  const activeProvider = modelConfig?.providers?.find((provider) => provider.id === modelConfig.activeId) || null;
+  const activeEngineName = activeProvider?.name || '';
 
   return (
     <div className="wb-pane">
@@ -275,6 +289,15 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
           />
         </div>
       </div>
+
+      <AiEngineBar
+        config={modelConfig}
+        onConfigChange={onConfigChange}
+        onOpenAccess={onOpenAccess}
+        onNotify={onNotify}
+        focusTraceId={traceFocus.id}
+        focusToken={traceFocus.token}
+      />
 
       {auditOpen && (
         <Card padding={3} variant="default">
@@ -433,7 +456,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 />
                               </div>
                               <Button
-                                label={hasActiveModel ? 'AI 复核' : '接入 AI 后可用'}
+                                label={hasActiveModel
+                                  ? (activeEngineName ? `用 ${activeEngineName} 复核` : 'AI 复核')
+                                  : '接入 AI 后可用'}
                                 isDisabled={!hasActiveModel}
                                 variant="ghost"
                                 size="sm"
@@ -445,6 +470,16 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                             {review.aiError && (
                               <div className="wb-meta" style={{ whiteSpace: 'normal' }}>
                                 提示：{review.aiError}
+                              </div>
+                            )}
+                            {review.traceId && (review.mode === 'ai' || review.aiError || review.aiRawReply) && (
+                              <div className="wb-card-actions">
+                                <Button
+                                  label="查看本次输入与原文"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => openTraceDetail(review.traceId)}
+                                />
                               </div>
                             )}
                             {detail.warnings && detail.warnings.length > 0 && (

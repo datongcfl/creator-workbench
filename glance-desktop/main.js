@@ -25,6 +25,11 @@ const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
 const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
+const {
+  AiTraceStore, redactSensitiveText, toTraceSummary, writeRuntimeDiagnostics,
+  emptyPolicy, emptyMemorySummary, TASK_TYPES, TRACE_STATUSES,
+} = require('./ai-trace');
+const APP_VERSION = app.getVersion();
 const { launchVSCode, isSafeLocalDirectory } = require('./local-launch');
 const { isGitHubUrl, isOAuthPopupUrl, isSafeExternalUrl, resolveNavigationAction } = require('./url-policy');
 const { readBetaSettings, saveBetaSettings } = require('./beta-settings');
@@ -42,10 +47,13 @@ const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
 const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
 let currentOwner = '';
+let currentAccountId = null;
 let accountStopped = false;
 let repoMetaReadyAccountId = null;
 let legacyRecoveryPreview = null;
 let githubHome = 'https://github.com';
+let activeAiRun = null;
+let runtimeRecentErrors = [];
 
 const TOP_BAR_HEIGHT = 48;
 const SPLITTER_WIDTH = 6;
@@ -234,6 +242,7 @@ function updateBridgeOwner(owner) {
   if (typeof owner === 'string' && /^[A-Za-z0-9-]+$/.test(owner) && currentOwner !== owner) {
     currentOwner = owner;
     githubHome = `https://github.com/${owner}`;
+    refreshRuntimeDiagnostics();
     pushState();
   }
 }
@@ -244,10 +253,233 @@ function stopForAccountChange() {
   repoMetaReadyAccountId = null;
   legacyRecoveryPreview = null;
   currentOwner = '';
+  currentAccountId = null;
   githubHome = 'https://github.com';
   writeGateway = null;
+  runtimeRecentErrors = [];
+  activeAiRun = null;
+  emitAiActivity({ activeRun: null, latestTrace: null });
   patrolScheduler?.stop();
+  refreshRuntimeDiagnostics();
   pushState();
+}
+
+function providerKindOf(provider) {
+  return provider && provider.kind === 'cli' ? 'cli' : (provider ? 'api' : null);
+}
+
+function providerTargetOf(provider) {
+  if (!provider) return '';
+  if (provider.kind === 'cli') {
+    const args = Array.isArray(provider.args) ? provider.args : [];
+    return [provider.command || '', ...args].join(' ').trim();
+  }
+  return [provider.baseUrl || '', provider.model || ''].filter(Boolean).join(' / ');
+}
+
+function addRecentRuntimeError(source, message) {
+  const entry = {
+    at: new Date().toISOString(),
+    source: redactSensitiveText(source || 'runtime', 80),
+    message: redactSensitiveText(message || '未知错误', 500),
+  };
+  runtimeRecentErrors = [...runtimeRecentErrors, entry].slice(-20);
+}
+
+function buildRuntimeDiagnostics(overrides = {}) {
+  const userDataDir = app.getPath('userData');
+  const stopped = Boolean(accountStopped);
+  const accountId = stopped ? null : currentAccountId;
+  const bound = Boolean(accountId && !stopped);
+  let models = {
+    activeId: null,
+    activeName: null,
+    activeKind: null,
+    callsToday: 0,
+    dailyLimit: 0,
+    lastPatrolAt: null,
+    readError: null,
+    providers: [],
+  };
+  const errors = [...runtimeRecentErrors];
+  try {
+    const pub = agentEngine.getPublicModelConfig();
+    const active = pub.providers.find((p) => p.id === pub.activeId) || null;
+    models = {
+      activeId: pub.activeId || null,
+      activeName: active?.name || null,
+      activeKind: active?.kind || null,
+      callsToday: Number.isSafeInteger(pub.callsToday) && pub.callsToday >= 0 ? pub.callsToday : 0,
+      dailyLimit: Number.isSafeInteger(pub.dailyLimit) && pub.dailyLimit >= 0 ? pub.dailyLimit : 0,
+      lastPatrolAt: pub.lastPatrolAt || null,
+      readError: pub.readError ? redactSensitiveText(pub.readError, 1000) : null,
+      providers: (pub.providers || []).slice(0, 50).map((p) => ({
+        id: redactSensitiveText(p.id, 128),
+        name: redactSensitiveText(p.name || '', 160),
+        kind: p.kind === 'cli' ? 'cli' : 'api',
+        preset: redactSensitiveText(p.preset || '', 80),
+        model: redactSensitiveText(p.model || '', 160),
+        command: redactSensitiveText(p.command || '', 200),
+        target: redactSensitiveText(
+          p.kind === 'cli'
+            ? [p.command || '', ...(Array.isArray(p.args) ? p.args : [])].join(' ').trim()
+            : [p.baseUrl || '', p.model || ''].filter(Boolean).join(' / '),
+          300,
+        ),
+        hasKey: Boolean(p.hasKey),
+      })),
+    };
+  } catch (err) {
+    models.readError = redactSensitiveText(err?.message || '模型配置读取失败', 1000);
+  }
+
+  let memorySummary = emptyMemorySummary();
+  if (bound) {
+    try {
+      const memory = readAccountMemory(userDataDir, accountId);
+      const policies = memory.policies?.byRepo || {};
+      const jobs = memory.jobs?.jobs || [];
+      const rules = memory.rules?.rules || [];
+      const guardrails = memory.guardrails || { global: [], byRepo: {} };
+      const nowMs = Date.now();
+      let guardrailCount = 0;
+      for (const entry of guardrails.global || []) if (entry?.active) guardrailCount += 1;
+      for (const list of Object.values(guardrails.byRepo || {})) {
+        for (const entry of Array.isArray(list) ? list : []) if (entry?.active) guardrailCount += 1;
+      }
+      const activeRuleCount = rules.filter((rule) => {
+        if (!rule || rule.action !== 'snooze') return Boolean(rule);
+        const until = Date.parse(rule.until);
+        return !Number.isFinite(until) || until > nowMs;
+      }).length;
+      const baselineCapturedAt = typeof memory.baseline?.capturedAt === 'string' &&
+        !Number.isNaN(Date.parse(memory.baseline.capturedAt))
+        ? memory.baseline.capturedAt
+        : null;
+      memorySummary = {
+        managedRepoCount: Object.values(policies).filter((p) => p && p.enabled).length,
+        activeJobCount: jobs.filter((job) => job && (job.status === 'ready' || job.status === 'dispatched')).length,
+        guardrailCount,
+        activeRuleCount,
+        partsCatalogCount: Array.isArray(memory.parts?.items) ? memory.parts.items.length : 0,
+        baselineCapturedAt,
+      };
+    } catch (err) {
+      errors.push({
+        at: new Date().toISOString(),
+        source: 'memorySummary',
+        message: redactSensitiveText(err?.message || '账号记忆摘要读取失败', 500),
+      });
+    }
+  }
+
+  return {
+    appVersion: APP_VERSION,
+    appRunning: overrides.appRunning !== undefined ? overrides.appRunning : !quitting,
+    policy: { ...emptyPolicy(), ...beta },
+    account: stopped
+      ? { bound: false, accountId: null, owner: '', stopped: true }
+      : { bound, accountId: accountId || null, owner: bound ? currentOwner : '', stopped: false },
+    models,
+    memorySummary: stopped ? emptyMemorySummary() : memorySummary,
+    recentErrors: errors.slice(-20),
+  };
+}
+
+function refreshRuntimeDiagnostics(overrides = {}) {
+  try {
+    const diagnostics = buildRuntimeDiagnostics(overrides);
+    if (accountStopped) {
+      diagnostics.account = { bound: false, accountId: null, owner: '', stopped: true };
+      diagnostics.memorySummary = emptyMemorySummary();
+    }
+    writeRuntimeDiagnostics(app.getPath('userData'), diagnostics);
+  } catch (err) {
+    console.error('运行态诊断快照写入失败:', err?.message || err);
+  }
+}
+
+function emitAiActivity(payload) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('workbench:ai-activity', payload);
+  }
+}
+
+function beginAiRun({ taskType, taskLabel, provider = null, accountId = null, repoKey = null, repoName = '' }) {
+  const run = {
+    id: `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    taskType,
+    taskLabel,
+    stepLabel: taskLabel,
+    providerId: provider?.id || null,
+    providerName: provider?.name || null,
+    providerKind: providerKindOf(provider),
+    accountId: accountId || null,
+    repoKey: repoKey || null,
+    repoName: repoName || '',
+    startedAt: new Date().toISOString(),
+  };
+  activeAiRun = run;
+  emitAiActivity({ activeRun: run, latestTrace: null });
+  return run;
+}
+
+function updateAiRunStep(stepLabel) {
+  if (!activeAiRun) return;
+  activeAiRun = { ...activeAiRun, stepLabel: redactSensitiveText(stepLabel || activeAiRun.stepLabel, 160) };
+  emitAiActivity({ activeRun: activeAiRun, latestTrace: null });
+}
+
+function finishAiRun(latestTrace = null) {
+  activeAiRun = null;
+  emitAiActivity({ activeRun: null, latestTrace: latestTrace ? toTraceSummary(latestTrace) : null });
+}
+
+function makeTraceRecorder(defaults) {
+  let latest = null;
+  const record = async (payload = {}) => {
+    const provider = payload.provider || defaults.provider || null;
+    const nowIso = new Date().toISOString();
+    const entry = {
+      taskType: payload.taskType || defaults.taskType,
+      taskLabel: payload.taskLabel || defaults.taskLabel,
+      accountId: payload.accountId !== undefined ? payload.accountId : defaults.accountId,
+      repoKey: payload.repoKey !== undefined ? payload.repoKey : (defaults.repoKey ?? null),
+      repoName: payload.repoName !== undefined ? payload.repoName : (defaults.repoName ?? ''),
+      providerId: payload.providerId !== undefined ? payload.providerId : (provider?.id ?? defaults.providerId ?? null),
+      providerName: payload.providerName !== undefined ? payload.providerName : (provider?.name ?? defaults.providerName ?? null),
+      providerKind: payload.providerKind !== undefined ? payload.providerKind : (provider ? providerKindOf(provider) : (defaults.providerKind ?? null)),
+      providerTarget: payload.providerTarget !== undefined ? payload.providerTarget : (provider ? providerTargetOf(provider) : (defaults.providerTarget ?? '')),
+      status: payload.status || 'ok',
+      startedAt: payload.startedAt || nowIso,
+      finishedAt: payload.finishedAt || nowIso,
+      durationMs: Number.isFinite(Number(payload.durationMs)) ? Number(payload.durationMs) : 0,
+      systemPromptPreview: payload.systemPromptPreview || '',
+      inputSummary: payload.inputSummary || '',
+      rawOutput: payload.rawOutput || '',
+      stderrPreview: payload.stderrPreview || '',
+      parsedSummary: payload.parsedSummary || '',
+      error: payload.error ?? null,
+    };
+    const summary = AiTraceStore.appendTrace(app.getPath('userData'), entry);
+    latest = summary;
+    if (entry.status !== 'ok') {
+      addRecentRuntimeError(entry.taskType, entry.error || `AI 任务已降级：${entry.taskLabel}`);
+    }
+    refreshRuntimeDiagnostics();
+    return summary;
+  };
+  return { record, getLatest: () => latest };
+}
+
+function resolveAiProvider(providerId) {
+  if (providerId == null || providerId === '') return agentEngine.getActiveProvider();
+  if (typeof providerId !== 'string' || !providerId.trim() || providerId.trim().length > 128) {
+    throw new Error('指定的 AI 引擎无效');
+  }
+  const provider = agentEngine.getProviderById(providerId.trim());
+  if (!provider) throw new Error('指定的 AI 引擎不存在，请刷新接入列表后重试');
+  return provider;
 }
 function stoppedReply() {
   return { ok: false, status: 409, json: { code: 'GH_ACCOUNT_CHANGED' } };
@@ -291,6 +523,9 @@ async function checkedAccountId() {
   const id = canonicalId(session?.accountId);
   if (accountStopped || !id) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
   updateBridgeOwner(session.owner);
+  const changed = currentAccountId !== id;
+  currentAccountId = id;
+  if (changed || !accountStopped) refreshRuntimeDiagnostics();
   return id;
 }
 
@@ -764,15 +999,73 @@ function registerIpc() {
     return bridgeJson(`/api/inbox/detail?${qs.toString()}`);
   });
 
-  handle('workbench:review-inbox-item', async (_ev, { repo, number, kind, forceAi }) => {
+  handle('workbench:review-inbox-item', async (_ev, params) => {
+    const { repo, number, kind, forceAi, providerId } = params || {};
     const qs = new URLSearchParams({
       repo: String(repo || ''),
       number: String(number || ''),
       kind: String(kind || 'pr'),
     });
     const detail = await bridgeJson(`/api/inbox/detail?${qs.toString()}`);
-    const review = await agentEngine.reviewInboxItem(detail, Boolean(forceAi));
-    return { detail, review };
+    if (!forceAi) {
+      const review = await agentEngine.reviewInboxItem(detail, false);
+      return { detail, review };
+    }
+    try {
+      const accountId = await checkedAccountId();
+      const provider = resolveAiProvider(providerId);
+      const taskLabel = `AI 审片 #${detail?.number ?? number ?? ''}`;
+      const repoName = String(detail?.repo || repo || '').slice(0, 160);
+      const traceRec = makeTraceRecorder({
+        taskType: 'inbox_review',
+        taskLabel,
+        accountId,
+        repoKey: null,
+        repoName,
+        provider,
+      });
+      beginAiRun({ taskType: 'inbox_review', taskLabel, provider, accountId, repoName });
+      const startedAt = new Date().toISOString();
+      try {
+        const review = await agentEngine.reviewInboxItem(detail, true, {
+          provider,
+          accountId,
+          repoName,
+          onTrace: traceRec.record,
+          isCancelled: () => Boolean(accountStopped || quitting),
+        });
+        finishAiRun(traceRec.getLatest());
+        refreshRuntimeDiagnostics();
+        return { detail, review };
+      } catch (err) {
+        if (!traceRec.getLatest()) {
+          try {
+            await traceRec.record({
+              taskType: 'inbox_review',
+              taskLabel,
+              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' ? 'aborted' : 'error',
+              startedAt,
+              finishedAt: new Date().toISOString(),
+              durationMs: 0,
+              error: redactSensitiveText(err?.message || 'AI 审片失败', 1000),
+            });
+          } catch { /* ignore */ }
+        }
+        finishAiRun(traceRec.getLatest());
+        refreshRuntimeDiagnostics();
+        if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+          stopForAccountChange();
+          throw toSerializableIpcError(accountChangedError(), 'INBOX_REVIEW_FAILED');
+        }
+        throw toSerializableIpcError(err, 'INBOX_REVIEW_FAILED');
+      }
+    } catch (err) {
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'INBOX_REVIEW_FAILED');
+      }
+      throw toSerializableIpcError(err, 'INBOX_REVIEW_FAILED');
+    }
   });
 
   const getWriteGateway = async () => {
@@ -940,7 +1233,7 @@ function registerIpc() {
     try {
       if (accountStopped || quitting) throw accountChangedError();
       if (!isPlainObject(params)) throw new Error('配件搜索参数无效');
-      const allowed = new Set(['query', 'repoContext', 'useAi', 'repoKey']);
+      const allowed = new Set(['query', 'repoContext', 'useAi', 'repoKey', 'providerId']);
       if (Object.keys(params).some((key) => !allowed.has(key))) throw new Error('配件搜索参数无效');
       if (typeof params.query !== 'string' || !params.query.trim()) throw new Error('请输入要找的配件关键词');
       if (params.query.trim().length > 120) throw new Error('搜索关键词不能超过 120 字');
@@ -981,33 +1274,71 @@ function registerIpc() {
       const accountId = await checkedAccountId();
       const userDataDir = app.getPath('userData');
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
-      const provider = useAi ? agentEngine.getActiveProvider() : null;
-      const result = await huntPartsWithMemory({
-        userDataDir,
-        accountId,
-        query: params.query.trim(),
-        repoKey,
-        repoContext,
-        repoMeta,
-        useAi,
-        provider,
-        callProvider: useAi
-          ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
-              agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
-          : null,
-        searchBridge: async ({ query, searchTerms, language }) => {
-          const raw = await bridgeJson('/api/parts/search', 'POST', {
-            query,
-            searchTerms,
-            ...(language ? { language } : {}),
-          });
-          if (accountStopped || quitting) throw accountChangedError();
-          return validateBridgePayload('parts', raw);
-        },
-        isCancelled: () => Boolean(accountStopped || quitting),
-      });
-      if (accountStopped || quitting) throw accountChangedError();
-      return result;
+      const provider = useAi ? resolveAiProvider(params.providerId) : null;
+      const repoName = String(repoContext?.name || '').slice(0, 160);
+      const firstStepLabel = '步骤 1/2：提炼 GitHub 检索词';
+      const traceRec = useAi
+        ? makeTraceRecorder({
+            taskType: 'parts_search_terms',
+            taskLabel: firstStepLabel,
+            accountId,
+            repoKey,
+            repoName,
+            provider,
+          })
+        : null;
+      if (useAi) {
+        beginAiRun({ taskType: 'parts_search_terms', taskLabel: firstStepLabel, provider, accountId, repoKey, repoName });
+      }
+      try {
+        const result = await huntPartsWithMemory({
+          userDataDir,
+          accountId,
+          query: params.query.trim(),
+          repoKey,
+          repoContext,
+          repoMeta,
+          useAi,
+          provider,
+          callProvider: useAi
+            ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
+                agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
+            : null,
+          onStep: useAi ? (label) => updateAiRunStep(label) : null,
+          onTrace: traceRec ? traceRec.record : null,
+          searchBridge: async ({ query, searchTerms, language }) => {
+            const raw = await bridgeJson('/api/parts/search', 'POST', {
+              query,
+              searchTerms,
+              ...(language ? { language } : {}),
+            });
+            if (accountStopped || quitting) throw accountChangedError();
+            return validateBridgePayload('parts', raw);
+          },
+          isCancelled: () => Boolean(accountStopped || quitting),
+        });
+        if (accountStopped || quitting) throw accountChangedError();
+        finishAiRun(traceRec ? traceRec.getLatest() : null);
+        refreshRuntimeDiagnostics();
+        return result;
+      } catch (err) {
+        if (useAi && traceRec && !traceRec.getLatest()) {
+          try {
+            await traceRec.record({
+              taskType: 'parts_search_terms',
+              taskLabel: firstStepLabel,
+              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' ? 'aborted' : 'error',
+              startedAt: new Date().toISOString(),
+              finishedAt: new Date().toISOString(),
+              durationMs: 0,
+              error: redactSensitiveText(err?.message || '配件 AI 选型失败', 1000),
+            });
+          } catch { /* ignore */ }
+        }
+        if (useAi) finishAiRun(traceRec ? traceRec.getLatest() : null);
+        refreshRuntimeDiagnostics();
+        throw err;
+      }
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1037,7 +1368,9 @@ function registerIpc() {
       if (Object.keys(input).some((key) => !allowed.has(key))) throw new Error('配件库包含不支持的字段');
       const accountId = await checkedAccountId();
       if (accountStopped || quitting) throw accountChangedError();
-      return savePartCatalogItem(app.getPath('userData'), accountId, input);
+      const saved = savePartCatalogItem(app.getPath('userData'), accountId, input);
+      refreshRuntimeDiagnostics();
+      return saved;
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1080,6 +1413,7 @@ function registerIpc() {
         isCancelled: () => Boolean(accountStopped || quitting),
       });
       if (accountStopped || quitting) throw accountChangedError();
+      refreshRuntimeDiagnostics();
       return result;
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
@@ -1131,6 +1465,7 @@ function registerIpc() {
         isCancelled: () => Boolean(accountStopped || quitting),
       });
       if (accountStopped || quitting) throw accountChangedError();
+      refreshRuntimeDiagnostics();
       return result;
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
@@ -1176,6 +1511,7 @@ function registerIpc() {
   handle('workbench:save-model-provider', (_ev, provider) => {
     try {
       agentEngine.saveModelProvider(provider);
+      refreshRuntimeDiagnostics();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1185,6 +1521,7 @@ function registerIpc() {
   handle('workbench:delete-model-provider', (_ev, id) => {
     try {
       agentEngine.deleteModelProvider(id);
+      refreshRuntimeDiagnostics();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1194,15 +1531,43 @@ function registerIpc() {
   handle('workbench:set-active-model', (_ev, id) => {
     try {
       agentEngine.setActiveModel(id);
+      refreshRuntimeDiagnostics();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
     }
   });
 
-  handle('workbench:test-model-provider', (_ev, id) =>
-    agentEngine.testProvider(id),
-  );
+  handle('workbench:test-model-provider', async (_ev, id) => {
+    const provider = typeof id === 'string' ? agentEngine.getProviderById(id) : null;
+    beginAiRun({
+      taskType: 'model_test',
+      taskLabel: provider ? `测通模型：${provider.name}` : '模型测通',
+      provider,
+    });
+    try {
+      const result = await agentEngine.testProvider(id);
+      let latest = null;
+      if (result.traceId) {
+        try {
+          const detail = AiTraceStore.getTraceDetail(app.getPath('userData'), result.traceId, {
+            accountId: null,
+            includeMachine: true,
+          });
+          if (detail) latest = detail;
+        } catch { /* ignore */ }
+      }
+      if (!result.ok) addRecentRuntimeError('model_test', result.error || '模型测通失败');
+      finishAiRun(latest);
+      refreshRuntimeDiagnostics();
+      return result;
+    } catch (err) {
+      addRecentRuntimeError('model_test', err?.message || '模型测通失败');
+      finishAiRun(null);
+      refreshRuntimeDiagnostics();
+      throw toSerializableIpcError(err, 'MODEL_TEST_FAILED');
+    }
+  });
 
   handle('workbench:update-agent-settings', (_ev, patch) => {
     const next = betaSchedulePatch(patch);
@@ -1212,6 +1577,7 @@ function registerIpc() {
     if (Object.hasOwn(next, 'dailyLimit')) {
       agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
     }
+    refreshRuntimeDiagnostics();
     return currentBetaConfig();
   });
 
@@ -1230,7 +1596,9 @@ function registerIpc() {
   handle('workbench:save-patrol-policy', async (_ev, repoKey, patch) => {
     try {
       const accountId = await checkedAccountId();
-      return savePatrolPolicy(app.getPath('userData'), accountId, repoKey, patch);
+      const saved = savePatrolPolicy(app.getPath('userData'), accountId, repoKey, patch);
+      refreshRuntimeDiagnostics();
+      return saved;
     } catch (err) {
       throw toSerializableIpcError(err, 'INVALID_INPUT');
     }
@@ -1239,7 +1607,9 @@ function registerIpc() {
   handle('workbench:save-patrol-rule', async (_ev, ruleInput) => {
     try {
       const accountId = await checkedAccountId();
-      return savePatrolRule(app.getPath('userData'), accountId, ruleInput);
+      const saved = savePatrolRule(app.getPath('userData'), accountId, ruleInput);
+      refreshRuntimeDiagnostics();
+      return saved;
     } catch (err) {
       throw toSerializableIpcError(err, 'INVALID_INPUT');
     }
@@ -1248,18 +1618,25 @@ function registerIpc() {
   handle('workbench:save-repo-guardrail', async (_ev, repoKey, guardrailInput) => {
     try {
       const accountId = await checkedAccountId();
-      return saveRepoGuardrail(app.getPath('userData'), accountId, repoKey, guardrailInput);
+      const saved = saveRepoGuardrail(app.getPath('userData'), accountId, repoKey, guardrailInput);
+      refreshRuntimeDiagnostics();
+      return saved;
     } catch (err) {
       throw toSerializableIpcError(err, 'INVALID_INPUT');
     }
   });
 
   handle('workbench:generate-patrol-jobs', async (_ev, params) => {
+    let traceRec = null;
+    let runStarted = false;
     try {
       const options = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
-      const allowed = new Set(['forceRefresh', 'useAi', 'repoKey']);
+      const allowed = new Set(['forceRefresh', 'useAi', 'repoKey', 'providerId']);
       if (Object.keys(options).some((key) => !allowed.has(key))) {
         throw new Error('维护单生成参数无效');
+      }
+      if (Object.hasOwn(options, 'providerId') && options.providerId != null && typeof options.providerId !== 'string') {
+        throw new Error('指定的 AI 引擎无效');
       }
       const forceRefresh = Boolean(options.forceRefresh);
       const useAi = Boolean(options.useAi);
@@ -1287,7 +1664,26 @@ function registerIpc() {
           preferredId = managed[0][1].preferredProviderId;
         }
       }
-      const provider = (preferredId && agentEngine.getProviderById(preferredId)) || agentEngine.getActiveProvider();
+      const explicitProviderId = options.providerId == null || options.providerId === '' ? null : options.providerId;
+      const provider = explicitProviderId
+        ? resolveAiProvider(explicitProviderId)
+        : ((preferredId && agentEngine.getProviderById(preferredId)) || agentEngine.getActiveProvider());
+      const targetRepo = policyRepoKey
+        ? (reposPayload.items || []).find((item) => `repo:${String(item?.id ?? '')}` === policyRepoKey)
+        : null;
+      const repoName = String(targetRepo?.name || '').slice(0, 160);
+      if (useAi) {
+        traceRec = makeTraceRecorder({
+          taskType: 'patrol_plan',
+          taskLabel: 'AI 维护规划',
+          accountId,
+          repoKey: policyRepoKey,
+          repoName,
+          provider,
+        });
+        beginAiRun({ taskType: 'patrol_plan', taskLabel: 'AI 维护规划', provider, accountId, repoKey: policyRepoKey, repoName });
+        runStarted = true;
+      }
       const result = await generatePatrolJobs({
         userDataDir,
         accountId,
@@ -1300,6 +1696,7 @@ function registerIpc() {
         getProviderById: (providerId) => agentEngine.getProviderById(providerId),
         callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
           agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
+        onTrace: traceRec ? traceRec.record : null,
         isCancelled: () => Boolean(accountStopped || quitting),
       });
       if (accountStopped || quitting) {
@@ -1312,15 +1709,38 @@ function registerIpc() {
           console.error('记录巡检时间失败:', err?.message || err);
         }
       }
+      if (runStarted) finishAiRun(traceRec.getLatest());
+      refreshRuntimeDiagnostics();
       return {
         report: result.report,
         deltaSummary: result.deltaSummary,
         jobs: result.jobs,
         aiUsed: result.aiUsed,
+        providerId: result.providerId ?? provider?.id ?? null,
         providerName: result.providerName,
+        providerKind: result.providerKind ?? providerKindOf(provider),
+        aiSummary: result.aiSummary ?? null,
+        aiRawReply: result.aiRawReply ?? null,
+        durationMs: result.durationMs ?? 0,
+        traceId: result.traceId ?? traceRec?.getLatest()?.id ?? null,
         aiError: result.aiError,
       };
     } catch (err) {
+      if (runStarted && traceRec && !traceRec.getLatest()) {
+        try {
+          await traceRec.record({
+            taskType: 'patrol_plan',
+            taskLabel: 'AI 维护规划',
+            status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' ? 'aborted' : 'error',
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            durationMs: 0,
+            error: redactSensitiveText(err?.message || 'AI 维护规划失败', 1000),
+          });
+        } catch { /* ignore */ }
+      }
+      if (runStarted) finishAiRun(traceRec ? traceRec.getLatest() : null);
+      refreshRuntimeDiagnostics();
       throw toSerializableIpcError(err, 'PATROL_GENERATE_FAILED');
     }
   });
@@ -1336,7 +1756,7 @@ function registerIpc() {
         throw new Error('工单更新参数无效');
       }
       if (accountStopped || quitting) throw accountChangedError();
-      return updateMaintenanceJob({
+      const updated = updateMaintenanceJob({
         userDataDir: app.getPath('userData'),
         accountId,
         jobId,
@@ -1345,6 +1765,8 @@ function registerIpc() {
         promoteToGuardrail: Boolean(patch.promoteToGuardrail),
         markPartAvoid: Boolean(patch.markPartAvoid),
       });
+      refreshRuntimeDiagnostics();
+      return updated;
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1372,7 +1794,48 @@ function registerIpc() {
     agentEngine.callMcpTool(id, toolName, args),
   );
 
+  handle('workbench:get-outbound-mcp-info', () => agentEngine.getOutboundMcpSnippet());
+
   handle('workbench:probe-workbench-mcp', () => agentEngine.probeWorkbenchMcp());
+
+  handle('workbench:get-ai-traces', async (_ev, params = {}) => {
+    try {
+      if (!isPlainObject(params)) throw new Error('过程记录查询参数无效');
+      const allowed = new Set(['limit', 'taskType', 'status']);
+      if (Object.keys(params).some((key) => !allowed.has(key))) throw new Error('过程记录查询参数无效');
+      const limit = params.limit == null ? 30 : params.limit;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error('过程记录查询条数无效');
+      const taskType = params.taskType == null || params.taskType === '' ? null : params.taskType;
+      if (taskType !== null && !TASK_TYPES.includes(taskType)) throw new Error('过程记录任务类型无效');
+      const status = params.status == null || params.status === '' ? null : params.status;
+      if (status !== null && !TRACE_STATUSES.includes(status)) throw new Error('过程记录状态无效');
+      const accountId = accountStopped ? null : currentAccountId;
+      return AiTraceStore.listTraces(app.getPath('userData'), {
+        accountId,
+        limit,
+        taskType,
+        status,
+        includeMachine: true,
+      });
+    } catch (err) {
+      throw toSerializableIpcError(err, 'TRACE_READ_FAILED');
+    }
+  });
+
+  handle('workbench:get-ai-trace-detail', async (_ev, id) => {
+    try {
+      if (typeof id !== 'string' || !id.trim() || id.trim().length > 100) {
+        throw new Error('过程记录 ID 无效');
+      }
+      const accountId = accountStopped ? null : currentAccountId;
+      return AiTraceStore.getTraceDetail(app.getPath('userData'), id.trim(), {
+        accountId,
+        includeMachine: true,
+      });
+    } catch (err) {
+      throw toSerializableIpcError(err, 'TRACE_READ_FAILED');
+    }
+  });
 
   // V1.2 Universal Dual-Gate Engine IPC Handlers
   handle('workbench:get-repo-context', (_ev, repo) => {
@@ -1448,6 +1911,7 @@ app.whenReady().then(async () => {
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
+  refreshRuntimeDiagnostics();
   try {
     await ensureBridgeService();
   } catch (err) {
@@ -1455,6 +1919,11 @@ app.whenReady().then(async () => {
     if (betaSmokeDir) { console.error('BETA_SMOKE_FAILED:', err.message); app.exit(1); }
     else { dialog.showErrorBox('无法启动只读 Beta', err.message); app.quit(); }
     return;
+  }
+  try {
+    await checkedAccountId();
+  } catch {
+    refreshRuntimeDiagnostics();
   }
   createWindow();
   applyColorMode();
@@ -1479,6 +1948,7 @@ app.on('before-quit', () => {
   patrolScheduler?.stop();
   patrolScheduler = null;
   savePrefsSoon.flush();
+  refreshRuntimeDiagnostics({ appRunning: false });
   try {
     fs.rmSync(path.join(app.getPath('userData'), '.bridge-session-token'), { force: true });
   } catch {

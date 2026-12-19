@@ -9,8 +9,10 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { ExternalLink, Search, Sparkles, Star, Trash2 } from 'lucide-react';
+import { AiEngineBar } from './AiEngineBar';
 import type {
   GateLevel,
+  ModelConfigPublic,
   PartCandidate,
   PartCatalogEntry,
   PartsHuntResult,
@@ -23,6 +25,8 @@ interface PartsHunterPaneProps {
   repos: RepoItem[];
   repoMeta?: RepoMetaMap;
   hasActiveModel?: boolean;
+  modelConfig?: ModelConfigPublic | null;
+  onConfigChange?: (next: ModelConfigPublic) => void;
   onOpenUrl: (url: string) => void;
   onOpenAccess?: () => void;
   onOpenPatrolJobs?: () => void;
@@ -103,6 +107,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   repos,
   repoMeta = {},
   hasActiveModel = false,
+  modelConfig,
+  onConfigChange,
   onOpenUrl,
   onOpenAccess,
   onOpenPatrolJobs,
@@ -114,6 +120,11 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [loadingMode, setLoadingMode] = useState<'rule' | 'ai' | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [result, setResult] = useState<PartsHuntResult | null>(null);
+  const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
+  const openTraceDetail = (traceId?: string | null) => {
+    if (!traceId) return;
+    setTraceFocus((prev) => ({ id: traceId, token: prev.token + 1 }));
+  };
 
   const [catalog, setCatalog] = useState<PartCatalogEntry[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -406,6 +417,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     );
   };
 
+  const showAiConclusion = Boolean(result && (result.aiSummary || result.aiRawReply || result.mode === 'ai' || result.providerName));
+
   return (
     <div className="wb-pane">
       <div className="wb-pane-head">
@@ -416,6 +429,15 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
           </span>
         </div>
       </div>
+
+      <AiEngineBar
+        config={modelConfig}
+        onConfigChange={onConfigChange}
+        onOpenAccess={onOpenAccess}
+        onNotify={onNotify}
+        focusTraceId={traceFocus.id}
+        focusToken={traceFocus.token}
+      />
 
       <SegmentedControl
         value={view}
@@ -506,6 +528,37 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               </button>
             ))}
           </div>
+
+          {!loading && !searchError && result && showAiConclusion && (
+            <Card padding={3} variant="default">
+              <div className="wb-ai-conclusion-card" data-testid="parts-ai-conclusion">
+                <div className="wb-ai-conclusion-head">
+                  <Badge label="AI 选型结论" variant="info" />
+                  <span className="wb-meta">
+                    由 {result.providerName || 'AI 引擎'} 提炼检索词「{result.effectiveQuery}」
+                    {typeof result.durationMs === 'number' ? ` · 耗时 ${(result.durationMs / 1000).toFixed(1)}s` : ''}
+                  </span>
+                </div>
+                {result.aiSummary ? (
+                  <div className="wb-ai-conclusion-text">{result.aiSummary}</div>
+                ) : result.aiRawReply ? (
+                  <pre className="wb-ai-pre">{result.aiRawReply}</pre>
+                ) : (
+                  <div className="wb-meta">（本次调用没有产出自然语言结论）</div>
+                )}
+                {result.traceId && (
+                  <div className="wb-card-actions">
+                    <Button
+                      label="查看本次输入与原文"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => openTraceDetail(result.traceId)}
+                    />
+                  </div>
+                )}
+              </div>
+            </Card>
+          )}
 
           {loading ? (
             <div className="wb-scroll-list">

@@ -57,6 +57,7 @@ try {
   for (const filename of readdirSync(desktop)) {
     if (/\.(js|cjs)$/.test(filename)) cpSync(join(desktop, filename), join(appDesktop, filename));
   }
+  cpSync(join(desktop, 'workbench-mcp.mjs'), join(appDesktop, 'workbench-mcp.mjs'));
   cpSync(join(desktop, 'dist-renderer'), join(appDesktop, 'dist-renderer'), { recursive: true });
   cpSync(join(root, 'glance-github', 'github-bridge.mjs'), join(appBridge, 'github-bridge.mjs'));
   cpSync(join(root, 'docs', 'BETA-WINDOWS.md'), join(stage, 'BETA-WINDOWS.md'));

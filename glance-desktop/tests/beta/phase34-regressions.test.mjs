@@ -198,13 +198,14 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
     'saveModelProvider', 'deleteModelProvider', 'setActiveModel', 'testModelProvider',
     'detectLocalClis', 'getPatrolWorkspace', 'savePatrolPolicy', 'savePatrolRule',
     'saveRepoGuardrail', 'generatePatrolJobs', 'updateMaintenanceJob',
+    'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp', 'onAiActivity',
   ]) {
     assert.match(preload, new RegExp(name));
     assert.match(read('renderer/src/types.ts'), new RegExp(name));
   }
   for (const name of [
     'getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer',
-    'callMcpTool', 'probeWorkbenchMcp', 'getRepoContext', 'getGateConfig', 'runGate',
+    'callMcpTool', 'getRepoContext', 'getGateConfig', 'runGate',
     'abortGate', 'saveGateDecision', 'deleteGateHistory', 'onGateProgress',
   ]) {
     assert.doesNotMatch(preload, new RegExp(name));
@@ -220,17 +221,22 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.match(read('renderer/src/types.ts'), /sourceTruncated\?: boolean;[\s\S]*?findingsTruncated\?: boolean;/);
 });
 
-test('workbench MCP uses account-scoped metadata, guarded JSON and per-account audit', () => {
+test('workbench outbound MCP is offline read-only, account-scoped, guarded and free of bridge tokens', () => {
   const mcp = read('workbench-mcp.mjs');
+  assert.match(mcp, /policy\.allowOutboundReadOnlyMcp/);
   assert.match(mcp, /require\('\.\/account-repo-meta\.js'\)/);
   assert.match(mcp, /readAccountRepoMeta\(USER_DATA_DIR, accountId\)/);
-  assert.match(mcp, /saveAccountRepoMeta\(USER_DATA_DIR, accountId, repoKey, patch\)/);
+  assert.doesNotMatch(mcp, /saveAccountRepoMeta/);
+  assert.doesNotMatch(mcp, /workbench_save_repo_note/);
+  assert.doesNotMatch(mcp, /workbench_get_gate_history/);
   assert.match(mcp, /require\('\.\/guarded-json\.js'\)/);
   assert.match(mcp, /new AuditLog\(path\.join\(USER_DATA_DIR, 'audit-accounts', accountId\)\)/);
-  assert.match(mcp, /\/api\/whoami/);
+  assert.doesNotMatch(mcp, /\/api\/whoami/);
+  assert.doesNotMatch(mcp, /WORKBENCH_SESSION_TOKEN/);
+  assert.doesNotMatch(mcp, /bridge-session-token/);
+  assert.doesNotMatch(mcp, /writeFile|renameSync|unlinkSync|mkdirSync/);
   assert.doesNotMatch(mcp, /repo-meta\.json/);
-  assert.doesNotMatch(mcp, /repo:\$\{r\.name\}/);
-  assert.match(mcp, /repo:\$\{r\.id\}/);
+  assert.match(mcp, /BOUND_ACCOUNT_ERROR = '当前工作台未绑定有效账号或已因切号停服，已拒绝读取账号数据'/);
 });
 
 test('duplicate helpers are centralized and bridge aligns starState', () => {

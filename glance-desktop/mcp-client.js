@@ -250,6 +250,7 @@ async function callMcpTool(serverConfig, toolName, toolArgs = {}, timeoutMs = 12
 module.exports = {
   findExecutable,
   detectLocalMcpCandidates,
+  runMcpSession,
   probeMcpServer,
   callMcpTool,
 };

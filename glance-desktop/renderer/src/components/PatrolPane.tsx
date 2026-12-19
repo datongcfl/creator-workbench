@@ -12,12 +12,15 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Check, Clock, Copy, ExternalLink, EyeOff, Plus, RefreshCw, Shield, Sparkles, Trash2, X } from 'lucide-react';
 import { patrolPresentation } from '../data-status.mjs';
 import { REPO_STATUS_LABELS } from '../repo-status';
+import { AiEngineBar } from './AiEngineBar';
 import type {
   GateLevel,
+  GeneratePatrolJobsResult,
   GuardrailMap,
   JobOrigin,
   MaintenanceJob,
   MaintenanceJobStatus,
+  ModelConfigPublic,
   ModelProviderPublic,
   PatrolCadenceDays,
   PatrolFinding,
@@ -34,6 +37,8 @@ import type {
 interface PatrolPaneProps {
   autoPatrolHours: number;
   hasActiveModel?: boolean;
+  modelConfig?: ModelConfigPublic | null;
+  onConfigChange?: (next: ModelConfigPublic) => void;
   repos?: RepoItem[];
   repoMeta?: RepoMetaMap;
   providers?: ModelProviderPublic[];
@@ -103,6 +108,8 @@ function defaultPolicy(): PatrolPolicy {
 export const PatrolPane: React.FC<PatrolPaneProps> = ({
   autoPatrolHours,
   hasActiveModel = false,
+  modelConfig,
+  onConfigChange,
   repos = [],
   repoMeta = {},
   providers = [],
@@ -120,6 +127,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const [lastAiResult, setLastAiResult] = useState<GeneratePatrolJobsResult | null>(null);
+  const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
+  const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
   const [jobActionId, setJobActionId] = useState<string | null>(null);
   const [rejectOpenId, setRejectOpenId] = useState<string | null>(null);
   const [rejectNote, setRejectNote] = useState('');
@@ -205,10 +215,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     else setLoading(true);
     setError(null);
     setAiNotice(null);
+    if (useAi) setLastAiResult(null);
     try {
       const res = await window.workbenchAPI.generatePatrolJobs({ forceRefresh, useAi });
       if (requestId !== patrolRequest.current) return;
       setReport(res.report);
+      if (useAi) setLastAiResult(res);
       setDeltaSummary(res.deltaSummary);
       setWorkspace((prev) => prev ? {
         ...prev,
@@ -530,6 +542,32 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   }).length;
   const suppressedCount = deltaSummary?.suppressedCount ?? 0;
   const newCount = deltaSummary?.newCount ?? (workspace?.jobs || []).filter((job) => job.delta === 'new').length;
+  const openTraceDetail = (traceId?: string | null) => {
+    if (!traceId) return;
+    setTraceFocus((prev) => ({ id: traceId, token: prev.token + 1 }));
+  };
+  const toggleJobExpanded = (jobId: string) => {
+    setExpandedJobIds((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
+  };
+  const aiConclusion = lastAiResult && (lastAiResult.aiSummary || lastAiResult.aiRawReply)
+    ? {
+        providerName: lastAiResult.providerName || report?.providerName || '默认模型',
+        providerKind: lastAiResult.providerKind || null,
+        durationMs: lastAiResult.durationMs,
+        aiSummary: lastAiResult.aiSummary || null,
+        aiRawReply: lastAiResult.aiRawReply || null,
+        traceId: lastAiResult.traceId || null,
+      }
+    : report?.aiSummary
+      ? {
+          providerName: report.providerName || '默认模型',
+          providerKind: null as 'cli' | 'api' | null,
+          durationMs: undefined as number | undefined,
+          aiSummary: report.aiSummary,
+          aiRawReply: null as string | null,
+          traceId: null as string | null,
+        }
+      : null;
   const providerLabelFor = (job: MaintenanceJob) => {
     if (job.assignedProviderId) {
       const known = providers.find((provider) => provider.id === job.assignedProviderId);
@@ -630,6 +668,15 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         </div>
       </div>
 
+      <AiEngineBar
+        config={modelConfig}
+        onConfigChange={onConfigChange}
+        onOpenAccess={onOpenAccess}
+        onNotify={onNotify}
+        focusTraceId={traceFocus.id}
+        focusToken={traceFocus.token}
+      />
+
       <SegmentedControl
         value={view}
         onChange={(value) => setView(value as PatrolView)}
@@ -678,6 +725,52 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
       {view === 'jobs' && (
         <>
+          {managedRepoCount === 0 && (
+            <div className="wb-ai-managed-empty" data-testid="patrol-no-managed-banner">
+              <Banner
+                status="warning"
+                title="尚未开启任何仓库的托管契约"
+                description="尚未开启任何仓库的托管契约，AI 维护规划只会针对已开启契约的非归档仓库生成工单"
+                collapsible={false}
+              />
+              <Button
+                label="前往开启托管契约"
+                variant="primary"
+                size="sm"
+                onClick={() => setView('contracts')}
+              />
+            </div>
+          )}
+
+          {aiConclusion && (
+            <Card padding={3} variant="default">
+              <div className="wb-ai-conclusion-card" data-testid="patrol-ai-conclusion">
+                <div className="wb-ai-conclusion-head">
+                  <Badge label="本次 AI 结论" variant="info" />
+                  <span className="wb-meta">
+                    执行引擎：{aiConclusion.providerName}（{aiConclusion.providerKind === 'cli' ? '本机 CLI' : aiConclusion.providerKind === 'api' ? '云端 API' : '引擎类型未记录'}）
+                    {typeof aiConclusion.durationMs === 'number' ? ` · 耗时 ${(aiConclusion.durationMs / 1000).toFixed(1)}s` : ''}
+                  </span>
+                </div>
+                {aiConclusion.aiSummary ? (
+                  <div className="wb-ai-conclusion-text">{aiConclusion.aiSummary}</div>
+                ) : (
+                  <pre className="wb-ai-pre">{aiConclusion.aiRawReply}</pre>
+                )}
+                {aiConclusion.traceId && (
+                  <div className="wb-card-actions">
+                    <Button
+                      label="查看本次输入与原文"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => openTraceDetail(aiConclusion.traceId)}
+                    />
+                  </div>
+                )}
+              </div>
+            </Card>
+          )}
+
           <div className="wb-kpi-grid">
             <div className="wb-kpi-btn">
               <span className="wb-kpi-num">{newCount}</span>
@@ -858,6 +951,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                           );
                         })()}
                         <div className="wb-repo-badges">
+                          <Badge
+                            label={job.generatedBy?.mode === 'ai'
+                              ? `AI · ${job.generatedBy.providerName || '模型'}`
+                              : '规则生成'}
+                            variant={job.generatedBy?.mode === 'ai' ? 'info' : 'neutral'}
+                          />
                           <Badge label={job.delta === 'new' ? '新增' : '持续'} variant={job.delta === 'new' ? 'info' : 'neutral'} />
                           <Badge
                             label={ORIGIN_META[job.origin ?? 'patrol'].label}
@@ -895,6 +994,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                         <div className="wb-meta">已复制交接单，等待外部 Agent 执行。</div>
                       )}
                       <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
+                        <Button
+                          label={expandedJobIds[job.id] ? '收起详情' : '展开详情 / 预览交接单'}
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => toggleJobExpanded(job.id)}
+                        />
                         <Button
                           label="复制交接单"
                           variant="primary"
@@ -948,6 +1053,54 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                           onClick={() => { void handleRuleDismiss(job, 'ignore'); }}
                         />
                       </div>
+                      {expandedJobIds[job.id] && (
+                        <div className="wb-ai-job-detail" data-testid={`job-brief-${job.id}`}>
+                          <div className="wb-ai-job-detail-section">
+                            <div className="wb-panel-label">上下文分析</div>
+                            <div className="wb-ai-trace-text">{job.brief.contextSummary || '（无上下文分析）'}</div>
+                          </div>
+                          <div className="wb-ai-job-detail-section">
+                            <div className="wb-panel-label">建议步骤</div>
+                            {job.brief.proposedSteps.length > 0 ? (
+                              <ol className="wb-ai-job-steps">
+                                {job.brief.proposedSteps.map((step, index) => (
+                                  <li key={index}>{step}</li>
+                                ))}
+                              </ol>
+                            ) : (
+                              <span className="wb-meta">（无建议步骤）</span>
+                            )}
+                          </div>
+                          <div className="wb-ai-job-detail-section">
+                            <div className="wb-panel-label">已应用红线</div>
+                            {job.brief.guardrailsApplied.length > 0 ? (
+                              <ul className="wb-ai-job-list">
+                                {job.brief.guardrailsApplied.map((rule, index) => (
+                                  <li key={index}>{rule}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <span className="wb-meta">（未应用红线）</span>
+                            )}
+                          </div>
+                          <div className="wb-ai-job-detail-section">
+                            <div className="wb-panel-label">验收命令</div>
+                            {job.brief.verifyCommands.length > 0 ? (
+                              <ul className="wb-ai-job-commands">
+                                {job.brief.verifyCommands.map((command, index) => (
+                                  <li key={index}><code>{command}</code></li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <span className="wb-meta">（未配置验收命令）</span>
+                            )}
+                          </div>
+                          <div className="wb-ai-job-detail-section">
+                            <div className="wb-panel-label">完整交接单原文</div>
+                            <pre className="wb-ai-pre wb-ai-handoff-pre">{job.brief.handoffPrompt}</pre>
+                          </div>
+                        </div>
+                      )}
                       {rejectOpenId === job.id && (
                         <div className="wb-panel-section" style={{ gap: 6 }}>
                           <TextInput

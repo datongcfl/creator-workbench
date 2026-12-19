@@ -1,19 +1,42 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-if (!require('./beta-policy.js').allowMcp) {
-  process.stderr.write('只读 Beta 首发未启用 MCP；未读取本地工作台数据。\n');
+const policy = require('./beta-policy.js');
+if (!policy.allowOutboundReadOnlyMcp) {
+  process.stderr.write('当前版本未启用对外只读诊断 MCP；未读取本地工作台数据。\n');
   process.exit(1);
 }
 
-const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { readAccountRepoMeta, saveAccountRepoMeta } = require('./account-repo-meta.js');
 const { readJson } = require('./guarded-json.js');
+const { readAccountRepoMeta } = require('./account-repo-meta.js');
+const { readMemoryFile, readAccountMemory } = require('./account-memory.js');
 const { AuditLog } = require('./audit-log.js');
+const {
+  AiTraceStore,
+  TASK_TYPES,
+  TRACE_STATUSES,
+  redactSensitiveText,
+  runtimeDiagnosticsPath,
+  validDiagnostics,
+  emptyRuntimeDiagnostics,
+} = require('./ai-trace.js');
 
-const BRIDGE_BASE = process.env.WORKBENCH_BRIDGE_URL || 'http://127.0.0.1:4782';
+let PACKAGE_VERSION = '1.2.5-beta.3';
+try {
+  PACKAGE_VERSION = require('./package.json').version || PACKAGE_VERSION;
+} catch {
+  try {
+    PACKAGE_VERSION = require('../app/package.json').version || PACKAGE_VERSION;
+  } catch {
+    // Keep the fallback when package.json is not shipped beside the MCP script.
+  }
+}
+
+const ACCOUNT_ID_RE = /^[1-9][0-9]*$/;
+const REPO_KEY_RE = /^repo:[1-9][0-9]*$/;
+const BOUND_ACCOUNT_ERROR = '当前工作台未绑定有效账号或已因切号停服，已拒绝读取账号数据';
 
 function resolveUserDataDir() {
   if (process.env.WORKBENCH_USER_DATA) {
@@ -30,220 +53,313 @@ function resolveUserDataDir() {
 }
 
 const USER_DATA_DIR = resolveUserDataDir();
-const GATE_HISTORY_PATH = path.join(USER_DATA_DIR, 'gate-history.json');
 
-function readGateHistory() {
-  return readJson(GATE_HISTORY_PATH, [], (value) => Array.isArray(value));
+const SENSITIVE_KEY_RE = /^(?:api[_-]?key|api[_-]?key[_-]?encrypted|authorization|session[_-]?token|write[_-]?token|token|password|secret|client[_-]?secret)$/i;
+
+function redactDeep(value) {
+  if (typeof value === 'string') return redactSensitiveText(value, 20000);
+  if (Array.isArray(value)) return value.map((item) => redactDeep(item));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (SENSITIVE_KEY_RE.test(key)) continue;
+      out[key] = redactDeep(item);
+    }
+    return out;
+  }
+  return value;
 }
 
-function readBridgeSessionToken() {
-  const fromEnv = String(
-    process.env.WORKBENCH_SESSION_TOKEN || process.env.WORKBENCH_WRITE_TOKEN || '',
-  ).trim();
-  if (fromEnv) return fromEnv;
+function readDiagnosticsFile() {
   try {
-    return fs.readFileSync(path.join(USER_DATA_DIR, '.bridge-session-token'), 'utf8').trim();
+    const parsed = readJson(runtimeDiagnosticsPath(USER_DATA_DIR), null, validDiagnostics);
+    if (parsed) return parsed;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      if (err?.code === 'CONFIG_READ_FAILED') throw new Error(BOUND_ACCOUNT_ERROR);
+      throw err;
+    }
+  }
+  return emptyRuntimeDiagnostics(PACKAGE_VERSION);
+}
+
+function resolveBoundAccountId() {
+  let diagnostics;
+  try {
+    diagnostics = readJson(runtimeDiagnosticsPath(USER_DATA_DIR), null, validDiagnostics);
   } catch {
-    return '';
+    throw new Error(BOUND_ACCOUNT_ERROR);
   }
+  if (!diagnostics || !diagnostics.account ||
+      diagnostics.account.stopped === true ||
+      diagnostics.account.bound !== true ||
+      typeof diagnostics.account.accountId !== 'string' ||
+      !ACCOUNT_ID_RE.test(diagnostics.account.accountId)) {
+    throw new Error(BOUND_ACCOUNT_ERROR);
+  }
+  return diagnostics.account.accountId;
 }
 
-async function bridgeJson(pathname, method = 'GET', body = undefined) {
-  const headers = {};
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
-  const token = readBridgeSessionToken();
-  if (token) {
-    headers['X-Workbench-Session-Token'] = token;
-  }
-  const res = await fetch(`${BRIDGE_BASE}${pathname}`, {
-    method,
-    headers: Object.keys(headers).length > 0 ? headers : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(10000),
-  });
-  const json = await res.json();
-  if (!res.ok) {
-    throw new Error(json?.error || `Workbench bridge returned HTTP ${res.status}`);
-  }
-  return json;
-}
-
-async function currentAccountId() {
-  const who = await bridgeJson('/api/whoami');
-  const id = typeof who?.accountId === 'string'
-    ? who.accountId
-    : Number.isSafeInteger(who?.accountId) && who.accountId > 0
-      ? String(who.accountId)
-      : '';
-  if (!/^[1-9][0-9]*$/.test(id)) throw new Error('无法确认当前绑定的 GitHub 账号 ID');
-  return id;
+function parseLimit(value, fallback, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(max, Math.trunc(n)));
 }
 
 const TOOLS = [
   {
-    name: 'workbench_get_summary',
-    description: 'Get the authenticated GitHub user summary, repository counts, and star counts from Creator Workbench.',
-    inputSchema: { type: 'object', properties: {} },
+    name: 'workbench_get_diagnostics',
+    description: 'Read the redacted runtime diagnostics snapshot (policy, account binding state, active model, memory summary, recent errors).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
-    name: 'workbench_list_repos',
-    description: 'List GitHub repositories merged with the user local notes, status, pinned flags, and bound local folder paths.',
+    name: 'workbench_list_ai_traces',
+    description: 'List recent redacted AI call traces for the currently bound account (summaries only, newest first).',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', enum: ['all', 'public', 'private'], description: 'Filter repository visibility' },
-        query: { type: 'string', description: 'Optional keyword filter matching name, description, language, or note' },
+        limit: { type: 'number', description: 'Maximum entries to return (1-100, default 30)' },
+        taskType: { type: 'string', enum: [...TASK_TYPES], description: 'Optional task type filter' },
+        status: { type: 'string', enum: [...TRACE_STATUSES], description: 'Optional status filter' },
+        includeMachine: { type: 'boolean', description: 'Include machine-level model test traces (default true)' },
       },
+      additionalProperties: false,
     },
   },
   {
-    name: 'workbench_get_inbox',
-    description: 'List all open Pull Requests and Issues awaiting review across the user GitHub repositories.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'workbench_get_patrol',
-    description: 'Run repository health patrol and return prioritized P0/P1/P2 findings across all repositories.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'workbench_search_parts',
-    description: 'Search GitHub for active, high-star open-source component/library candidates matching a requirement.',
+    name: 'workbench_get_ai_trace_detail',
+    description: 'Read one complete redacted AI call trace (input summary, prompt preview, raw output, stderr, error) for the bound account.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Requirement or keywords to search for on GitHub' },
+        id: { type: 'string', description: 'Trace ID returned by workbench_list_ai_traces' },
       },
-      required: ['query'],
+      required: ['id'],
+      additionalProperties: false,
     },
   },
   {
-    name: 'workbench_save_repo_note',
-    description: 'Save a note, status, or pinned flag for a repository in Creator Workbench.',
+    name: 'workbench_list_work_orders',
+    description: 'List unified maintenance work orders from the bound account local memory (read-only).',
     inputSchema: {
       type: 'object',
       properties: {
-        repo: { type: 'string', description: 'Repository name (without owner)' },
-        note: { type: 'string', description: 'Short note about purpose or current progress' },
-        status: { type: 'string', enum: ['active', 'maintaining', 'shipped', 'archived'] },
-        pinned: { type: 'boolean', description: 'Pin repository to the top of the workbench' },
+        status: { type: 'string', description: 'Optional work order status filter' },
+        repoKey: { type: 'string', description: 'Optional repository key filter, e.g. repo:123' },
+        category: { type: 'string', enum: ['deps', 'bugfix', 'feature', 'hygiene'], description: 'Optional category filter' },
+        limit: { type: 'number', description: 'Maximum entries to return (1-300, default 100)' },
       },
-      required: ['repo'],
+      additionalProperties: false,
     },
   },
   {
-    name: 'workbench_get_gate_history',
-    description: 'Read approved or recent Dual-Gate review decision cards (pre-gate plans and post-gate audits) from Creator Workbench.',
+    name: 'workbench_get_guardrails_and_rules',
+    description: 'Read active repository guardrails and noise-suppression rules from the bound account local memory.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'workbench_list_parts_catalog',
+    description: 'List the bound account personal open-source parts catalog (read-only).',
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Maximum number of decision records to return (default 5)' },
-        repo: { type: 'string', description: 'Optional repository name filter' },
+        query: { type: 'string', description: 'Optional case-insensitive filter on fullName, description, tags or note' },
+        stance: { type: 'string', enum: ['preferred', 'watch', 'avoid'], description: 'Optional stance filter' },
+        limit: { type: 'number', description: 'Maximum entries to return (1-300, default 100)' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workbench_list_repos_meta',
+    description: 'Read local repository notes, statuses, pinned flags and bound local folder paths for the bound account.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional keyword filter over repo key, note and local path' },
+      },
+      additionalProperties: false,
     },
   },
   {
     name: 'workbench_get_audit_log',
-    description: 'Read reconcilable GitHub write audit records for the currently bound account from Creator Workbench.',
+    description: 'Read local audited GitHub write attempts for the bound account (read-only).',
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Maximum number of audit records to return (default 20)' },
+        limit: { type: 'number', description: 'Maximum records to return (1-100, default 20)' },
         repo: { type: 'string', description: 'Optional repository name filter' },
       },
+      additionalProperties: false,
     },
   },
 ];
 
+function assertRepoKey(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || !REPO_KEY_RE.test(value.trim())) {
+    throw new Error('repoKey 必须为 repo:<正整数> 格式');
+  }
+  return value.trim();
+}
+
 async function executeTool(name, args = {}) {
-  if (name === 'workbench_get_summary') {
-    const [summary, inbox] = await Promise.all([
-      bridgeJson('/api/summary'),
-      bridgeJson('/api/inbox'),
-    ]);
-    return { ...summary, openPrs: inbox.prCount, openIssues: inbox.issueCount };
+  const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+
+  if (name === 'workbench_get_diagnostics') {
+    const diagnostics = readDiagnosticsFile();
+    return {
+      ...diagnostics,
+      mcp: {
+        serverName: 'creator-workbench-mcp',
+        serverVersion: PACKAGE_VERSION,
+        readOnly: true,
+        toolCount: TOOLS.length,
+      },
+    };
   }
 
-  if (name === 'workbench_list_repos') {
-    const scope = ['all', 'public', 'private'].includes(args.scope) ? args.scope : 'all';
-    const [data, accountId] = await Promise.all([
-      bridgeJson(`/api/repos?scope=${scope}`),
-      currentAccountId(),
-    ]);
-    const meta = readAccountRepoMeta(USER_DATA_DIR, accountId);
-    const q = String(args.query || '').trim().toLowerCase();
-    const merged = (data.items || [])
-      .map((r) => ({
-        ...r,
-        localMeta: r && r.id ? meta[`repo:${r.id}`] || null : null,
-      }))
-      .filter((r) => {
-        if (!q) return true;
-        const note = r.localMeta?.note || '';
-        return (
-          String(r.name || '').toLowerCase().includes(q) ||
-          String(r.description || '').toLowerCase().includes(q) ||
-          String(r.language || '').toLowerCase().includes(q) ||
-          note.toLowerCase().includes(q)
-        );
-      });
-    return { count: merged.length, items: merged };
-  }
-
-  if (name === 'workbench_get_inbox') {
-    return bridgeJson('/api/inbox');
-  }
-
-  if (name === 'workbench_get_patrol') {
-    return bridgeJson('/api/patrol');
-  }
-
-  if (name === 'workbench_search_parts') {
-    return bridgeJson('/api/parts/search', 'POST', { query: String(args.query || '') });
-  }
-
-  if (name === 'workbench_save_repo_note') {
-    const repo = String(args.repo || '').trim();
-    if (!repo) throw new Error('repo is required');
-    const [accountId, data] = await Promise.all([
-      currentAccountId(),
-      bridgeJson('/api/repos?scope=all'),
-    ]);
-    const matches = (data.items || []).filter((r) => r && r.name === repo);
-    if (matches.length !== 1) throw new Error('未找到唯一匹配的仓库，未保存本地备注');
-    const repoId = String(matches[0].id || '');
-    if (!/^[1-9][0-9]*$/.test(repoId)) throw new Error('仓库缺少稳定 ID，未保存本地备注');
-    const repoKey = `repo:${repoId}`;
-    const patch = {};
-    if (args.note !== undefined) patch.note = String(args.note);
-    if (args.status !== undefined) {
-      if (!['active', 'maintaining', 'shipped', 'archived'].includes(args.status)) {
-        throw new Error('无效的仓库状态');
-      }
-      patch.status = args.status;
+  if (name === 'workbench_list_ai_traces') {
+    const accountId = resolveBoundAccountId();
+    const taskType = input.taskType == null || input.taskType === '' ? null : input.taskType;
+    if (taskType !== null && !TASK_TYPES.includes(taskType)) throw new Error('taskType 无效');
+    const status = input.status == null || input.status === '' ? null : input.status;
+    if (status !== null && !TRACE_STATUSES.includes(status)) throw new Error('status 无效');
+    if (input.includeMachine !== undefined && typeof input.includeMachine !== 'boolean') {
+      throw new Error('includeMachine 必须为布尔值');
     }
-    if (args.pinned !== undefined) patch.pinned = Boolean(args.pinned);
-    const updated = saveAccountRepoMeta(USER_DATA_DIR, accountId, repoKey, patch);
-    return { ok: true, repo, repoKey, localMeta: updated[repoKey] || null };
+    const result = AiTraceStore.listTraces(USER_DATA_DIR, {
+      accountId,
+      limit: parseLimit(input.limit, 30, 100),
+      taskType,
+      status,
+      includeMachine: input.includeMachine !== false,
+    });
+    return { accountId, ...result };
   }
 
-  if (name === 'workbench_get_gate_history') {
-    const limit = Math.max(1, Math.min(20, Number(args.limit) || 5));
-    const repoFilter = String(args.repo || '').trim().toLowerCase();
-    const list = readGateHistory().filter((r) =>
-      repoFilter ? String(r.targetRepo || '').toLowerCase() === repoFilter : true,
-    );
-    return { count: list.length, items: list.slice(0, limit) };
+  if (name === 'workbench_get_ai_trace_detail') {
+    const accountId = resolveBoundAccountId();
+    if (typeof input.id !== 'string' || !input.id.trim()) throw new Error('id 必须是非空字符串');
+    const detail = AiTraceStore.getTraceDetail(USER_DATA_DIR, input.id.trim(), {
+      accountId,
+      includeMachine: true,
+    });
+    if (!detail) throw new Error('未找到该 AI 调用轨迹');
+    return { accountId, trace: detail };
+  }
+
+  if (name === 'workbench_list_work_orders') {
+    const accountId = resolveBoundAccountId();
+    const repoKey = assertRepoKey(input.repoKey);
+    const status = typeof input.status === 'string' && input.status.trim() ? input.status.trim() : null;
+    const category = typeof input.category === 'string' && input.category.trim() ? input.category.trim() : null;
+    if (category !== null && !['deps', 'bugfix', 'feature', 'hygiene'].includes(category)) {
+      throw new Error('category 无效');
+    }
+    const envelope = readMemoryFile(USER_DATA_DIR, accountId, 'jobs');
+    const all = Array.isArray(envelope.jobs) ? envelope.jobs : [];
+    const filtered = all
+      .filter((job) => !status || job.status === status)
+      .filter((job) => !repoKey || job.repoKey === repoKey)
+      .filter((job) => !category || job.category === category)
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    const limit = parseLimit(input.limit, 100, 300);
+    return {
+      accountId,
+      totalCount: all.length,
+      count: filtered.length,
+      items: filtered.slice(0, limit),
+    };
+  }
+
+  if (name === 'workbench_get_guardrails_and_rules') {
+    const accountId = resolveBoundAccountId();
+    const memory = readAccountMemory(USER_DATA_DIR, accountId);
+    const guardrails = memory.guardrails || { global: [], byRepo: {} };
+    const rules = Array.isArray(memory.rules?.rules) ? memory.rules.rules : [];
+    let guardrailCount = 0;
+    for (const entry of guardrails.global || []) if (entry?.active) guardrailCount += 1;
+    for (const list of Object.values(guardrails.byRepo || {})) {
+      for (const entry of Array.isArray(list) ? list : []) if (entry?.active) guardrailCount += 1;
+    }
+    return {
+      accountId,
+      guardrails,
+      rules,
+      counts: {
+        guardrailCount,
+        ruleCount: rules.length,
+      },
+    };
+  }
+
+  if (name === 'workbench_list_parts_catalog') {
+    const accountId = resolveBoundAccountId();
+    const envelope = readMemoryFile(USER_DATA_DIR, accountId, 'parts');
+    const all = Array.isArray(envelope.items) ? envelope.items : [];
+    const stance = typeof input.stance === 'string' && input.stance.trim() ? input.stance.trim() : null;
+    if (stance !== null && !['preferred', 'watch', 'avoid'].includes(stance)) {
+      throw new Error('stance 无效');
+    }
+    const q = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
+    const filtered = all
+      .filter((item) => !stance || item.stance === stance)
+      .filter((item) => {
+        if (!q) return true;
+        const haystack = [
+          item.fullName,
+          item.description,
+          item.note,
+          ...(Array.isArray(item.tags) ? item.tags : []),
+        ].join('\n').toLowerCase();
+        return haystack.includes(q);
+      });
+    const limit = parseLimit(input.limit, 100, 300);
+    return {
+      accountId,
+      totalCount: all.length,
+      count: filtered.length,
+      items: filtered.slice(0, limit),
+    };
+  }
+
+  if (name === 'workbench_list_repos_meta') {
+    const accountId = resolveBoundAccountId();
+    const byRepo = readAccountRepoMeta(USER_DATA_DIR, accountId);
+    const q = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
+    const entries = Object.entries(byRepo || {})
+      .map(([repoKey, meta]) => ({ repoKey, ...(meta || {}) }))
+      .filter((entry) => {
+        if (!q) return true;
+        const haystack = [entry.repoKey, entry.note, entry.localPath, entry.status].join('\n').toLowerCase();
+        return haystack.includes(q);
+      });
+    return {
+      accountId,
+      count: entries.length,
+      items: entries,
+      byRepo: Object.fromEntries(entries.map((entry) => {
+        const { repoKey, ...meta } = entry;
+        return [repoKey, meta];
+      })),
+    };
   }
 
   if (name === 'workbench_get_audit_log') {
-    const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
-    const accountId = await currentAccountId();
-    const result = new AuditLog(path.join(USER_DATA_DIR, 'audit-accounts', accountId))
-      .read(limit, args.repo || '');
-    return { count: result.totalCount, items: result.items, readError: result.readError };
+    const accountId = resolveBoundAccountId();
+    const limit = parseLimit(input.limit, 20, 100);
+    const repo = typeof input.repo === 'string' ? input.repo : '';
+    const result = new AuditLog(path.join(USER_DATA_DIR, 'audit-accounts', accountId)).read(limit, repo);
+    return {
+      accountId,
+      count: result.totalCount,
+      items: result.items,
+      totalCount: result.totalCount,
+      readError: result.readError,
+      logPath: result.logPath,
+      notice: '仅显示当前账号已绑定的本地记录，不含未绑定会话的安全事件；本地 JSONL 可被本机用户修改，不是防篡改凭证。',
+    };
   }
 
   throw new Error(`Unknown tool: ${name}`);
@@ -266,7 +382,8 @@ rl.on('line', async (line) => {
     return;
   }
 
-  if (msg.id === undefined) {
+  if (!msg || typeof msg !== 'object' || msg.id === undefined || msg.id === null) {
+    // Notifications such as notifications/initialized have no id and no response.
     return;
   }
 
@@ -278,7 +395,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'creator-workbench-mcp', version: '1.2.1' },
+          serverInfo: { name: 'creator-workbench-mcp', version: PACKAGE_VERSION },
         },
       });
     } else if (msg.method === 'ping') {
@@ -288,7 +405,10 @@ rl.on('line', async (line) => {
     } else if (msg.method === 'tools/call') {
       const toolName = msg.params?.name;
       const toolArgs = msg.params?.arguments || {};
-      const data = await executeTool(toolName, toolArgs);
+      if (!TOOLS.some((tool) => tool.name === toolName)) {
+        throw new Error(`Unknown tool: ${toolName}`);
+      }
+      const data = redactDeep(await executeTool(toolName, toolArgs));
       send({
         jsonrpc: '2.0',
         id: msg.id,
@@ -307,7 +427,7 @@ rl.on('line', async (line) => {
     send({
       jsonrpc: '2.0',
       id: msg.id,
-      error: { code: -32000, message: err?.message || 'Internal error' },
+      error: { code: -32000, message: redactSensitiveText(err?.message || 'Internal error', 1000) },
     });
   }
 });

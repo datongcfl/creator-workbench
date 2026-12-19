@@ -185,6 +185,7 @@ test('M3 validJob accepts old M2 jobs and rejects invalid WorkOrder extensions',
     origin: 'patrol',
     gateLevel: 'standard',
     partRef: null,
+    generatedBy: null,
   });
   const validPartRef = {
     fullName: 'synthetic-oss/dark-markdown-kit',
@@ -205,6 +206,18 @@ test('M3 validJob accepts old M2 jobs and rejects invalid WorkOrder extensions',
   assert.equal(memory.validJob({ ...oldM2Job, partRef: { ...validPartRef, fullName: 'bad' } }), false);
   assert.equal(memory.validJob({ ...oldM2Job, partRef: { ...validPartRef, stance: 'favorite' } }), false);
   assert.equal(memory.validJob({ ...oldM2Job, partRef: { ...validPartRef, extra: true } }), false);
+  const validGeneratedBy = {
+    mode: 'ai',
+    providerName: 'OpenAI Codex CLI',
+    providerKind: 'cli',
+    traceId: 'tr_test_1',
+  };
+  assert.equal(memory.validJob({ ...oldM2Job, generatedBy: validGeneratedBy }), true);
+  assert.equal(memory.validJob({ ...oldM2Job, generatedBy: { mode: 'rule', providerName: null, providerKind: null, traceId: null } }), true);
+  assert.equal(memory.validJob({ ...oldM2Job, generatedBy: { ...validGeneratedBy, mode: 'other' } }), false);
+  assert.equal(memory.validJob({ ...oldM2Job, generatedBy: { ...validGeneratedBy, providerKind: 'web' } }), false);
+  assert.equal(memory.validJob({ ...oldM2Job, generatedBy: { ...validGeneratedBy, traceId: 123 } }), false);
+  assert.equal(memory.validJob({ ...oldM2Job, generatedBy: { ...validGeneratedBy, extra: true } }), false);
 });
 
 test('M3 parts advisor keeps rule search zero-model, annotates catalog and local deps, and sorts stances', async (t) => {
@@ -868,43 +881,49 @@ test('M3 archived repositories are rejected by planner and main handlers', async
   assert.equal(main.split(needle).length - 1, 2);
 });
 
-test('M3 36 invoke channels are symmetric across beta-ipc, preload, main and types, while dual-gate and MCP stay blocked', () => {
+test('M4 40 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while dual-gate and legacy MCP stay blocked', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
   const betaSet = new Set(betaChannels);
-  assert.equal(betaChannels.length, 36);
-  assert.equal(betaSet.size, 36);
+  assert.equal(betaChannels.length, 40);
+  assert.equal(betaSet.size, 40);
   for (const channel of ['get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order']) {
+    assert.equal(betaSet.has(channel), true, channel);
+  }
+  for (const channel of ['get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp']) {
     assert.equal(betaSet.has(channel), true, channel);
   }
 
   const preloadText = read('preload.js');
   const preloadChannels = [...preloadText.matchAll(/ipcRenderer\.invoke\('workbench:([^']+)'/g)].map((match) => match[1]);
-  assert.equal(preloadChannels.length, 36);
+  assert.equal(preloadChannels.length, 40);
   assert.deepEqual(new Set(preloadChannels), betaSet);
+  assert.match(preloadText, /ipcRenderer\.on\('workbench:ai-activity'/);
+  assert.match(preloadText, /onAiActivity:/);
 
   const mainText = read('main.js');
   const mainChannels = [...mainText.matchAll(/handle\('workbench:([^']+)'/g)].map((match) => match[1]);
   for (const channel of betaSet) assert.ok(mainChannels.includes(channel), `main missing ${channel}`);
   const disabledChannels = mainChannels.filter((channel) => !betaSet.has(channel));
-  assert.equal(disabledChannels.length, 12);
-  for (const channel of ['run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history', 'get-mcp-config', 'call-mcp-tool']) {
+  assert.equal(disabledChannels.length, 11);
+  for (const channel of ['run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history', 'get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool']) {
     assert.equal(disabledChannels.includes(channel), true, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
   }
+  assert.match(mainText, /webContents\.send\('workbench:ai-activity'/);
 
   const preloadMethods = [...preloadText.matchAll(/^  ([A-Za-z0-9_]+):/gm)].map((match) => match[1]);
   const typesText = read('renderer/src/types.ts');
   const apiSlice = typesText.slice(typesText.indexOf('export interface WorkbenchAPI'), typesText.indexOf('declare global'));
   const typeMethods = [...apiSlice.matchAll(/^  ([A-Za-z0-9_]+):/gm)].map((match) => match[1]);
-  assert.equal(preloadMethods.length, 53);
-  assert.equal(typeMethods.length, 53);
+  assert.equal(preloadMethods.length, 58);
+  assert.equal(typeMethods.length, 58);
   assert.deepEqual(new Set(preloadMethods), new Set(typeMethods));
-  for (const method of ['getPartsCatalog', 'savePartCatalogItem', 'createPartJob', 'createWorkOrder']) {
+  for (const method of ['getPartsCatalog', 'savePartCatalogItem', 'createPartJob', 'createWorkOrder', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp', 'onAiActivity']) {
     assert.ok(typeMethods.includes(method), method);
   }
-  for (const channel of ['hunt-parts', 'update-maintenance-job', 'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order']) {
+  for (const channel of ['hunt-parts', 'update-maintenance-job', 'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order', 'get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp']) {
     const start = mainText.indexOf(`handle('workbench:${channel}'`);
     assert.ok(start >= 0, channel);
   }

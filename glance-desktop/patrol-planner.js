@@ -17,6 +17,7 @@ const {
   validPartRef,
 } = require('./account-memory');
 const { scanLocalRepository } = require('./repo-local-scanner');
+const { redactSensitiveText } = require('./ai-trace');
 
 const CATEGORY_LABELS = Object.freeze({
   deps: '依赖升级',
@@ -202,7 +203,8 @@ function buildAiSystemPrompt() {
     '你是 Creator Workbench 的 L0 只读维护规划助理。',
     ANTI_TOOL_GUARD,
     '只输出一个 JSON 对象，不要 Markdown 代码围栏或额外说明。JSON 结构必须严格为：',
-    '{"jobs":[{"repoKey":"repo:123","category":"deps|bugfix|feature|hygiene","priority":"P0|P1|P2","title":"...","rationale":"...","proposedSteps":["..."],"contextSummary":"..."}]}',
+    '{"summary":"本次规划的中文结论摘要（2~3 句）","jobs":[{"repoKey":"repo:123","category":"deps|bugfix|feature|hygiene","priority":"P0|P1|P2","title":"...","rationale":"...","proposedSteps":["..."],"contextSummary":"..."}]}',
+    '也兼容旧格式 {"jobs":[...]}（省略 summary）；summary 可选但建议填写。',
     `最多输出 ${AI_MAX_JOBS} 条工单；只针对已开启托管契约且未归档的仓库；严格遵守给定的仓库红线与历史打回反馈。`,
   ].join('\n');
 }
@@ -400,6 +402,7 @@ async function generatePatrolJobs(options = {}) {
     now = () => new Date(),
     aiTimeoutMs = 45000,
     isCancelled = () => false,
+    onTrace = null,
   } = options;
   const checkCancelled = () => {
     if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
@@ -559,6 +562,33 @@ async function generatePatrolJobs(options = {}) {
   let aiUsed = false;
   let aiError = null;
   let lastAiPrompt = null;
+  let aiSummary = null;
+  let aiRawReply = null;
+  let aiDurationMs = 0;
+  let aiTraceId = null;
+  const providerKind = provider ? (provider.kind === 'cli' ? 'cli' : 'api') : null;
+  const traceBase = {
+    taskType: 'patrol_plan',
+    taskLabel: 'AI 维护规划',
+    providerId: provider?.id || null,
+    providerName: provider?.name || null,
+    providerKind,
+    providerTarget: provider
+      ? (provider.kind === 'cli'
+          ? [provider.command || '', ...(Array.isArray(provider.args) ? provider.args : [])].join(' ').trim()
+          : [provider.baseUrl || '', provider.model || ''].filter(Boolean).join(' / '))
+      : '',
+  };
+  const emitTrace = async (payload) => {
+    if (typeof onTrace !== 'function') return;
+    try {
+      const result = await onTrace({ ...traceBase, ...payload });
+      const id = typeof result === 'string' ? result : result?.id;
+      if (typeof id === 'string' && id) aiTraceId = id;
+    } catch {
+      // Trace persistence must never break job generation.
+    }
+  };
 
   if (useAi) {
     if (!contexts.length) {
@@ -567,9 +597,35 @@ async function generatePatrolJobs(options = {}) {
       aiError = '未配置默认模型或本机 CLI，已回退规则工单';
     } else if (typeof callProvider !== 'function') {
       aiError = '模型调用通道不可用，已回退规则工单';
-    } else {
+    }
+  }
+  if (useAi && aiError) {
+    const finished = new Date();
+    await emitTrace({
+      status: 'fallback',
+      startedAt: nowIso,
+      finishedAt: nowIsoOf(finished),
+      durationMs: 0,
+      systemPromptPreview: '',
+      inputSummary: '',
+      rawOutput: '',
+      stderrPreview: '',
+      parsedSummary: '' ,
+      error: aiError,
+    });
+  } else if (useAi) {
+    {
       const controller = new AbortController();
       let cancelPoll = null;
+      const startedMs = Date.now();
+      const startedAt = new Date(startedMs).toISOString();
+      const systemPrompt = buildAiSystemPrompt();
+      let rawText = '';
+      let stderrPreview = '';
+      let traceStatus = 'ok';
+      let traceError = null;
+      let parsedSummary = '';
+      let parseFailure = false;
       try {
         const recentRejected = [...(jobStore.jobs || [])]
           .filter((job) => job.status === 'rejected')
@@ -592,12 +648,14 @@ async function generatePatrolJobs(options = {}) {
         }
         const raw = await withTimeout(
           Promise.resolve().then(() =>
-            callProvider(provider, buildAiSystemPrompt(), lastAiPrompt, 1400, controller.signal)),
+            callProvider(provider, systemPrompt, lastAiPrompt, 1400, controller.signal)),
           aiTimeoutMs,
           () => controller.abort(),
         );
+        rawText = typeof raw === 'string' ? raw : '';
         const parsed = typeof raw === 'string' ? extractJsonSafe(raw) : null;
         if (!isRecord(parsed) || !Array.isArray(parsed.jobs)) {
+          parseFailure = true;
           throw new Error('AI 返回不是约定的 JSON 工单结构');
         }
         const normalizedAi = normalizeAiJobs(parsed.jobs, contextsByKey, eligibleCandidates, {
@@ -607,7 +665,10 @@ async function generatePatrolJobs(options = {}) {
         });
         suppressedCount += normalizedAi.suppressedCount;
         const aiJobs = normalizedAi.jobs;
-        if (!aiJobs.length) throw new Error('AI 未返回可用的维护工单');
+        if (!aiJobs.length) {
+          parseFailure = true;
+          throw new Error('AI 未返回可用的维护工单');
+        }
         const merged = [...aiJobs];
         const mergeSeen = new Set(merged.map((job) => job.fingerprint));
         for (const candidate of eligibleCandidates) {
@@ -617,10 +678,38 @@ async function generatePatrolJobs(options = {}) {
         }
         finalCandidates = merged;
         aiUsed = true;
+        aiSummary = typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? clip(parsed.summary, 1000)
+          : null;
+        aiRawReply = null;
+        parsedSummary = clip(`已生成 ${aiJobs.length} 条 AI 工单${aiSummary ? `：${aiSummary}` : ''}`, 500);
       } catch (err) {
-        aiError = `AI 维护规划失败，已回退规则工单：${err?.message || '未知错误'}`;
+        const cancelled = (typeof isCancelled === 'function' && isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+        traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
+        const rawFromErr = typeof err?.rawOutput === 'string' ? err.rawOutput : '';
+        if (!rawText && rawFromErr) rawText = rawFromErr;
+        stderrPreview = typeof err?.stderrPreview === 'string' ? err.stderrPreview : '';
+        traceError = cancelled ? '已中止本轮调用' : (err?.message || '未知错误');
+        aiError = `AI 维护规划失败，已回退规则工单：${traceError}`;
+        aiRawReply = rawText ? redactSensitiveText(rawText, 1500) : null;
+        parsedSummary = aiRawReply
+          ? clip(`已回退规则工单；模型原话：${redactSensitiveText(rawText, 300)}`, 500)
+          : '';
       } finally {
         if (cancelPoll) clearInterval(cancelPoll);
+        aiDurationMs = Date.now() - startedMs;
+        await emitTrace({
+          status: traceStatus,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs: aiDurationMs,
+          systemPromptPreview: systemPrompt,
+          inputSummary: lastAiPrompt || '',
+          rawOutput: rawText,
+          stderrPreview,
+          parsedSummary,
+          error: traceError,
+        });
       }
     }
   }
@@ -704,6 +793,7 @@ async function generatePatrolJobs(options = {}) {
       const changed = JSON.stringify(brief) !== JSON.stringify(existing.brief) ||
         existing.assignedProviderId !== assigned.id ||
         existing.assignedProviderName !== assigned.name;
+      // Keep the original generatedBy attribution when an existing job is refreshed.
       if (changed) {
         const index = jobs.findIndex((job) => job.id === existing.id);
         const updated = {
@@ -727,6 +817,14 @@ async function generatePatrolJobs(options = {}) {
       handoffPrompt: '',
     };
     if (!brief.proposedSteps.length) brief.proposedSteps = ['核查相关上下文并按红线完成维护项。'];
+    const generatedBy = aiUsed && candidate.source === 'ai'
+      ? {
+          mode: 'ai',
+          providerName: provider?.name || null,
+          providerKind,
+          traceId: aiTraceId || null,
+        }
+      : { mode: 'rule', providerName: null, providerKind: null, traceId: null };
     const job = {
       id: `job_${nowMs.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
       fingerprint: candidate.fingerprint,
@@ -742,6 +840,7 @@ async function generatePatrolJobs(options = {}) {
       status: 'ready',
       brief,
       feedback: null,
+      generatedBy,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -807,7 +906,13 @@ async function generatePatrolJobs(options = {}) {
     },
     jobs: finalJobs,
     aiUsed,
+    providerId: provider?.id || null,
     providerName: provider?.name || null,
+    providerKind,
+    aiSummary,
+    aiRawReply,
+    durationMs: aiDurationMs,
+    traceId: aiTraceId,
     aiError,
   };
 }
@@ -1001,6 +1106,7 @@ async function createPartIntegrationJob(options = {}) {
     origin: 'parts',
     gateLevel,
     partRef,
+    generatedBy: { mode: 'rule', providerName: null, providerKind: null, traceId: null },
     title,
     rationale,
     assignedProviderId: assigned.id,
@@ -1149,6 +1255,7 @@ async function createManualWorkOrder(options = {}) {
     origin: 'manual',
     gateLevel,
     partRef: null,
+    generatedBy: { mode: 'rule', providerName: null, providerKind: null, traceId: null },
     title: clip(titleText, 200),
     rationale: clip(rationaleText || `人工新建工单：${titleText}`, 2000),
     assignedProviderId: assigned.id,

@@ -29,6 +29,11 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     ipcRenderer.on('workbench:toggle-appearance', listener);
     return () => ipcRenderer.removeListener('workbench:toggle-appearance', listener);
   },
+  onAiActivity: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('workbench:ai-activity', listener);
+    return () => ipcRenderer.removeListener('workbench:ai-activity', listener);
+  },
   getRepoMeta: () => ipcRenderer.invoke('workbench:get-repo-meta'),
   previewLegacyRepoMeta: () => ipcRenderer.invoke('workbench:preview-legacy-repo-meta'),
   confirmLegacyRepoMeta: (revision, claim) => ipcRenderer.invoke('workbench:confirm-legacy-repo-meta', revision, claim),
@@ -73,4 +78,8 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   generatePatrolJobs: (params) => ipcRenderer.invoke('workbench:generate-patrol-jobs', params),
   updateMaintenanceJob: (jobId, patch) => ipcRenderer.invoke('workbench:update-maintenance-job', jobId, patch),
   getAuditLog: (params) => ipcRenderer.invoke('workbench:get-audit-log', params),
+  getAiTraces: (params) => ipcRenderer.invoke('workbench:get-ai-traces', params),
+  getAiTraceDetail: (id) => ipcRenderer.invoke('workbench:get-ai-trace-detail', id),
+  getOutboundMcpInfo: () => ipcRenderer.invoke('workbench:get-outbound-mcp-info'),
+  probeWorkbenchMcp: () => ipcRenderer.invoke('workbench:probe-workbench-mcp'),
 });

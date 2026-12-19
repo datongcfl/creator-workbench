@@ -11,6 +11,7 @@ const invokeChannels = new Set([
   'get-patrol-workspace', 'save-patrol-policy', 'save-patrol-rule', 'save-repo-guardrail',
   'generate-patrol-jobs', 'update-maintenance-job',
   'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order',
+  'get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp',
 ].map((name) => 'workbench:' + name));
 function isBetaInvokeAllowed(channel) { return invokeChannels.has(channel); }
 function betaSchedulePatch(patch) {

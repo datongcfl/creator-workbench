@@ -6,6 +6,7 @@ const {
 } = require('./account-memory');
 const { ANTI_TOOL_GUARD, activeGuardrailEntries } = require('./patrol-planner');
 const { scanLocalRepository } = require('./repo-local-scanner');
+const { redactSensitiveText } = require('./ai-trace');
 
 const isRecord = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const clip = (text, max) => String(text || '').trim().slice(0, max);
@@ -133,8 +134,8 @@ function buildEvalSystemPrompt() {
     ANTI_TOOL_GUARD,
     '只允许评估用户消息中列出的真实候选仓库；任何列表外的仓库必须忽略，绝不能编造仓库、链接、功能或许可。',
     '只输出一个 JSON 对象，不要 Markdown 代码围栏或额外说明。JSON 结构必须严格为：',
-    '{"evaluations":[{"fullName":"owner/repo","fitScore":0,"fitReason":"...","caution":"...","difficulty":"低|中|高"}]}',
-    'fitScore 为 0~100 的整数；fitReason 说明与目标仓库技术栈/需求的适配理由；无风险时 caution 为空字符串；difficulty 可选，仅允许 低、中、高 之一。',
+    '{"summary":"本次选型的中文结论摘要（1~2 句）","evaluations":[{"fullName":"owner/repo","fitScore":0,"fitReason":"...","caution":"...","difficulty":"低|中|高"}]}',
+    'summary 可选但建议填写。fitScore 为 0~100 的整数；fitReason 说明与目标仓库技术栈/需求的适配理由；无风险时 caution 为空字符串；difficulty 可选，仅允许 低、中、高 之一。',
   ].join('\n');
 }
 
@@ -222,6 +223,8 @@ async function huntPartsWithMemory(options = {}) {
     scanRepository = scanLocalRepository,
     aiTimeoutMs = 30000,
     isCancelled = () => false,
+    onStep = null,
+    onTrace = null,
   } = options;
   const searchBridge = options.searchBridge || options.bridgeSearch || options.searchParts || options.fetchParts;
   const checkCancelled = () => {
@@ -270,36 +273,125 @@ async function huntPartsWithMemory(options = {}) {
   let searchTerms = '';
   let aiError = null;
   let aiUsed = false;
+  let aiSummary = null;
+  let aiRawReply = null;
+  let aiDurationMs = 0;
+  let aiTraceId = null;
   const providerName = provider?.name || null;
+  const providerKind = provider ? (provider.kind === 'cli' ? 'cli' : 'api') : null;
+  const traceBase = {
+    accountId: accountId ?? null,
+    repoKey: repoKey || null,
+    repoName: clip(context.name || meta.name || '', 160),
+    providerId: provider?.id || null,
+    providerName,
+    providerKind,
+    providerTarget: provider
+      ? (provider.kind === 'cli'
+          ? [provider.command || '', ...(Array.isArray(provider.args) ? provider.args : [])].join(' ').trim()
+          : [provider.baseUrl || '', provider.model || ''].filter(Boolean).join(' / '))
+      : '',
+  };
+  const emitTrace = async (payload) => {
+    if (typeof onTrace !== 'function') return null;
+    try {
+      const result = await onTrace({ ...traceBase, ...payload });
+      const id = typeof result === 'string' ? result : result?.id;
+      if (typeof id === 'string' && id) aiTraceId = id;
+      return id || null;
+    } catch {
+      return null;
+    }
+  };
+  const announceStep = async (label) => {
+    if (typeof onStep !== 'function') return;
+    try { await onStep(label); } catch { /* UI progress must never break analysis. */ }
+  };
 
-  if (useAi) {
-    if (!provider) {
-      aiError = '未配置默认模型或本机 CLI，已回退规则检索';
-    } else if (typeof callProvider !== 'function') {
-      aiError = '模型调用通道不可用，已回退规则检索';
-    } else {
+  if (useAi && (!provider || typeof callProvider !== 'function')) {
+    aiError = !provider
+      ? '未配置默认模型或本机 CLI，已回退规则检索'
+      : '模型调用通道不可用，已回退规则检索';
+    const nowIso = new Date().toISOString();
+    await emitTrace({
+      taskType: 'parts_search_terms',
+      taskLabel: '步骤 1/2：提炼 GitHub 检索词',
+      status: 'fallback',
+      startedAt: nowIso,
+      finishedAt: nowIso,
+      durationMs: 0,
+      systemPromptPreview: '',
+      inputSummary: '',
+      rawOutput: '',
+      stderrPreview: '',
+      parsedSummary: '',
+      error: aiError,
+    });
+  } else if (useAi) {
+    {
+      await announceStep('步骤 1/2：提炼 GitHub 检索词');
+      const startedMs = Date.now();
+      const startedAt = new Date(startedMs).toISOString();
+      const systemPrompt = buildSearchSystemPrompt();
+      const userPrompt = buildSearchUserPrompt({
+        query,
+        repoContext: context,
+        repoName: context.name || '',
+        deps,
+        avoidEntries,
+      });
+      let rawText = '';
+      let stderrPreview = '';
+      let traceStatus = 'ok';
+      let traceError = null;
+      let parsedSummary = '';
+      let parseFailure = false;
       try {
-        const userPrompt = buildSearchUserPrompt({
-          query,
-          repoContext: context,
-          repoName: context.name || '',
-          deps,
-          avoidEntries,
-        });
         const raw = await callAiWithTimeout(
-          (signal) => callProvider(provider, buildSearchSystemPrompt(), userPrompt, 300, signal),
+          (signal) => callProvider(provider, systemPrompt, userPrompt, 300, signal),
           { timeoutMs: aiTimeoutMs, isCancelled, timeoutMessage: 'AI 配件检索词提炼超时' },
         );
         checkCancelled();
+        rawText = typeof raw === 'string' ? raw : '';
         const parsed = typeof raw === 'string' ? extractJsonSafe(raw) : null;
-        if (!isRecord(parsed)) throw new Error('AI 返回不是约定的 JSON 检索词结构');
+        if (!isRecord(parsed)) {
+          parseFailure = true;
+          throw new Error('AI 返回不是约定的 JSON 检索词结构');
+        }
         searchTerms = cleanSearchTerms(parsed.searchTerms);
-        if (!searchTerms) throw new Error('AI 未返回有效检索词');
+        if (!searchTerms) {
+          parseFailure = true;
+          throw new Error('AI 未返回有效检索词');
+        }
+        parsedSummary = clip(`检索词: ${searchTerms}`, 500);
       } catch (err) {
-        if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
-        aiError = `AI 选型增强失败，已回退规则检索：${err?.message || '未知错误'}`;
+        const cancelled = (typeof isCancelled === 'function' && isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+        traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
+        if (!rawText && typeof err?.rawOutput === 'string') rawText = err.rawOutput;
+        stderrPreview = typeof err?.stderrPreview === 'string' ? err.stderrPreview : '';
+        traceError = cancelled ? '已中止本轮调用' : (err?.message || '未知错误');
+        aiError = `AI 选型增强失败，已回退规则检索：${traceError}`;
         searchTerms = '';
+        aiRawReply = rawText ? redactSensitiveText(rawText, 1200) : null;
+        parsedSummary = aiRawReply ? clip(`已回退规则检索；模型原话：${redactSensitiveText(rawText, 300)}`, 500) : '';
+      } finally {
+        aiDurationMs += Date.now() - startedMs;
+        await emitTrace({
+          taskType: 'parts_search_terms',
+          taskLabel: '步骤 1/2：提炼 GitHub 检索词',
+          status: traceStatus,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs: Date.now() - startedMs,
+          systemPromptPreview: systemPrompt,
+          inputSummary: userPrompt,
+          rawOutput: rawText,
+          stderrPreview,
+          parsedSummary,
+          error: traceError,
+        });
       }
+      if (traceStatus === 'aborted') throw cancelledError();
     }
   }
 
@@ -337,22 +429,35 @@ async function huntPartsWithMemory(options = {}) {
   let annotated = bridgeItems.map((item) => annotateRuleItem(item, depNames, catalogMap));
 
   if (useAi && !aiError && provider && typeof callProvider === 'function' && annotated.length > 0) {
+    const stepLabel = `步骤 2/2：结合本地依赖评估 ${annotated.length} 个候选`;
+    await announceStep(stepLabel);
+    const startedMs = Date.now();
+    const startedAt = new Date(startedMs).toISOString();
+    const systemPrompt = buildEvalSystemPrompt();
+    const userPrompt = buildEvalUserPrompt({
+      query,
+      repoContext: context,
+      repoName: context.name || '',
+      deps,
+      activeRules,
+      candidates: annotated,
+    });
+    let rawText = '';
+    let stderrPreview = '';
+    let traceStatus = 'ok';
+    let traceError = null;
+    let parsedSummary = '';
+    let parseFailure = false;
     try {
-      const userPrompt = buildEvalUserPrompt({
-        query,
-        repoContext: context,
-        repoName: context.name || '',
-        deps,
-        activeRules,
-        candidates: annotated,
-      });
       const raw = await callAiWithTimeout(
-        (signal) => callProvider(provider, buildEvalSystemPrompt(), userPrompt, 900, signal),
+        (signal) => callProvider(provider, systemPrompt, userPrompt, 900, signal),
         { timeoutMs: aiTimeoutMs, isCancelled, timeoutMessage: 'AI 配件适配评估超时' },
       );
       checkCancelled();
+      rawText = typeof raw === 'string' ? raw : '';
       const parsed = typeof raw === 'string' ? extractJsonSafe(raw) : null;
       if (!isRecord(parsed) || !Array.isArray(parsed.evaluations)) {
+        parseFailure = true;
         throw new Error('AI 返回不是约定的 JSON 评估结构');
       }
       const evalMap = new Map();
@@ -374,7 +479,10 @@ async function huntPartsWithMemory(options = {}) {
         const difficulty = ['低', '中', '高'].includes(rawDifficulty) ? rawDifficulty : null;
         evalMap.set(key, { fitScore, fitReason, caution, difficulty });
       }
-      if (!evalMap.size) throw new Error('AI 未返回可用的配件评估');
+      if (!evalMap.size) {
+        parseFailure = true;
+        throw new Error('AI 未返回可用的配件评估');
+      }
       annotated = annotated.map((item) => {
         const evaluation = evalMap.get(item.fullName.toLowerCase());
         if (!evaluation) return item;
@@ -387,10 +495,43 @@ async function huntPartsWithMemory(options = {}) {
         };
       });
       aiUsed = true;
+      aiRawReply = null;
+      aiSummary = typeof parsed.summary === 'string' && parsed.summary.trim()
+        ? clip(parsed.summary, 1000)
+        : null;
+      parsedSummary = clip(
+        `已评估 ${evalMap.size} 个候选${aiSummary ? `：${aiSummary}` : ''}`,
+        500,
+      );
     } catch (err) {
-      if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
-      aiError = `AI 选型增强失败，已回退规则标注：${err?.message || '未知错误'}`;
+      const cancelled = (typeof isCancelled === 'function' && isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+      traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
+      if (!rawText && typeof err?.rawOutput === 'string') rawText = err.rawOutput;
+      stderrPreview = typeof err?.stderrPreview === 'string' ? err.stderrPreview : '';
+      traceError = cancelled ? '已中止本轮调用' : (err?.message || '未知错误');
+      aiError = `AI 选型增强失败，已回退规则标注：${traceError}`;
+      aiRawReply = rawText ? redactSensitiveText(rawText, 1200) : null;
+      parsedSummary = aiRawReply
+        ? clip(`已回退规则标注；模型原话：${redactSensitiveText(rawText, 300)}`, 500)
+        : '';
+    } finally {
+      aiDurationMs += Date.now() - startedMs;
+      await emitTrace({
+        taskType: 'parts_eval',
+        taskLabel: stepLabel,
+        status: traceStatus,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedMs,
+        systemPromptPreview: systemPrompt,
+        inputSummary: userPrompt,
+        rawOutput: rawText,
+        stderrPreview,
+        parsedSummary,
+        error: traceError,
+      });
     }
+    if (traceStatus === 'aborted') throw cancelledError();
   }
 
   const tierOf = (item) => {
@@ -415,7 +556,13 @@ async function huntPartsWithMemory(options = {}) {
 
   return {
     mode: aiUsed ? 'ai' : 'rule',
+    providerId: provider?.id || null,
     providerName,
+    providerKind,
+    aiSummary,
+    aiRawReply,
+    durationMs: aiDurationMs,
+    traceId: aiTraceId,
     aiError,
     effectiveQuery: searchResult.effectiveQuery || searchTerms || query,
     localContextSummary,

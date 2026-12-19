@@ -109,4 +109,16 @@ class AuditLog {
   }
 }
 
-module.exports = { AuditLog, DEFAULT_MAX_BYTES };
+function safeAppendAudit(auditLog, entry) {
+  if (!auditLog || typeof auditLog.append !== 'function') {
+    return '审计日志模块未就绪';
+  }
+  try {
+    auditLog.append(entry);
+    return null;
+  } catch (err) {
+    return err?.message || '本地审计日志写入失败';
+  }
+}
+
+module.exports = { AuditLog, DEFAULT_MAX_BYTES, safeAppendAudit };

@@ -204,8 +204,8 @@ test('M3.6 main wiring keeps account cancellation separate from user cancel sign
     return main.slice(from, to);
   };
   const hunt = block("handle('workbench:hunt-parts'", "handle('workbench:get-parts-catalog'");
-  const review = block("handle('workbench:review-inbox-item'", 'const getWriteGateway');
-  const patrol = block("handle('workbench:run-patrol'", "handle('workbench:create-github-issue'");
+  const review = block("handle('workbench:review-inbox-item'", "handle('workbench:run-patrol'");
+  const patrol = block("handle('workbench:run-patrol'", "handle('workbench:hunt-parts'");
   const generate = block("handle('workbench:generate-patrol-jobs'", "handle('workbench:update-maintenance-job'");
 
   for (const [name, source] of [['hunt', hunt], ['review', review], ['patrol', patrol], ['generate', generate]]) {

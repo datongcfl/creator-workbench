@@ -8,8 +8,9 @@ import { EventEmitter } from 'node:events';
 import { isTrustedRenderer } from '../../ipc-session.js';
 import { isBetaInvokeAllowed, betaSchedulePatch } from '../../beta-ipc.js';
 import { launchVSCode } from '../../local-launch.js';
-import { AuditLog } from '../../audit-log.js';
-import { WriteGateway } from '../../write-guard.js';
+import { AuditLog, safeAppendAudit } from '../../audit-log.js';
+import { createBridge, startBridgeServer } from '../../../glance-github/github-bridge.mjs';
+import { once } from 'node:events';
 const scratch = (t) => { const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wb-desktop-repair-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true})); return dir; };
 
 test('same existing desktop file retains strict sender and frame identity across an alias', (t) => {
@@ -45,10 +46,22 @@ test('local JSONL corruption is reported rather than counted as valid history', 
   const log=new AuditLog(scratch(t));const row={action:'local-refusal',ok:false,blocked:true};log.append(row);
   fs.appendFileSync(log.logPath,'null\n[]\n{"action":"incomplete"}\n{broken\n');const report=log.read();assert.equal(report.items.length,1);assert.equal(report.totalCount,1);assert.match(report.readError,/4 行/);
 });
-test('a blocked local operation never claims its audit was written if disk append failed', async () => {
-  const gw=new WriteGateway({auditLog:{append(){throw new Error('synthetic storage failure');}}});let executed=false;
-  await assert.rejects(gw.executeWrite({action:'repo_star'},()=>{executed=true;}),err=>{assert.equal(err.auditRecorded,false);assert.match(err.auditWarning,/日志写入失败/);return true;});
-  assert.equal(executed,false);
+test('a blocked write never claims its audit was written if disk append failed', async (t) => {
+  const failingLog = { append() { throw new Error('synthetic storage failure'); } };
+  assert.match(safeAppendAudit(failingLog, { action: 'repo_star' }), /synthetic storage failure/);
+  const bridge = createBridge({ initialOwner: 'owner', auditLog: failingLog, runGhRaw: async () => { throw new Error('must not call gh'); } });
+  const server = startBridgeServer(bridge, { host: '127.0.0.1', port: 0, sessionToken: 'synthetic-session', autoWarmup: false });
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/parts/star`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Workbench-Session-Token': 'synthetic-session' },
+    body: JSON.stringify({ fullName: 'owner/demo', star: true }),
+  });
+  assert.equal(res.status, 403);
+  const body = await res.json();
+  assert.equal(body.code, 'WRITE_FORBIDDEN');
+  assert.equal(body.auditedByBridge, false);
+  assert.match(body.auditWarning, /日志写入失败/);
 });
 test('damaged active patrol usage is surfaced and never replaced by a zero/default write', async (t) => {
   const { AgentEngine }=await import('../../agent-engine.js');const dir=scratch(t), file=path.join(dir,'agent-usage.json');const bad='{"calls": DEMO7}';fs.writeFileSync(file,bad);

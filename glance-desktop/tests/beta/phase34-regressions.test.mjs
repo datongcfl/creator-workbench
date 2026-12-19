@@ -182,9 +182,12 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.doesNotMatch(main, /let auditLog|patrolTimer/);
   assert.match(main, /require\('\.\/patrol-scheduler'\)/);
   assert.match(main, /patrolScheduler\?\.stop\(\)/);
-  assert.match(main, /writeGateway = null;/);
+  assert.doesNotMatch(main, /WriteGateway|writeGateway|getWriteGateway|executeMainBridgeWrite/);
   assert.doesNotMatch(main, /DualGateEngine|dualGateEngine|requireDualGate|dual-gate-engine/);
   for (const channel of ['get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history']) {
+    assert.doesNotMatch(main, new RegExp(`handle\\('workbench:${channel}'`));
+  }
+  for (const channel of ['approve-inbox-item', 'reject-inbox-item', 'create-github-issue', 'toggle-star-part']) {
     assert.doesNotMatch(main, new RegExp(`handle\\('workbench:${channel}'`));
   }
   assert.match(main, /betaError = err\?\.message[\s\S]*?readError: \[config\.readError, betaError\]/);
@@ -210,6 +213,7 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
     'getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer',
     'callMcpTool', 'getRepoContext', 'getGateConfig', 'runGate',
     'abortGate', 'saveGateDecision', 'deleteGateHistory', 'onGateProgress',
+    'approveInboxItem', 'rejectInboxItem', 'createGitHubIssue', 'toggleStarPart',
   ]) {
     assert.doesNotMatch(preload, new RegExp(name));
     assert.doesNotMatch(read('renderer/src/types.ts'), new RegExp(name));
@@ -220,6 +224,7 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/ModelSettingsPane.tsx', import.meta.url)), true);
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/GatePane.tsx', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../dual-gate-engine.js', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('../../write-guard.js', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.mts', import.meta.url)), true);
   assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.ts', import.meta.url)), true);
   assert.match(read('renderer/src/types.ts'), /sourceTruncated\?: boolean;[\s\S]*?findingsTruncated\?: boolean;/);
@@ -254,12 +259,10 @@ test('workbench outbound MCP is offline read-only, account-scoped, guarded and f
 
 test('duplicate helpers are centralized and bridge aligns starState', () => {
   const bridge = read('../glance-github/github-bridge.mjs');
-  const writeGuard = read('write-guard.js');
   const agent = read('agent-engine.js');
   const mcpClient = read('mcp-client.js');
   assert.match(bridge, /require\('\.\.\/glance-desktop\/crypto-utils\.js'\)/);
   assert.doesNotMatch(bridge, /function timingSafeMatch/);
-  assert.doesNotMatch(writeGuard, /function timingSafeMatch/);
   assert.doesNotMatch(agent, /function killProcessTree|function extractJsonSafe/);
   assert.doesNotMatch(mcpClient, /function killProcessTree|function findExecutable/);
   assert.doesNotMatch(agent, /shell:\s*true/);

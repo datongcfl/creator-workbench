@@ -881,13 +881,13 @@ test('M3 archived repositories are rejected by planner and main handlers', async
   assert.equal(main.split(needle).length - 1, 2);
 });
 
-test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP stays blocked and dual-gate is removed', () => {
+test('M4 37 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP stays blocked and dual-gate/write IPC are removed', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
   const betaSet = new Set(betaChannels);
-  assert.equal(betaChannels.length, 41);
-  assert.equal(betaSet.size, 41);
+  assert.equal(betaChannels.length, 37);
+  assert.equal(betaSet.size, 37);
   for (const channel of ['cancel-ai-run', 'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order']) {
     assert.equal(betaSet.has(channel), true, channel);
   }
@@ -897,7 +897,7 @@ test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, prel
 
   const preloadText = read('preload.js');
   const preloadChannels = [...preloadText.matchAll(/ipcRenderer\.invoke\('workbench:([^']+)'/g)].map((match) => match[1]);
-  assert.equal(preloadChannels.length, 41);
+  assert.equal(preloadChannels.length, 37);
   assert.deepEqual(new Set(preloadChannels), betaSet);
   assert.match(preloadText, /ipcRenderer\.on\('workbench:ai-activity'/);
   assert.match(preloadText, /onAiActivity:/);
@@ -911,7 +911,8 @@ test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, prel
     assert.equal(disabledChannels.includes(channel), true, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
   }
-  for (const channel of ['get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history']) {
+  for (const channel of ['get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history',
+    'approve-inbox-item', 'reject-inbox-item', 'create-github-issue', 'toggle-star-part']) {
     assert.equal(mainChannels.includes(channel), false, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
   }
@@ -921,8 +922,8 @@ test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, prel
   const typesText = read('renderer/src/types.ts');
   const apiSlice = typesText.slice(typesText.indexOf('export interface WorkbenchAPI'), typesText.indexOf('declare global'));
   const typeMethods = [...apiSlice.matchAll(/^  ([A-Za-z0-9_]+):/gm)].map((match) => match[1]);
-  assert.equal(preloadMethods.length, 59);
-  assert.equal(typeMethods.length, 59);
+  assert.equal(preloadMethods.length, 55);
+  assert.equal(typeMethods.length, 55);
   assert.deepEqual(new Set(preloadMethods), new Set(typeMethods));
   for (const method of ['cancelAiRun', 'getPartsCatalog', 'savePartCatalogItem', 'createPartJob', 'createWorkOrder', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp', 'onAiActivity']) {
     assert.ok(typeMethods.includes(method), method);

@@ -11,8 +11,7 @@ const beta = require('../glance-desktop/beta-policy.js');
 const { canonicalId, createAccountSession } = require('../glance-desktop/account-session.js');
 const { GhReadError, classifyGhFailure, publicBridgeFailure } = require('../glance-desktop/first-run-status.js');
 const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessage } = require('../glance-desktop/bridge-startup.js');
-const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/write-guard.js');
-const { AuditLog } = require('../glance-desktop/audit-log.js');
+const { AuditLog, safeAppendAudit } = require('../glance-desktop/audit-log.js');
 const { timingSafeMatch } = require('../glance-desktop/crypto-utils.js');
 const partsSearchCore = require('../glance-desktop/parts-search-core.js');
 
@@ -67,13 +66,6 @@ function assertRepoName(repo) {
     throw new Error('仓库名格式不合法');
   }
   return repo;
-}
-
-function assertFullName(fullName) {
-  if (typeof fullName !== 'string' || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(fullName)) {
-    throw new Error('完整仓库名格式不合法');
-  }
-  return fullName;
 }
 
 function assertNumber(n) {
@@ -234,64 +226,18 @@ export function createBridge(options = {}) {
         ? String(process.env.WORKBENCH_USER_DATA).trim()
         : '';
   const auditLog = options.auditLog || (userDataDir ? new AuditLog(join(userDataDir, 'audit-beta-safety')) : null);
-  const effectiveToken =
-    options.sessionToken !== undefined
-      ? options.sessionToken
-      : options.writeToken !== undefined
-        ? options.writeToken
-        : process.env.WORKBENCH_SESSION_TOKEN || process.env.WORKBENCH_WRITE_TOKEN || null;
-
-  const bridgeWriteGateway =
-    options.writeGateway ||
-    new WriteGateway({
-      auditLog,
-      getOwner: () => cachedOwner,
-      allowWrites: beta.allowGitHubWrites && options.allowWrites === true,
-      writeToken: effectiveToken,
-      requireToken: Boolean(options.requireSessionToken ?? options.requireToken),
-    });
 
   function recordWriteAudit(entry) {
-    return bridgeWriteGateway.safeAppendAudit({
+    return safeAppendAudit(auditLog, {
       owner: cachedOwner || '',
       ...entry,
     });
-  }
-
-  async function executeAuditedBridgeWrite(request, remoteExecutor) {
-    if (!beta.allowGitHubWrites) {
-      const auditError = recordWriteAudit({ action: request.action, repo: request.repo || request.fullName || '',
-        number: request.number ?? null, kind: request.kind || null, ok: false, blocked: true,
-        error: '只读 Beta 不提供 GitHub 业务写入', detail: 'Beta 固定只读策略拦截' });
-      const error = new WriteAuthorizationError('只读 Beta 不提供 GitHub 业务写入');
-      error.auditedByBridge = !auditError;
-      if (auditError) error.auditWarning = '本地审计日志写入失败';
-      throw error;
-    }
-    try {
-      const res = await bridgeWriteGateway.executeWrite(request, remoteExecutor);
-      return {
-        ...res,
-        auditedByBridge: res.auditRecorded === true,
-      };
-    } catch (err) {
-      if (err && typeof err === 'object') {
-        err.auditedByBridge = err.auditRecorded === true;
-      }
-      throw err;
-    }
   }
 
   function nextKeyVersion(key) {
     const next = (keyVersions.get(key) || 0) + 1;
     keyVersions.set(key, next);
     return next;
-  }
-
-  function invalidateKey(key) {
-    nextKeyVersion(key);
-    cache.delete(key);
-    inflight.delete(key);
   }
 
   function parseIsoMs(iso) {
@@ -886,176 +832,6 @@ export function createBridge(options = {}) {
     });
   }
 
-  async function approveInboxItem(
-    { repo: repoRaw, number: numRaw, kind, comment, expectedHeadSha, gateRecordId },
-    authMeta = {},
-  ) {
-    const action = kind === 'pr' ? 'pr_merge' : 'issue_close';
-    const baseDetail = comment ? String(comment).slice(0, 140) : '';
-    return executeAuditedBridgeWrite(
-      {
-        action,
-        repo: repoRaw,
-        number: numRaw,
-        kind: kind || 'issue',
-        expectedHeadSha,
-        gateRecordId,
-        writeToken: authMeta?.writeToken,
-        detail: baseDetail,
-      },
-      async () => {
-        const owner = await resolveOwner();
-        const repo = assertRepoName(repoRaw);
-        const number = assertNumber(numRaw);
-        const slug = `${owner}/${repo}`;
-        let headSha = '';
-        let targetUrl = `https://github.com/${slug}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`;
-        let commentWarning = null;
-
-        if (kind === 'pr') {
-          const cleanExpected = String(expectedHeadSha || '').trim();
-          if (!cleanExpected) {
-            throw new Error('合并 PR 必须提供已审阅的提交 SHA（expectedHeadSha）');
-          }
-          const live = await runGhJson([
-            'pr',
-            'view',
-            String(number),
-            '--repo',
-            slug,
-            '--json',
-            'headRefOid,state,url',
-          ]);
-          headSha = String(live?.headRefOid || '').trim();
-          if (live?.url) targetUrl = live.url;
-          if (headSha !== cleanExpected) {
-            throw new Error(
-              `提交已变更（审阅时为 ${cleanExpected.slice(0, 7)}，当前远端为 ${headSha.slice(0, 7)}），已拒绝合并`,
-            );
-          }
-
-          try {
-            await runGhRaw([
-              'pr',
-              'merge',
-              String(number),
-              '--repo',
-              slug,
-              '--merge',
-              '--match-head-commit',
-              cleanExpected,
-            ]);
-          } catch (err) {
-            const msg = String(err?.message || '');
-            if (/match|head commit|sha|does not match|not mergeable|conflict|blocked|protected|review/i.test(msg)) {
-              throw err;
-            }
-            await runGhRaw([
-              'pr',
-              'merge',
-              String(number),
-              '--repo',
-              slug,
-              '--squash',
-              '--match-head-commit',
-              cleanExpected,
-            ]);
-          }
-
-          if (comment && String(comment).trim()) {
-            try {
-              await runGhRaw(['pr', 'comment', String(number), '--repo', slug, '--body', String(comment).trim()]);
-            } catch (err) {
-              commentWarning = `PR 已成功合并，但附带评论发送失败：${err?.message || '未知错误'}`;
-            }
-          }
-        } else {
-          await runGhRaw(['issue', 'close', String(number), '--repo', slug]);
-          if (comment && String(comment).trim()) {
-            try {
-              await runGhRaw(['issue', 'comment', String(number), '--repo', slug, '--body', String(comment).trim()]);
-            } catch (err) {
-              commentWarning = `Issue 已成功关闭，但附带评论发送失败：${err?.message || '未知错误'}`;
-            }
-          }
-        }
-
-        invalidateKey('inbox');
-        invalidateKey('repos');
-        return {
-          ok: true,
-          owner,
-          repo,
-          number,
-          kind,
-          headSha,
-          url: targetUrl,
-          ...(commentWarning
-            ? {
-                commentWarning,
-                auditDetail: `${baseDetail ? `${baseDetail} ` : ''}[附带评论失败: ${commentWarning}]`.slice(0, 160),
-              }
-            : {}),
-        };
-      },
-    );
-  }
-
-  async function rejectInboxItem(
-    { repo: repoRaw, number: numRaw, kind, reason, closeItem },
-    authMeta = {},
-  ) {
-    const action = kind === 'pr' ? 'pr_reject' : 'issue_reject';
-    const detailText = `${closeItem ? '[已关闭] ' : ''}${String(reason || '').slice(0, 140)}`;
-    return executeAuditedBridgeWrite(
-      {
-        action,
-        repo: repoRaw,
-        number: numRaw,
-        kind: kind || 'pr',
-        writeToken: authMeta?.writeToken,
-        detail: detailText,
-      },
-      async () => {
-        const owner = await resolveOwner();
-        const repo = assertRepoName(repoRaw);
-        const number = assertNumber(numRaw);
-        const slug = `${owner}/${repo}`;
-        const body = String(reason || '').trim() || '暂不合并，请按建议调整后重新提交。';
-
-        if (kind === 'pr') {
-          await runGhRaw(['pr', 'comment', String(number), '--repo', slug, '--body', body]);
-          if (closeItem) {
-            try {
-              await runGhRaw(['pr', 'close', String(number), '--repo', slug]);
-            } catch (err) {
-              throw new Error(`评论已发送，但关闭 PR 失败：${err?.message || '未知错误'}`);
-            }
-          }
-        } else {
-          await runGhRaw(['issue', 'comment', String(number), '--repo', slug, '--body', body]);
-          if (closeItem) {
-            try {
-              await runGhRaw(['issue', 'close', String(number), '--repo', slug]);
-            } catch (err) {
-              throw new Error(`评论已发送，但关闭 Issue 失败：${err?.message || '未知错误'}`);
-            }
-          }
-        }
-        invalidateKey('inbox');
-        return {
-          ok: true,
-          owner,
-          repo,
-          number,
-          kind,
-          closed: Boolean(closeItem),
-          url: `https://github.com/${slug}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
-        };
-      },
-    );
-  }
-
   async function buildPatrolReport({ forceRefresh = false } = {}) {
     const [owner, reposMeta, inboxMeta] = await Promise.all([
       resolveOwner(),
@@ -1275,58 +1051,6 @@ export function createBridge(options = {}) {
     };
   }
 
-  async function createIssue(body, authMeta = {}) {
-    return executeAuditedBridgeWrite(
-      {
-        action: 'issue_create',
-        repo: body?.repo,
-        kind: 'issue',
-        title: body?.title,
-        writeToken: authMeta?.writeToken,
-        detail: String(body?.title || '').slice(0, 160),
-      },
-      async () => {
-        const owner = await resolveOwner();
-        const repo = assertRepoName(body.repo);
-        const title = String(body.title || '').trim();
-        if (!title) throw new Error('Issue 标题不能为空');
-        const issueUrl = (
-          await runGhRaw([
-            'issue',
-            'create',
-            '--repo',
-            `${owner}/${repo}`,
-            '--title',
-            title,
-            '--body',
-            String(body.body || '').trim() || '由工作台巡检建议自动创建。',
-          ])
-        ).trim();
-        invalidateKey('inbox');
-        return { ok: true, owner, repo, url: issueUrl };
-      },
-    );
-  }
-
-  async function toggleStarPart(body, authMeta = {}) {
-    const star = Boolean(body?.star);
-    return executeAuditedBridgeWrite(
-      {
-        action: star ? 'repo_star' : 'repo_unstar',
-        fullName: body?.fullName,
-        repo: String(body?.fullName || ''),
-        writeToken: authMeta?.writeToken,
-        detail: star ? 'Star 收藏开源配件' : '取消 Star',
-      },
-      async () => {
-        const fullName = assertFullName(body.fullName);
-        await runGhRaw(['api', '-X', star ? 'PUT' : 'DELETE', `user/starred/${fullName}`]);
-        invalidateKey('stars');
-        return { ok: true, starred: star };
-      },
-    );
-  }
-
   return {
     cache,
     withAccountRead,
@@ -1345,13 +1069,9 @@ export function createBridge(options = {}) {
     loadInbox,
     loadInboxDetail,
     loadRepoContext,
-    approveInboxItem,
-    rejectInboxItem,
     buildPatrolReport,
     searchParts,
     refreshAll,
-    createIssue,
-    toggleStarPart,
   };
 }
 
@@ -1417,6 +1137,34 @@ export function startBridgeServer(
       : { audited: true, warning: null };
   };
 
+  const auditDeniedWriteRequest = (pathname, reason) => {
+    if (!allowBlockedAudit()) {
+      return { audited: false, warning: '拦截日志已限频跳过' };
+    }
+    let auditError = null;
+    try {
+      auditError = typeof bridge.recordWriteAudit === 'function'
+        ? (bridge.recordWriteAudit({
+            action: mapWritePathToAction(pathname, {}),
+            repo: '',
+            number: null,
+            kind: null,
+            headSha: '',
+            gateRecordId: '',
+            ok: false,
+            blocked: true,
+            error: reason,
+            detail: '只读 Beta 已移除 GitHub 写路由',
+          }) || null)
+        : '本地审计未配置';
+    } catch (err) {
+      auditError = err?.message || '本地审计日志写入失败';
+    }
+    return auditError
+      ? { audited: false, warning: '本地审计日志写入失败' }
+      : { audited: true, warning: null };
+  };
+
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
     const isWritePath = WRITE_PATHS.has(reqUrl.pathname);
@@ -1469,7 +1217,20 @@ export function startBridgeServer(
         }
       }
 
-      const authMeta = { writeToken: reqToken };
+      if (WRITE_PATHS.has(reqUrl.pathname)) {
+        const reason = beta.allowGitHubWrites
+          ? '只读 Beta 不提供 GitHub 业务写入'
+          : '只读 Beta 固定策略禁止 GitHub 业务写入';
+        const audit = auditDeniedWriteRequest(reqUrl.pathname, reason);
+        respondForbidden({
+          error: reason,
+          code: 'WRITE_FORBIDDEN',
+          auditedByBridge: Boolean(audit?.audited),
+          ...(audit && !audit.audited ? { auditWarning: audit.warning || '本地审计日志写入失败' } : {}),
+        });
+        return;
+      }
+
       const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
       let payload = null;
       let statusCode = 200;
@@ -1538,25 +1299,13 @@ export function startBridgeServer(
             reqUrl.searchParams.get('number') || '',
             reqUrl.searchParams.get('kind') || 'pr',
           );
-        } else if (reqUrl.pathname === '/api/inbox/approve' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          payload = await bridge.approveInboxItem(body, authMeta);
-        } else if (reqUrl.pathname === '/api/inbox/reject' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          payload = await bridge.rejectInboxItem(body, authMeta);
         } else if (reqUrl.pathname === '/api/patrol') {
           payload = await bridge.buildPatrolReport({ forceRefresh });
-        } else if (reqUrl.pathname === '/api/issues/create' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          payload = await bridge.createIssue(body, authMeta);
         } else if (reqUrl.pathname === '/api/parts/search' && req.method === 'POST') {
           const body = await readJsonBody(req);
           payload = await bridge.searchParts(body);
         } else if (reqUrl.pathname === '/api/repo/context') {
           payload = await bridge.loadRepoContext(reqUrl.searchParams.get('repo') || '');
-        } else if (reqUrl.pathname === '/api/parts/star' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          payload = await bridge.toggleStarPart(body, authMeta);
         } else {
           res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: 'Not Found' }));
@@ -1583,7 +1332,7 @@ export function startBridgeServer(
       const httpError = err instanceof HttpRequestError;
       const errStatus = httpError ? err.statusCode
         : err?.code === 'GH_ACCOUNT_CHANGED' ? 409
-          : err?.statusCode === 403 || err instanceof WriteAuthorizationError ? 403 : 500;
+          : err?.statusCode === 403 ? 403 : 500;
       res.writeHead(errStatus, {
         'Content-Type': 'application/json; charset=utf-8',
         ...(httpError ? { Connection: 'close' } : {}),

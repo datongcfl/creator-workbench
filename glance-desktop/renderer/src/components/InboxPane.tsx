@@ -3,14 +3,12 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
-import { Divider } from '@astryxdesign/core/Divider';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
-import { TextInput } from '@astryxdesign/core/TextInput';
-import { Check, RefreshCw, Sparkles, X } from 'lucide-react';
+import { RefreshCw, Sparkles } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
 import type { AiActivityPayload, AuditLogEntry, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
 
@@ -68,10 +66,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const inboxRequest = useRef(0);
   const auditRequest = useRef(0);
 
-  const [confirmApprove, setConfirmApprove] = useState(false);
-  const [rejectOpen, setRejectOpen] = useState(false);
-  const [replyDraft, setReplyDraft] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditItems, setAuditItems] = useState<AuditLogEntry[]>([]);
   const [auditError, setAuditError] = useState<string | null>(null);
@@ -92,10 +86,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
     setDetail(null);
     setReview(null);
     setReviewError(null);
-    setReplyDraft('');
     setReviewLoading(false);
-    setConfirmApprove(false);
-    setRejectOpen(false);
   }, []);
 
   const loadAuditLog = useCallback(async () => {
@@ -158,9 +149,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
     setDetail(null);
     setReview(null);
     setReviewError(null);
-    setReplyDraft('');
-    setConfirmApprove(false);
-    setRejectOpen(false);
     onOpenUrl(item.url);
 
     setReviewLoading(true);
@@ -177,7 +165,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       }
       setDetail(res.detail);
       setReview(res.review);
-      setReplyDraft(res.review.draftReply || '');
     } catch (err) {
       if (requestId !== reviewRequest.current) return;
       const message = err instanceof Error ? err.message : '读取审片详情失败';
@@ -185,72 +172,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
       onNotify(message, 'error');
     } finally {
       if (requestId === reviewRequest.current) setReviewLoading(false);
-    }
-  };
-
-  const handleApprove = async (item: InboxItem) => {
-    setSubmitting(true);
-    try {
-      const res = await window.workbenchAPI.approveInboxItem({
-        repo: item.repo,
-        number: item.number,
-        kind: item.kind,
-        comment: replyDraft.trim() || undefined,
-        expectedHeadSha: detail?.headRefOid,
-      });
-      if (res?.auditWarning) {
-        onNotify(res.auditWarning, 'error');
-      } else if (res?.commentWarning) {
-        onNotify(res.commentWarning, 'error');
-      } else {
-        onNotify(
-          item.kind === 'pr'
-            ? `已同意并合并 ${item.repo} #${item.number}`
-            : `已同意并关闭 ${item.repo} #${item.number}`,
-        );
-      }
-      setSelectedId(null);
-      setDetail(null);
-      setReview(null);
-      setConfirmApprove(false);
-      await loadInbox();
-      await loadAuditLog();
-    } catch (err) {
-      await loadAuditLog();
-      onNotify(err instanceof Error ? err.message : '合并或关闭失败', 'error');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleReject = async (item: InboxItem, closeItem: boolean) => {
-    setSubmitting(true);
-    try {
-      const res = await window.workbenchAPI.rejectInboxItem({
-        repo: item.repo,
-        number: item.number,
-        kind: item.kind,
-        reason: replyDraft.trim() || '暂不合并，请按意见修改后再提交。',
-        closeItem,
-      });
-      if (res?.auditWarning) {
-        onNotify(res.auditWarning, 'error');
-      } else {
-        onNotify(closeItem ? `已打回并关闭 #${item.number}` : `已发送审片意见到 #${item.number}`);
-      }
-      setRejectOpen(false);
-      if (closeItem) {
-        setSelectedId(null);
-        setDetail(null);
-        setReview(null);
-      }
-      await loadInbox();
-      await loadAuditLog();
-    } catch (err) {
-      await loadAuditLog();
-      onNotify(err instanceof Error ? err.message : '发送回复失败', 'error');
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -520,89 +441,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                             </ul>
 
                             <div className="wb-repo-memo">{review.suggestion}</div>
-
-                            <Divider variant="subtle" />
-
-                            {confirmApprove ? (
-                              <div className="wb-editor-row">
-                                <span className="wb-meta">
-                                  {item.kind === 'pr'
-                                    ? '确认在 GitHub 合并此 PR？'
-                                    : '确认关闭此 Issue？'}
-                                </span>
-                                <div className="wb-card-actions">
-                                  <Button
-                                    label="取消"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => setConfirmApprove(false)}
-                                  />
-                                  <Button
-                                    label={item.kind === 'pr' ? '确认合并' : '确认关闭'}
-                                    variant="primary"
-                                    size="sm"
-                                    isLoading={submitting}
-                                    onClick={() => handleApprove(item)}
-                                  />
-                                </div>
-                              </div>
-                            ) : rejectOpen ? (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                                <TextInput
-                                  label="审片回复内容"
-                                  isLabelHidden
-                                  value={replyDraft}
-                                  onChange={setReplyDraft}
-                                  placeholder="写下给作者或 Agent 的修改意见..."
-                                  size="sm"
-                                />
-                                <div className="wb-editor-row">
-                                  <Button
-                                    label="取消"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => setRejectOpen(false)}
-                                  />
-                                  <div className="wb-card-actions">
-                                    <Button
-                                      label="仅发留言"
-                                      variant="secondary"
-                                      size="sm"
-                                      isLoading={submitting}
-                                      onClick={() => handleReject(item, false)}
-                                    />
-                                    <Button
-                                      label="打回并关闭"
-                                      variant="destructive"
-                                      size="sm"
-                                      isLoading={submitting}
-                                      onClick={() => handleReject(item, true)}
-                                    />
-                                  </div>
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
-                                <div className="wb-card-actions">
-                                  <Button
-                                    label="只读 Beta：未启用写入"
-                                    isDisabled={true}
-                                    variant="primary"
-                                    size="sm"
-                                    icon={<Check size={14} />}
-                                    onClick={() => setConfirmApprove(true)}
-                                  />
-                                  <Button
-                                    label="打回 / 留言"
-                                    isDisabled={true}
-                                    variant="secondary"
-                                    size="sm"
-                                    icon={<X size={14} />}
-                                    onClick={() => setRejectOpen(true)}
-                                  />
-                                </div>
-                              </div>
-                            )}
                           </>
                         ) : null}
                       </div>

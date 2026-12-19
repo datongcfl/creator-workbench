@@ -634,33 +634,7 @@ export interface WorkbenchAPI {
   }>;
   getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
   reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
-  approveInboxItem: (params: {
-    repo: string;
-    number: number;
-    kind: 'pr' | 'issue';
-    comment?: string;
-    expectedHeadSha?: string;
-    gateRecordId?: string;
-  }) => Promise<{
-    ok: boolean;
-    headSha?: string;
-    url?: string;
-    auditRecorded?: boolean;
-    auditWarning?: string;
-    commentWarning?: string;
-  }>;
-  rejectInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; reason: string; closeItem?: boolean }) => Promise<{
-    ok: boolean;
-    auditRecorded?: boolean;
-    auditWarning?: string;
-  }>;
   runPatrol: (deep?: boolean, forceRefresh?: boolean) => Promise<PatrolReport>;
-  createGitHubIssue: (params: { repo: string; title: string; body: string }) => Promise<{
-    ok: boolean;
-    url: string;
-    auditRecorded?: boolean;
-    auditWarning?: string;
-  }>;
   huntParts: (params: {
     query: string;
     repoContext?: { name?: string; language?: string; description?: string; repoKey?: string } | null;
@@ -686,12 +660,6 @@ export interface WorkbenchAPI {
     proposedSteps?: string[];
     preferredProviderId?: string | null;
   }) => Promise<{ job: MaintenanceJob; jobs: MaintenanceJob[]; deduplicated: boolean }>;
-  toggleStarPart: (fullName: string, star: boolean) => Promise<{
-    ok: boolean;
-    starred: boolean;
-    auditRecorded?: boolean;
-    auditWarning?: string;
-  }>;
   getModelConfig: () => Promise<ModelConfigPublic>;
   saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
   deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;

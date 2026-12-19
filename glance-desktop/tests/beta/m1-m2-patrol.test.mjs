@@ -22,7 +22,6 @@ const betaPolicy = require('../../beta-policy.js');
 const { SAFE_WINDOWS_SHIMS } = require('../../process-utils.js');
 const { AgentEngine, KNOWN_CLI_TEMPLATES } = require('../../agent-engine.js');
 const { AuditLog } = require('../../audit-log.js');
-const { WriteGateway, ALLOWED_WRITE_ACTIONS } = require('../../write-guard.js');
 const memory = require('../../account-memory.js');
 const scanner = require('../../repo-local-scanner.js');
 const planner = require('../../patrol-planner.js');
@@ -168,7 +167,7 @@ test('M1 agy CLI receives safe plan arguments, stdin prompt and sandbox cwd', as
   assert.equal(engine.readUsage().calls, 1);
 });
 
-test('M1 keeps four GitHub write routes and WriteGateway blocked with zero gh writes', async (t) => {
+test('M1 keeps four GitHub write routes explicitly refused with 403, audit and zero gh writes', async (t) => {
   const dir = scratch(t);
   let ghCalls = 0;
   const bridge = createBridge({
@@ -195,42 +194,24 @@ test('M1 keeps four GitHub write routes and WriteGateway blocked with zero gh wr
     ['/api/issues/create', { repo: 'demo', title: 'Synthetic' }],
     ['/api/parts/star', { fullName: 'owner/demo', star: true }],
   ];
-  for (const [endpoint, body] of routes) {
+  for (const [endpoint, payload] of routes) {
     const response = await fetch(base + endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Workbench-Session-Token': 'synthetic-session',
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
     });
     assert.equal(response.status, 403, endpoint);
+    const result = await response.json();
+    assert.equal(result.code, 'WRITE_FORBIDDEN', endpoint);
+    assert.equal(result.auditedByBridge, true, endpoint);
   }
   assert.equal(ghCalls, 0);
-
-  const gateway = new WriteGateway({
-    auditLog: new AuditLog(dir),
-    allowWrites: true,
-    dualGateEngine: { checkMergeAuthorization: () => ({ allowed: true }) },
-  });
-  let executed = 0;
-  for (const action of ALLOWED_WRITE_ACTIONS) {
-    await assert.rejects(
-      gateway.executeWrite({
-        action,
-        repo: 'demo',
-        fullName: 'owner/demo',
-        number: 12,
-        expectedHeadSha: 'sha-one',
-        title: 'Synthetic',
-      }, async () => {
-        executed += 1;
-        return { ok: true };
-      }),
-      /只读/,
-    );
-  }
-  assert.equal(executed, 0);
+  const logs = new AuditLog(dir).read(20);
+  assert.equal(logs.items.length, routes.length);
+  assert.ok(logs.items.every((row) => row.blocked && !row.ok));
 });
 
 test('M1 cloud provider keys persist as safeStorage ciphertext without plaintext leakage', (t) => {

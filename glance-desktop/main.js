@@ -5,7 +5,6 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
 const { AuditLog } = require('./audit-log');
-const { WriteGateway } = require('./write-guard');
 const beta = require('./beta-policy');
 const { canonicalId, pickFolderForAccount } = require('./account-session');
 const { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta } = require('./account-repo-meta');
@@ -66,7 +65,6 @@ const spawnedChildren = [];
 let mainWindow = null;
 let githubView = null;
 let agentEngine = null;
-let writeGateway = null;
 let patrolScheduler = null;
 let backgroundError = null;
 
@@ -260,7 +258,6 @@ function stopForAccountChange() {
   partsSearchCache.clear();
   cachedRepos = { accountId: null, byKey: new Map() };
   githubHome = 'https://github.com';
-  writeGateway = null;
   runtimeRecentErrors = [];
   abortAllAiRuns();
   activeAiRun = null;
@@ -1175,146 +1172,6 @@ function registerIpc() {
     }
   });
 
-  const getWriteGateway = async () => {
-    const id = await checkedAccountId();
-    if (!writeGateway) {
-      writeGateway = new WriteGateway({
-        auditLog: new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)),
-        getOwner: () => currentOwner,
-        allowWrites: beta.allowGitHubWrites,
-      });
-    }
-    return writeGateway;
-  };
-
-  async function executeMainBridgeWrite(request, pathname, buildPayload) {
-    const gw = await getWriteGateway();
-    const auth = gw.authorize(request);
-    if (!auth.allowed) {
-      const auditError = gw.safeAppendAudit({
-        action: request.action,
-        owner: currentOwner,
-        repo: String(request.repo || request.fullName || ''),
-        number: request.number ?? null,
-        kind: request.kind || null,
-        headSha: String(request.expectedHeadSha || ''),
-        gateRecordId: String(request.gateRecordId || ''),
-        ok: false,
-        blocked: true,
-        error: auth.reason,
-        detail: request.detail || '主进程写入网关拦截',
-      });
-      throw new Error(auth.reason + (auditError ? '；本地日志未能记录：' + auditError : ''));
-    }
-
-    const gateRecordId = String(auth.gateRecordId || request.gateRecordId || '');
-    const payload = buildPayload(auth);
-    let raw;
-    try {
-      raw = await bridgeJsonRaw(pathname, 'POST', payload);
-    } catch (err) {
-      gw.safeAppendAudit({
-        action: request.action,
-        owner: currentOwner,
-        repo: String(request.repo || request.fullName || ''),
-        number: request.number ?? null,
-        kind: request.kind || null,
-        headSha: String(request.expectedHeadSha || ''),
-        gateRecordId,
-        ok: false,
-        blocked: false,
-        error: err?.message || '本地桥连接失败',
-        detail: request.detail || '',
-      });
-      throw err;
-    }
-
-    if (!raw.ok) {
-      const msg = raw.json?.error || `Bridge HTTP ${raw.status}`;
-      if (!raw.json?.auditedByBridge) {
-        gw.safeAppendAudit({
-          action: request.action,
-          owner: currentOwner,
-          repo: String(request.repo || request.fullName || ''),
-          number: request.number ?? null,
-          kind: request.kind || null,
-          headSha: String(request.expectedHeadSha || ''),
-          gateRecordId,
-          ok: false,
-          blocked: raw.status === 403,
-          error: msg,
-          detail: request.detail || '',
-        });
-      }
-      throw new Error(msg);
-    }
-
-    if (!raw.json?.auditedByBridge) {
-      const auditErr = gw.safeAppendAudit({
-        action: request.action,
-        owner: raw.json?.owner || currentOwner,
-        repo: String(request.repo || request.fullName || ''),
-        number: request.number ?? null,
-        kind: request.kind || null,
-        headSha: raw.json?.headSha || String(request.expectedHeadSha || ''),
-        gateRecordId,
-        ok: true,
-        blocked: false,
-        url: raw.json?.url || '',
-        detail: raw.json?.auditDetail || request.detail || '',
-      });
-      return {
-        ...raw.json,
-        auditRecorded: !auditErr,
-        ...(auditErr
-          ? { auditWarning: `远端写入已成功，但本地审计日志写入失败（请勿重复点击）：${auditErr}` }
-          : {}),
-      };
-    }
-
-    return raw.json;
-  }
-
-  handle('workbench:approve-inbox-item', (_ev, params) => {
-    const isPr = params?.kind === 'pr';
-    return executeMainBridgeWrite(
-      {
-        action: isPr ? 'pr_merge' : 'issue_close',
-        repo: params?.repo,
-        number: params?.number,
-        kind: params?.kind || 'issue',
-        expectedHeadSha: params?.expectedHeadSha,
-        gateRecordId: params?.gateRecordId,
-        detail: params?.comment ? String(params.comment).slice(0, 160) : '',
-      },
-      '/api/inbox/approve',
-      (auth) => ({
-        ...params,
-        ...(isPr
-          ? {
-              expectedHeadSha: auth.headSha || params?.expectedHeadSha,
-              gateRecordId: auth.gateRecordId || params?.gateRecordId,
-            }
-          : {}),
-      }),
-    );
-  });
-
-  handle('workbench:reject-inbox-item', (_ev, params) => {
-    const isPr = params?.kind === 'pr';
-    return executeMainBridgeWrite(
-      {
-        action: isPr ? 'pr_reject' : 'issue_reject',
-        repo: params?.repo,
-        number: params?.number,
-        kind: params?.kind || 'pr',
-        detail: `${params?.closeItem ? '[已关闭] ' : ''}${String(params?.reason || '').slice(0, 160)}`,
-      },
-      '/api/inbox/reject',
-      () => params,
-    );
-  });
-
   handle('workbench:run-patrol', async (_ev, deep, forceRefresh) => {
     try {
       if (accountStopped || quitting) throw accountChangedError();
@@ -1364,20 +1221,6 @@ function registerIpc() {
       throw toSerializableIpcError(err, 'PATROL_DEEP_FAILED');
     }
   });
-
-  handle('workbench:create-github-issue', (_ev, params) =>
-    executeMainBridgeWrite(
-      {
-        action: 'issue_create',
-        repo: params?.repo,
-        kind: 'issue',
-        title: params?.title,
-        detail: String(params?.title || '').slice(0, 160),
-      },
-      '/api/issues/create',
-      () => params,
-    ),
-  );
 
   handle('workbench:hunt-parts', async (_ev, params) => {
     try {
@@ -1630,21 +1473,6 @@ function registerIpc() {
       }
       throw toSerializableIpcError(err, 'WORK_ORDER_FAILED');
     }
-  });
-
-  handle('workbench:toggle-star-part', (_ev, params) => {
-    partsSearchCache.clear();
-    const action = params?.star ? 'repo_star' : 'repo_unstar';
-    return executeMainBridgeWrite(
-      {
-        action,
-        fullName: params?.fullName,
-        repo: String(params?.fullName || ''),
-        detail: params?.star ? 'Star 收藏开源配件' : '取消 Star',
-      },
-      '/api/parts/star',
-      () => params,
-    );
   });
 
   const currentBetaConfig = () => {

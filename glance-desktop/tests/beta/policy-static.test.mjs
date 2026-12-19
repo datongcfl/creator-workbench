@@ -12,9 +12,10 @@ test('fixed Beta policy disables GitHub writes and MCP while enabling safe model
   assert.match(policy, /allowModels: true/);
   assert.match(policy, /allowDualGate: false/);
   assert.doesNotMatch(policy, /process\.env/);
-  assert.match(source('write-guard.js'), /beta\.allowGitHubWrites && allowWrites === true/);
+  assert.equal(fs.existsSync(new URL('../../write-guard.js', import.meta.url)), false);
   const bridge = source('../glance-github/github-bridge.mjs');
-  assert.match(bridge, /if \(!beta\.allowGitHubWrites\)[\s\S]*?new WriteAuthorizationError[\s\S]*?throw error/);
+  assert.match(bridge, /const WRITE_PATHS = new Set\(/);
+  assert.match(bridge, /if \(WRITE_PATHS\.has\(reqUrl\.pathname\)\)[\s\S]*?auditDeniedWriteRequest[\s\S]*?code: 'WRITE_FORBIDDEN'/);
   assert.match(bridge, /const enforceSessionToken = true/);
 });
 test('all desktop IPC uses a trusted top-frame wrapper', () => {

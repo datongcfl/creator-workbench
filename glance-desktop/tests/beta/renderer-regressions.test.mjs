@@ -538,9 +538,9 @@ test('parts and legacy preview ignore late responses after unmount', async () =>
   assert.equal(text(legacyTree).includes('late-repo'), false);
 });
 
-test('inbox reject failure refreshes audit log and keyboard scrolling stays in an effect', () => {
+test('inbox has no dormant write UI and keyboard scrolling stays in an effect', () => {
   const inbox = readFileSync(new URL('../../renderer/src/components/InboxPane.tsx', import.meta.url), 'utf8');
-  assert.match(inbox, /catch \(err\) \{\s*await loadAuditLog\(\);/);
+  assert.doesNotMatch(inbox, /approveInboxItem|rejectInboxItem|只读 Beta：未启用写入|打回 \/ 留言/);
   assert.match(inbox, /return \(\) => \{ inboxRequest\.current\+\+; reviewRequest\.current\+\+; auditRequest\.current\+\+; \};/);
   const workspace = readFileSync(new URL('../../renderer/src/components/WorkspacePane.tsx', import.meta.url), 'utf8');
   assert.match(workspace, /useEffect\(\(\) => \{\s*if \(kbdIndex < 0\) return;[\s\S]*?scrollIntoView\(\{ block: 'nearest' \}\)[\s\S]*?\}, \[kbdIndex\]\);/);

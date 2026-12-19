@@ -14,7 +14,6 @@ const require = createRequire(import.meta.url);
 const { AgentEngine } = require('../agent-engine.js');
 const betaPolicy = require('../beta-policy.js');
 const { AuditLog } = require('../audit-log.js');
-const { WriteGateway, ALLOWED_WRITE_ACTIONS } = require('../write-guard.js');
 
 function temp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-current-contract-'));
@@ -78,19 +77,6 @@ test('standalone outbound MCP speaks read-only stdio without creating hidden loc
   assert.ok(init?.result?.serverInfo?.name);
   assert.equal(list?.result?.tools?.length, 12);
   assert.deepEqual(fs.readdirSync(dir), [], 'read-only MCP must not create local records before a request');
-});
-
-test('Beta write gateway never invokes executors even when the caller requests writes', async t => {
-  const dir = temp(t);
-  let calls = 0;
-  for (const allowWrites of [false, true]) {
-    const gateway = new WriteGateway({ auditLog: new AuditLog(dir), allowWrites });
-    for (const action of ALLOWED_WRITE_ACTIONS) {
-      await assert.rejects(gateway.executeWrite({ action, repo: 'demo', fullName: 'owner/demo',
-        number: 12, expectedHeadSha: 'sha-one', title: 'Synthetic' }, async () => { calls++; return { ok: true }; }), /只读/);
-    }
-  }
-  assert.equal(calls, 0);
 });
 
 function item(n) { return { number: n, title: `PR ${n}`, html_url: `https://github.com/owner/demo/pull/${n}`,

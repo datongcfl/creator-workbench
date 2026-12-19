@@ -254,6 +254,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       return;
     }
     const repoKey = inputRef.current.targetRepoKey || null;
+    const providerId = modelConfig?.activeId ?? null;
     const requestId = ++requestSeq.current;
     const isCurrent = () => mountedRef.current && requestId === requestSeq.current
       && inputRef.current.query.trim() === q && (inputRef.current.targetRepoKey || null) === repoKey
@@ -267,9 +268,15 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     const runOne = async (ai: boolean): Promise<PartsHuntResult | null> => {
       setLoadingMode(ai ? 'ai' : 'rule');
       try {
-        const answer = await window.workbenchAPI.huntParts({ query: q, useAi: ai, repoKey });
+        const answer = await window.workbenchAPI.huntParts({ query: q, useAi: ai, repoKey,
+          ...(ai ? { providerId, includeRuleBaseline: !base } : {}),
+        });
         if (!isCurrent()) return null;
         if (!belongsTo(answer, q, repoKey)) throw new Error('返回结果与本次关键词或目标仓库不一致。');
+        if (ai && belongsTo(answer.ruleBaseline ?? null, q, repoKey)) {
+          base = answer.ruleBaseline!;
+          updatePane({ result: base, ruleResult: base });
+        }
         if (ai && answer.mode === 'ai' && base?.items.length) {
           const baseByName = new Map(base.items.map(item => [item.fullName.toLowerCase(), item]));
           const aiNames = new Set(answer.items.map(item => item.fullName.toLowerCase()));
@@ -290,7 +297,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     };
 
     try {
-      if (!useAi || !base) {
+      if (!useAi) {
         base = await runOne(false);
         if (!base || !isCurrent()) return;
         updatePane({ result: base, ruleResult: base });

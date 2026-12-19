@@ -54,7 +54,7 @@ function component(name, api = {}) {
   const otherModules = new Proxy(globals, { get: (o, k) => k in o ? o[k] : String(k) });
   const listeners = new Map();
   const localModuleCache = new Map();
-  const localModuleIds = new Set(['./PatrolJobCard', './PatrolContractsView', './PatrolGuardrailsView', './patrol-ui']);
+  const localModuleIds = new Set(['./PatrolJobCard', './PatrolContractsView', './PatrolGuardrailsView', './patrol-ui', './patrol-policy-queue', './components/patrol-policy-queue']);
   const sandboxFor = (mod, fromFilename) => ({
     module: mod, exports: mod.exports,
     require: id => resolveRequire(id, fromFilename),
@@ -88,6 +88,7 @@ function component(name, api = {}) {
     async effects() { while (pending.length) pending.shift()(); await tick(); },
     unmount() { for (const slot of slots) slot?.cleanup?.(); },
     listeners,
+    module: id => resolveRequire(id, filename),
   };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -952,6 +953,44 @@ test('App shares one snapshot across the inbox badge, inbox rows, repository lis
   assert.deepEqual(section('WorkspacePane').repos.map(row => row.id), ['2', '3']);
   repoListener({ requestId: waits[2].requestId, data: { items: [repo(9)] } });
   assert.deepEqual(section('WorkspacePane').repos.map(row => row.id), ['2', '3'], 'late IPC cannot modify the committed batch');
+});
+
+test('PR04 policy queue remembers order across views and does not send queued edits after account stop', async () => {
+  const { createPatrolPolicyQueue } = component('App').module('./components/patrol-policy-queue');
+  const calls = [];
+  const queue = createPatrolPolicyQueue((id, patch) => {
+    const d = deferred(); calls.push({ ...d, id, patch }); return d.promise;
+  });
+  const id = 'repo:1010';
+  const fromFirstView = [];
+  const first = queue.subscribe(() => fromFirstView.push(queue.snapshot()[id]?.cadenceDays));
+  const a = queue.enqueue(id, { cadenceDays: 14 });
+  const b = queue.enqueue(id, { cadenceDays: 30 });
+  first();
+  const fromSecondView = [];
+  queue.subscribe(() => fromSecondView.push(queue.snapshot()[id]?.cadenceDays));
+  assert.equal(queue.snapshot()[id].cadenceDays, 30);
+  const c = queue.enqueue(id, { cadenceDays: 0 });
+  await tick();
+  assert.deepEqual(calls.map(x => x.patch.cadenceDays), [14]);
+  for (const [index, value] of [14, 30, 0].entries()) {
+    calls[index].resolve({ [id]: { cadenceDays: value, scopes: [], enabled: true } });
+    await tick();
+    assert.equal(queue.snapshot()[id]?.cadenceDays, 0);
+  }
+  assert.deepEqual(await Promise.all([a, b, c]), [true, true, true]);
+  assert.deepEqual(calls.map(x => x.patch.cadenceDays), [14, 30, 0]);
+  assert.deepEqual(fromFirstView, [14, 30]);
+  assert.ok(fromSecondView.every(value => value === 0));
+
+  const outstanding = queue.enqueue(id, { cadenceDays: 14 });
+  const whoMustNotWrite = queue.enqueue(id, { cadenceDays: 7 });
+  await tick();
+  queue.stop();
+  calls[3].resolve({ [id]: { cadenceDays: 14, scopes: [], enabled: true } });
+  assert.deepEqual(await Promise.all([outstanding, whoMustNotWrite]), [false, false]);
+  assert.equal(calls.length, 4);
+  assert.equal(queue.snapshot()[id], undefined);
 });
 
 test('PR04 scheduled scan commits one dashboard batch and cannot be undone by a late foreground reply', async () => {

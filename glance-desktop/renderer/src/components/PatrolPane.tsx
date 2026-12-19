@@ -14,7 +14,8 @@ import { AiEngineBar } from './AiEngineBar';
 import { renderPatrolContractsView } from './PatrolContractsView';
 import { renderPatrolGuardrailsView, type GuardrailInput } from './PatrolGuardrailsView';
 import { renderPatrolJobCard } from './PatrolJobCard';
-import { JOB_ORIGIN_FILTERS, defaultPolicy, friendlyError } from './patrol-ui';
+import { JOB_ORIGIN_FILTERS, friendlyError } from './patrol-ui';
+import { createPatrolPolicyQueue } from './patrol-policy-queue';
 import type {
   AiActivityPayload,
   DashboardDataResponse,
@@ -27,7 +28,6 @@ import type {
   ModelConfigPublic,
   ModelProviderPublic,
   PatrolDeltaSummary,
-  PatrolPolicy,
   PatrolPolicyPatch,
   PatrolReport,
   PatrolScope,
@@ -53,6 +53,7 @@ interface PatrolPaneProps {
   dashboardSource?: { batch: DashboardDataResponse | null; report: PatrolReport | null; error: string | null; pending: boolean };
   onGenerate?: WorkbenchAPI['generatePatrolJobs'];
   latestAiResult?: GeneratePatrolJobsResult | null;
+  policyQueue?: ReturnType<typeof createPatrolPolicyQueue>;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -74,6 +75,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   dashboardSource,
   onGenerate,
   latestAiResult,
+  policyQueue,
   onNotify,
 }) => {
   const [view, setView] = useState<PatrolView>('jobs');
@@ -126,23 +128,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
   const patrolRequest = useRef(0);
   const workspaceRequest = useRef(0);
-  const policyQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const serverPolicies = useRef<Record<string, PatrolPolicy>>({});
-  const pendingPolicyEdits = useRef<Array<{ repoKey: string; patch: PatrolPolicyPatch }>>([]);
-  const mergedPolicies = useCallback(() => {
-    const policies = { ...serverPolicies.current };
-    for (const { repoKey, patch } of pendingPolicyEdits.current) {
-      const current = policies[repoKey] || defaultPolicy();
-      const { toggleScope, toggleEnabled, ...values } = patch;
-      policies[repoKey] = {
-        ...current, ...values,
-        ...(toggleScope ? { scopes: current.scopes.includes(toggleScope)
-          ? current.scopes.filter(scope => scope !== toggleScope) : [...current.scopes, toggleScope] } : {}),
-        ...(toggleEnabled ? { enabled: !current.enabled } : {}),
-      };
-    }
-    return policies;
-  }, []);
+  const [mountQueue] = useState(() => createPatrolPolicyQueue((repoKey, patch) => window.workbenchAPI.savePatrolPolicy(repoKey, patch)));
+  const policySession = policyQueue ?? mountQueue;
+  useEffect(() => policySession.subscribe(() => {
+    setWorkspace(prev => prev ? { ...prev, policies: policySession.snapshot() } : prev);
+  }), [policySession]);
   const mountedRef = useRef(true);
 
   const applyLocalWorkspace = useCallback((update: React.SetStateAction<PatrolWorkspace | null>) => {
@@ -153,11 +143,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const loadWorkspace = useCallback(async () => {
     if (typeof window.workbenchAPI.getPatrolWorkspace !== 'function') return;
     const requestId = ++workspaceRequest.current;
+    const policyRevision = policySession.revision();
     try {
       const next = await window.workbenchAPI.getPatrolWorkspace();
       if (requestId !== workspaceRequest.current) return;
-      if (pendingPolicyEdits.current.length === 0) serverPolicies.current = next?.policies || {};
-      setWorkspace(next ? { ...next, policies: mergedPolicies() } : next);
+      policySession.load(next?.policies || {}, policyRevision);
+      setWorkspace(next ? { ...next, policies: policySession.snapshot() } : next);
       setWorkspaceError(null);
     } catch (err) {
       if (requestId !== workspaceRequest.current) return;
@@ -165,16 +156,18 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       setWorkspaceError(message);
       onNotify(message, 'error');
     }
-  }, [mergedPolicies, onNotify]);
+  }, [policySession, onNotify]);
 
-  const runPatrol = useCallback(async (deep = false, forceRefresh = false) => {
+  const runPatrol = useCallback(async (deep = false, forceRefresh = false, providerId?: string | null) => {
     const requestId = ++patrolRequest.current;
     const batch = currentBatch.current;
     if (deep) setAiLoading(true);
     else setLoading(true);
     setOperationError(null);
     try {
-      const res = await window.workbenchAPI.runPatrol(deep, forceRefresh);
+      const res = deep
+        ? await window.workbenchAPI.runPatrol(true, forceRefresh, providerId)
+        : await window.workbenchAPI.runPatrol(false, forceRefresh);
       if (requestId !== patrolRequest.current) return;
       setReport(res);
       if (res.stale) {
@@ -205,7 +198,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     }
     const generate = onGenerate || window.workbenchAPI.generatePatrolJobs;
     if (typeof generate !== 'function') {
-      await runPatrol(useAi, forceRefresh);
+      await runPatrol(useAi, forceRefresh, useAi ? modelConfig?.activeId ?? null : undefined);
       return;
     }
     const requestId = ++patrolRequest.current;
@@ -216,7 +209,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     setAiNotice(null);
     if (useAi) setLastAiResult(null);
     try {
-      const res = await generate({ forceRefresh, useAi });
+      const res = await generate({ forceRefresh, useAi, ...(useAi ? { defaultProviderId: modelConfig?.activeId ?? null } : {}) });
       if (requestId !== patrolRequest.current) return;
       setReport(res.report);
       if (useAi) setLastAiResult(res);
@@ -234,12 +227,14 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       });
       if (!workspace && typeof window.workbenchAPI.getPatrolWorkspace === 'function') {
         const workspaceVersion = ++workspaceRequest.current;
+        const policyRevision = policySession.revision();
         try {
           const latest = await window.workbenchAPI.getPatrolWorkspace();
           if (requestId !== patrolRequest.current || !mountedRef.current) return;
           if (latest && workspaceVersion === workspaceRequest.current) {
+            policySession.load(latest.policies, policyRevision);
             applyLocalWorkspace({
-              ...latest,
+              ...latest, policies: policySession.snapshot(),
               jobs: res.jobs, jobCounts: res.jobCounts,
               baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
             });
@@ -281,7 +276,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         setAiLoading(false);
       }
     }
-  }, [applyLocalWorkspace, hasActiveModel, loadWorkspace, onNotify, onOpenAccess, onGenerate, runPatrol, workspace]);
+  }, [applyLocalWorkspace, hasActiveModel, modelConfig?.activeId, policySession, onNotify, onOpenAccess, onGenerate, runPatrol, workspace]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -298,32 +293,20 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     if (refreshToken > 0) void loadWorkspace();
   }, [refreshToken, loadWorkspace]);
 
-  const savePolicyPatch = useCallback((repoKey: string, patch: PatrolPolicyPatch) => {
-    if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return Promise.resolve(false);
-    const edit = { repoKey, patch };
-    pendingPolicyEdits.current.push(edit);
-    const publish = () => applyLocalWorkspace(prev => prev ? { ...prev, policies: mergedPolicies() } : prev);
-    publish();
-    const remove = () => { pendingPolicyEdits.current = pendingPolicyEdits.current.filter(item => item !== edit); };
-    const run = async () => {
-      try {
-        serverPolicies.current = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
-        remove();
-        publish(); // Reapply every newer intent not covered by this reply.
-        onNotify('维护契约已保存');
-        return true;
-      } catch (err) {
-        remove();
-        publish();
+  const savePolicyPatch = useCallback(async (repoKey: string, patch: PatrolPolicyPatch) => {
+    if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return false;
+    try {
+      const saved = await policySession.enqueue(repoKey, patch);
+      if (saved && mountedRef.current) onNotify('维护契约已保存');
+      return saved;
+    } catch (err) {
+      if (mountedRef.current) {
         onNotify(friendlyError(err, '维护契约保存失败'), 'error');
         void loadWorkspace();
-        return false;
       }
-    };
-    const next = policyQueue.current.then(run, run);
-    policyQueue.current = next.catch(() => {});
-    return next;
-  }, [applyLocalWorkspace, loadWorkspace, mergedPolicies, onNotify]);
+      return false;
+    }
+  }, [loadWorkspace, onNotify, policySession]);
 
   const submitJobUpdate = useCallback(async (
     jobId: string,

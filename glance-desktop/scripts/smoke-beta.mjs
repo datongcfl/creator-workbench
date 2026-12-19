@@ -20,7 +20,7 @@ try {
   writeFileSync(legacyAuditFile(dir), legacyAuditContents);
   mkdirSync(scopedMetaDir(dir));
   writeFileSync(scopedMetaFile(dir), damagedScopedMeta);
-  const env = { ...process.env, WORKBENCH_BETA_SMOKE_DIR: dir };
+  const env = { ...process.env, WORKBENCH_BETA_SMOKE_DIR: dir, WORKBENCH_BETA_SMOKE_NODE: process.execPath };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OWNER', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'WORKBENCH_SESSION_TOKEN', 'WORKBENCH_WRITE_TOKEN']) delete env[key];
 
   delete env.WORKBENCH_BETA_ACCESS_RESTART;

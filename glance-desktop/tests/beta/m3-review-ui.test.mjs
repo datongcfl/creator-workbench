@@ -243,11 +243,12 @@ test('M3.6 parts hunter keeps AI order, appends rule-only items and marks uneval
     getPartsCatalog: async () => [],
     huntParts: async (params) => {
       calls += 1;
-      if (!params.useAi) {
-        return { mode: 'rule', effectiveQuery: 'part', truncated: false, items: baseItems };
-      }
+      assert.equal(params.useAi, true);
+      assert.equal(params.includeRuleBaseline, true, 'the managed task owns its initial rule search');
       return {
         mode: 'ai',
+        ruleBaseline: { scope: { query: params.query, repoKey: params.repoKey },
+          mode: 'rule', effectiveQuery: 'part', truncated: false, items: baseItems },
         providerName: 'Demo',
         effectiveQuery: 'part',
         truncated: false,
@@ -267,7 +268,7 @@ test('M3.6 parts hunter keeps AI order, appends rule-only items and marks uneval
   await tick();
   await tick();
   tree = view.render(props);
-  assert.equal(calls, 2, 'progressive AI flow runs the rule search before AI scoring');
+  assert.equal(calls, 1, 'rule preflight and AI scoring start within the same cancellable request');
   const cards = nodes(tree).filter(node => node.props?.['data-testid'] === 'parts-card');
   const titleOf = (card) => text(nodes(card).find(node => node.props?.className === 'wb-repo-title'));
   assert.deepEqual(cards.map(titleOf), ['owner/a', 'owner/z', 'owner/x', 'owner/b']);

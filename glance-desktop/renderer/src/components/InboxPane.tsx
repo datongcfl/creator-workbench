@@ -135,6 +135,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         number: item.number,
         kind: item.kind,
         forceAi,
+        ...(forceAi ? { providerId: activeProvider?.id ?? null } : {}),
         rowVersion: { title: item.title, updatedAt: item.updatedAt, headRefOid: item.headRefOid },
       });
       if (!reviewIsCurrent(requestId, boundSource)) return;

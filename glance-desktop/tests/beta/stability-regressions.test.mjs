@@ -70,7 +70,7 @@ test('force refresh propagates through summary, activity and patrol endpoints', 
 });
 
 test('manual patrol refresh is wired from renderer through preload and main', () => {
-  assert.match(read('preload.js'), /runPatrol: \(deep, forceRefresh = false\) => ipcRenderer\.invoke\('workbench:run-patrol', deep, Boolean\(forceRefresh\)\)/);
+  assert.match(read('preload.js'), /runPatrol: \(deep, forceRefresh = false, providerId\) => ipcRenderer\.invoke\('workbench:run-patrol', deep, Boolean\(forceRefresh\), providerId\)/);
   assert.match(read('main.js'), /workbench:run-patrol[\s\S]*?forceRefresh \? '\/api\/patrol\?refresh=1' : '\/api\/patrol'/);
   const pane = read('renderer/src/components/PatrolPane.tsx');
   assert.match(pane, /runPatrol\(false, false\)/);

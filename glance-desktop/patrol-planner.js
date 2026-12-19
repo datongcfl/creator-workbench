@@ -381,6 +381,7 @@ async function generatePatrolJobs(options = {}) {
     provider = null,
     providers = [],
     getProviderById = null,
+    assignedProviderIds = null,
     callProvider = null,
     scanRepository = scanLocalRepository,
     now = () => new Date(),
@@ -752,8 +753,8 @@ async function generatePatrolJobs(options = {}) {
     }
     return (providers || []).find((item) => item && item.id === id) || null;
   };
-  const assignedFor = (policy) => {
-    const preferredId = policy?.preferredProviderId;
+  const assignedFor = (repoKey, policy) => {
+    const preferredId = assignedProviderIds ? assignedProviderIds[repoKey] : policy?.preferredProviderId;
     if (preferredId) {
       const preferred = providerById(preferredId) || (provider?.id === preferredId ? provider : null);
       return { id: preferredId, name: preferred?.name || null };
@@ -771,7 +772,7 @@ async function generatePatrolJobs(options = {}) {
     const ctx = contextsByKey.get(candidate.repoKey);
     const policy = latestPolicyFor(candidate);
     if (!ctx || !policy) continue;
-    const assigned = assignedFor(policy);
+    const assigned = assignedFor(candidate.repoKey, policy);
     const appliedRules = activeGuardrailEntries(latestGuardrails, candidate.repoKey).map((entry) => entry.rule);
     const guardrailsApplied = [...new Set(appliedRules)].slice(0, 20);
     const verifyCommands = [...(policy.verifyCommands || [])].slice(0, 6);

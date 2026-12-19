@@ -393,6 +393,7 @@ export interface PartCandidate {
 }
 
 export interface PartsHuntResult extends SourceMeta {
+  ruleBaseline?: PartsHuntResult;
   scope: { query: string; repoKey: string | null };
   mode: 'rule' | 'ai';
   providerId?: string | null;
@@ -669,13 +670,14 @@ export interface WorkbenchAPI {
     repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null;
     rowVersion: Pick<InboxItem, 'title' | 'updatedAt' | 'headRefOid'>;
   }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
-  runPatrol: (deep?: boolean, forceRefresh?: boolean) => Promise<PatrolReport>;
+  runPatrol: (deep?: boolean, forceRefresh?: boolean, providerId?: string | null) => Promise<PatrolReport>;
   huntParts: (params: {
     query: string;
     repoContext?: { name?: string; language?: string; description?: string; repoKey?: string } | null;
     useAi?: boolean;
     repoKey?: string | null;
     providerId?: string | null;
+    includeRuleBaseline?: boolean;
   }) => Promise<PartsHuntResult>;
   getPartsCatalog: () => Promise<PartCatalogEntry[]>;
   savePartCatalogItem: (input: PartCatalogInput) => Promise<PartCatalogEntry[]>;
@@ -716,7 +718,7 @@ export interface WorkbenchAPI {
   savePatrolPolicy: (repoKey: string, patch: PatrolPolicyPatch) => Promise<PatrolPoliciesMap>;
   savePatrolRule: (ruleInput: Partial<PatrolRule> & { deleteId?: string }) => Promise<PatrolRule[]>;
   saveRepoGuardrail: (repoKey: string, guardrailInput: { id?: string; rule?: string; active?: boolean; delete?: boolean; deleteId?: string; source?: string }) => Promise<GuardrailMap>;
-  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string; providerId?: string | null }) => Promise<GeneratePatrolJobsResult>;
+  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string; providerId?: string | null; defaultProviderId?: string | null }) => Promise<GeneratePatrolJobsResult>;
   updateMaintenanceJob: (jobId: string, patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean; markPartAvoid?: boolean }) => Promise<{ jobs: MaintenanceJob[]; jobCounts?: PatrolJobCounts; guardrails: GuardrailMap; partsCatalog: PartCatalogEntry[] }>;
   getAuditLog: (params?: { limit?: number; repo?: string }) => Promise<AuditLogResponse>;
   getAiTraces: (params?: { limit?: number; taskType?: string | null; status?: string | null }) => Promise<AiTraceListResult>;

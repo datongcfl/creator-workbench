@@ -11,6 +11,7 @@ import { ModelSettingsPane } from './components/ModelSettingsPane';
 import { PartsHunterPane } from './components/PartsHunterPane';
 import type { PartsPaneState } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
+import { createPatrolPolicyQueue } from './components/patrol-policy-queue';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
@@ -125,6 +126,7 @@ export const App: React.FC = () => {
   const accessStateKey = useRef('');
   const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, activeRuns: [], latestTrace: null });
   const [patrolAiResult, setPatrolAiResult] = useState<GeneratePatrolJobsResult | null>(null);
+  const [patrolPolicies] = useState(() => createPatrolPolicyQueue((repoKey, patch) => window.workbenchAPI.savePatrolPolicy(repoKey, patch)));
   const newestTrace = useRef<string | null>(null);
   const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
   const [focusToken, setFocusToken] = useState(0);
@@ -210,9 +212,10 @@ export const App: React.FC = () => {
     setLeftSection('repos'); setAppearanceOpen(false);
     setAiActivity({ activeRun: null, activeRuns: [], latestTrace: null });
     setPatrolAiResult(null);
+    patrolPolicies.stop();
     applyModelConfig(null);
     setPartsPaneState({ targetRepoKey: '', query: '', result: null });
-  }, []);
+  }, [patrolPolicies]);
 
   const beginDashboard = useCallback(() => {
     const requestId = ++dashboardSeq.current;
@@ -567,6 +570,7 @@ export const App: React.FC = () => {
           dashboardSource={{ batch: snapshot, report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
           onGenerate={generateFromDashboard}
           latestAiResult={patrolAiResult}
+          policyQueue={patrolPolicies}
           onNotify={showToast}
         />
       );

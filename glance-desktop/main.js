@@ -451,11 +451,11 @@ function emitAiActivity(payload) {
   }
 }
 
-function beginAiRun({ taskType, taskLabel, provider = null, accountId = null, repoKey = null, repoName = '' }) {
+function beginAiRun({ taskType, taskLabel, initialStepLabel = taskLabel, provider = null, accountId = null, repoKey = null, repoName = '' }) {
   return aiTasks.start({
     taskType,
     taskLabel,
-    stepLabel: taskLabel,
+    stepLabel: initialStepLabel,
     providerId: provider?.id || null,
     providerName: provider?.name || null,
     providerKind: providerKindOf(provider),
@@ -482,6 +482,7 @@ function runTrackedAiTask(options, task) {
   const {
     taskType,
     taskLabel,
+    initialStepLabel,
     provider = null,
     accountId = null,
     repoKey = null,
@@ -495,7 +496,7 @@ function runTrackedAiTask(options, task) {
     onError = null,
   } = options;
   const traceRec = trace ? makeTraceRecorder({ taskType, taskLabel, provider, accountId, repoKey, repoName, scanBatchId, scanCheckedAt }) : null;
-  const run = beginAiRun({ taskType, taskLabel, provider, accountId, repoKey, repoName });
+  const run = beginAiRun({ taskType, taskLabel, initialStepLabel, provider, accountId, repoKey, repoName });
   const startedAt = new Date().toISOString();
   const accountStopError = (err) => Boolean(accountStopped || err?.code === 'GH_ACCOUNT_CHANGED');
   const userCancelError = (err) => run.controller.signal.aborted || err?.code === 'AI_RUN_CANCELLED';
@@ -704,10 +705,24 @@ async function bridgeJson(pathname, method = 'GET', body = undefined, options = 
   if (!ok) throw new Error(status === 403 ? '该操作在当前只读会话中不可用' : firstRunNotice(json?.code).title);
   return json;
 }
-async function checkedAccountId() {
+const taskReadOpts = (signal) => signal
+  ? { signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]) } : undefined;
+function admittedAccountId() {
+  if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
+  if (!accountVerified || !currentAccountId) throw new Error('正在确认 GitHub CLI 账号，请重试同步');
+  return currentAccountId;
+}
+async function confirmTaskAccount(accountId, signal) {
+  signal.throwIfAborted();
+  if (await checkedAccountId(signal) !== accountId) {
+    throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
+  }
+  signal.throwIfAborted();
+}
+async function checkedAccountId(signal) {
   const epoch = verificationEpoch;
   try {
-    const session = await bridgeJson('/api/whoami');
+    const session = await bridgeJson('/api/whoami', 'GET', undefined, taskReadOpts(signal));
     const id = canonicalId(session?.accountId);
     const owner = typeof session?.owner === 'string' && /^[A-Za-z0-9-]+$/.test(session.owner) ? session.owner : null;
     if (accountStopped || !id || !owner) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
@@ -720,7 +735,7 @@ async function checkedAccountId() {
     if (!accountVerified) throw new Error('正在确认 GitHub CLI 账号，请重试同步');
     return id;
   } catch (error) {
-    if (epoch === verificationEpoch) applyAccountVerification({ verified: false });
+    if (!signal?.aborted && epoch === verificationEpoch) applyAccountVerification({ verified: false });
     throw error;
   }
 }
@@ -795,8 +810,10 @@ function pushState() {
     prefsReadError,
     githubHome,
     rightHost,
-    url: wc ? wc.getURL() || githubHome : githubHome,
-    title: wc ? wc.getTitle() : '',
+    // Do not keep the old CLI-directed repository path/title in desktop state after a stop.
+    // The independently signed-in GitHub web view and its navigation are not reset.
+    url: !accountStopped && wc ? wc.getURL() || githubHome : githubHome,
+    title: !accountStopped && wc ? wc.getTitle() : '',
     canGoBack: navHist ? navHist.canGoBack() : false,
     canGoForward: navHist ? navHist.canGoForward() : false,
     loading: githubLoading,
@@ -988,13 +1005,15 @@ function createWindow() {
 
 function registerIpc() {
   const trusted = (event) => isTrustedRenderer(event, mainWindow, RENDERER_INDEX);
-  const requireAccountRepo = async (repoKey) => {
+  const requireAccountRepo = async (repoKey, signal) => {
+    signal?.throwIfAborted();
     if (!isValidRepoKey(repoKey)) throw new Error('目标仓库 ID 无效');
     const accountId = currentAccountId || await checkedAccountId();
     const cached = getCachedAccountRepo(accountId, repoKey);
     if (cached) return cached;
     const version = ++repoReadVersion;
-    const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all'));
+    const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all', 'GET', undefined, taskReadOpts(signal)));
+    signal?.throwIfAborted();
     if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
     publishRepoProjection(accountId, reposPayload, version);
     const repo = reposPayload.items.find((item) => `repo:${item.id}` === repoKey);
@@ -1202,33 +1221,37 @@ function registerIpc() {
       number: String(number || ''),
       kind: String(kind || 'pr'),
     });
-    const detail = await bridgeJson(`/api/inbox/detail?${qs.toString()}`);
-    assertInboxRevision(rowVersion, detail);
-    if (!forceAi) {
-      const review = await agentEngine.reviewInboxItem(detail, false);
-      return { detail, review };
-    }
+    const readDetail = async (signal) => {
+      const detail = await bridgeJson(`/api/inbox/detail?${qs.toString()}`, 'GET', undefined, taskReadOpts(signal));
+      signal?.throwIfAborted();
+      assertInboxRevision(rowVersion, detail);
+      return detail;
+    };
     try {
-      const accountId = await checkedAccountId();
-      const provider = resolveAiProvider(providerId);
-      const taskLabel = `AI 审片 #${detail?.number ?? number ?? ''}`;
-      const repoName = String(detail?.repo || repo || '').slice(0, 160);
+      if (!forceAi) {
+        const detail = await readDetail();
+        const review = await agentEngine.reviewInboxItem(detail, false);
+        return { detail, review };
+      }
+      const accountId = admittedAccountId();
+      const provider = providerId === null ? null : resolveAiProvider(providerId);
+      const taskLabel = `AI 审片 #${number ?? ''}`;
+      const repoName = String(repo || '').slice(0, 160);
       return await runTrackedAiTask({
         taskType: 'inbox_review',
         taskLabel,
+        initialStepLabel: '正在核对账号与审片版本',
         provider,
         accountId,
         repoName,
         fallbackCode: 'INBOX_REVIEW_FAILED',
         fallbackError: 'AI 审片失败',
-      }, async ({ signal, isCancelled, record }) => {
+      }, async ({ signal, isCancelled, record, updateStep }) => {
+        await confirmTaskAccount(accountId, signal);
+        const detail = await readDetail(signal);
+        updateStep('正在生成审片复核');
         const review = await agentEngine.reviewInboxItem(detail, true, {
-          provider,
-          accountId,
-          repoName,
-          onTrace: record,
-          signal,
-          isCancelled,
+          provider, accountId, repoName, onTrace: record, signal, isCancelled,
         });
         return { detail, review };
       });
@@ -1241,20 +1264,20 @@ function registerIpc() {
     }
   });
 
-  handle('workbench:run-patrol', async (_ev, deep, forceRefresh) => {
+  handle('workbench:run-patrol', async (_ev, deep, forceRefresh, providerId) => {
     try {
       if (accountStopped || quitting) throw accountChangedError();
       const patrolPath = forceRefresh ? '/api/patrol?refresh=1' : '/api/patrol';
-      const patrolData = validateBridgePayload('patrol', await bridgeJson(patrolPath));
-      if (accountStopped || quitting) throw accountChangedError();
-      const isDeep = Boolean(deep);
-      if (!isDeep) return agentEngine.runDeepPatrol(patrolData, false);
-      const accountId = await checkedAccountId();
-      const provider = resolveAiProvider();
+      const readPatrol = async (signal) =>
+        validateBridgePayload('patrol', await bridgeJson(patrolPath, 'GET', undefined, taskReadOpts(signal)));
+      if (!deep) return agentEngine.runDeepPatrol(await readPatrol(), false);
+      const accountId = admittedAccountId();
+      const provider = providerId === null ? null : resolveAiProvider(providerId);
       const userDataDir = app.getPath('userData');
       return await runTrackedAiTask({
         taskType: 'patrol_summary',
         taskLabel: 'AI 巡检总结',
+        initialStepLabel: '正在读取巡检批次',
         provider,
         accountId,
         fallbackCode: 'PATROL_DEEP_FAILED',
@@ -1262,20 +1285,18 @@ function registerIpc() {
         resolveLatestTrace: async (result) => {
           if (!result?.traceId) return null;
           try {
-            return AiTraceStore.getTraceDetail(userDataDir, result.traceId, {
-              accountId,
-              includeMachine: true,
-            });
+            return AiTraceStore.getTraceDetail(userDataDir, result.traceId, { accountId, includeMachine: true });
           } catch {
             return null;
           }
         },
-      }, ({ signal, isCancelled }) => agentEngine.runDeepPatrol(patrolData, true, {
-        accountId,
-        provider,
-        signal,
-        isCancelled,
-      }));
+      }, async ({ signal, isCancelled, updateStep }) => {
+        await confirmTaskAccount(accountId, signal);
+        const patrolData = await readPatrol(signal);
+        signal.throwIfAborted();
+        updateStep('正在生成巡检总结');
+        return agentEngine.runDeepPatrol(patrolData, true, { accountId, provider, signal, isCancelled });
+      });
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1289,11 +1310,12 @@ function registerIpc() {
     try {
       if (accountStopped || quitting) throw accountChangedError();
       if (!isPlainObject(params)) throw new Error('配件搜索参数无效');
-      const allowed = new Set(['query', 'repoContext', 'useAi', 'repoKey', 'providerId']);
+      const allowed = new Set(['query', 'repoContext', 'useAi', 'repoKey', 'providerId', 'includeRuleBaseline']);
       if (Object.keys(params).some((key) => !allowed.has(key))) throw new Error('配件搜索参数无效');
       if (typeof params.query !== 'string' || !params.query.trim()) throw new Error('请输入要找的配件关键词');
       if (params.query.trim().length > 120) throw new Error('搜索关键词不能超过 120 字');
       if (Object.hasOwn(params, 'useAi') && typeof params.useAi !== 'boolean') throw new Error('配件搜索参数无效');
+      if (Object.hasOwn(params, 'includeRuleBaseline') && typeof params.includeRuleBaseline !== 'boolean') throw new Error('配件搜索参数无效');
       const useAi = params.useAi === true;
       let repoContext = null;
       if (params.repoContext != null) {
@@ -1317,47 +1339,43 @@ function registerIpc() {
       } else if (repoContext?.repoKey) {
         repoKey = repoContext.repoKey;
       }
-      if (repoKey) {
-        const repo = await requireAccountRepo(repoKey);
-        repoContext = {
+      const userDataDir = app.getPath('userData');
+      const prepare = async (signal) => {
+        if (!repoKey) return repoContext;
+        const repo = await requireAccountRepo(repoKey, signal);
+        return {
           repoKey,
           name: (repo.name || '').slice(0, 160),
           language: (repo.language || '').slice(0, 60),
           description: (repo.description || '').slice(0, 300),
         };
-      }
-      const accountId = currentAccountId || await checkedAccountId();
-      const userDataDir = app.getPath('userData');
-      const repoMeta = readAccountRepoMeta(userDataDir, accountId);
-      const provider = useAi ? resolveAiProvider(params.providerId) : null;
-      const repoName = String(repoContext?.name || '').slice(0, 160);
-      const firstStepLabel = '步骤 1/2：提炼 GitHub 检索词';
-      const runHunt = (ai = null) => huntPartsWithMemory({
+      };
+      const runHunt = ({ accountId, context, repoMeta, provider = null, ai = null, withModel = false }) => huntPartsWithMemory({
         userDataDir,
         accountId,
         query: params.query.trim(),
         repoKey,
-        repoContext,
+        repoContext: context,
         repoMeta,
-        useAi,
+        useAi: withModel,
         provider,
-        callProvider: useAi
+        callProvider: withModel
           ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
               agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
           : null,
-        onStep: useAi && ai ? (label) => ai.updateStep(label) : null,
-        onTrace: ai ? ai.record : null,
+        onStep: withModel && ai ? (label) => ai.updateStep(label) : null,
+        onTrace: withModel && ai ? ai.record : null,
         signal: ai ? ai.signal : null,
         searchBridge: async ({ query, searchTerms, language }) => {
           const cacheKey = partsSearchCacheKey(accountId, query, searchTerms, language, repoKey);
           const cached = getCachedPartsSearch(cacheKey);
           if (cached) return cached;
+          const timeout = AbortSignal.timeout(25000);
           const raw = await bridgeJson('/api/parts/search', 'POST', {
-            query,
-            searchTerms,
-            ...(language ? { language } : {}),
-          }, { signal: AbortSignal.timeout(25000) });
+            query, searchTerms, ...(language ? { language } : {}),
+          }, { signal: ai ? AbortSignal.any([ai.signal, timeout]) : timeout });
           if (accountStopped || quitting) throw accountChangedError();
+          ai?.signal.throwIfAborted();
           const validated = validateBridgePayload('parts', raw);
           setCachedPartsSearch(cacheKey, validated);
           return validated;
@@ -1365,21 +1383,46 @@ function registerIpc() {
         isCancelled: ai ? ai.isCancelled : () => Boolean(accountStopped || quitting),
       });
       if (!useAi) {
-        const result = await runHunt();
+        const context = await prepare();
+        const accountId = currentAccountId || await checkedAccountId();
+        const result = await runHunt({ accountId, context, repoMeta: readAccountRepoMeta(userDataDir, accountId) });
         if (accountStopped || quitting) throw accountChangedError();
         refreshRuntimeDiagnostics();
         return result;
       }
+      const accountId = admittedAccountId();
+      const provider = params.providerId === null ? null : resolveAiProvider(params.providerId);
       return await runTrackedAiTask({
         taskType: 'parts_search_terms',
-        taskLabel: firstStepLabel,
+        taskLabel: 'AI 配件选型',
+        initialStepLabel: '正在核对账号与配件目标',
         provider,
         accountId,
         repoKey,
-        repoName,
+        repoName: getCachedAccountRepo(accountId, repoKey)?.name ?? '',
         fallbackCode: 'PARTS_HUNT_FAILED',
         fallbackError: '配件 AI 选型失败',
-      }, (ai) => runHunt(ai));
+      }, async (ai) => {
+        await confirmTaskAccount(accountId, ai.signal);
+        const context = await prepare(ai.signal);
+        const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+        const input = { accountId, context, repoMeta, provider, ai };
+        let ruleBaseline;
+        if (params.includeRuleBaseline) {
+          ai.updateStep('正在准备规则检索候选');
+          ruleBaseline = await runHunt(input);
+        }
+        ai.signal.throwIfAborted();
+        ai.updateStep('步骤 1/2：提炼 GitHub 检索词');
+        try {
+          const answer = await runHunt({ ...input, withModel: true });
+          return ruleBaseline ? { ...answer, ruleBaseline } : answer;
+        } catch (error) {
+          ai.signal.throwIfAborted();
+          if (!ruleBaseline || ai.isCancelled()) throw error;
+          return { ...ruleBaseline, ruleBaseline, aiError: redactSensitiveText(error?.message || 'AI 选型失败', 300) };
+        }
+      });
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1695,110 +1738,88 @@ function registerIpc() {
   handle('workbench:generate-patrol-jobs', async (_ev, params) => {
     try {
       const options = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
-      const allowed = new Set(['forceRefresh', 'useAi', 'repoKey', 'providerId']);
+      const allowed = new Set(['forceRefresh', 'useAi', 'repoKey', 'providerId', 'defaultProviderId']);
       if (Object.keys(options).some((key) => !allowed.has(key))) {
         throw new Error('维护单生成参数无效');
       }
-      if (Object.hasOwn(options, 'providerId') && options.providerId != null && typeof options.providerId !== 'string') {
-        throw new Error('指定的 AI 引擎无效');
+      for (const key of ['providerId', 'defaultProviderId']) {
+        if (Object.hasOwn(options, key) && options[key] != null && typeof options[key] !== 'string') throw new Error('指定的 AI 引擎无效');
       }
       const forceRefresh = Boolean(options.forceRefresh);
       const useAi = Boolean(options.useAi);
       const policyRepoKey = options.repoKey == null || options.repoKey === '' ? null : String(options.repoKey);
       if (policyRepoKey && !isValidRepoKey(policyRepoKey)) throw new Error('目标仓库 ID 无效');
-      const accountId = await checkedAccountId();
       const userDataDir = app.getPath('userData');
-      const snapshot = await readDashboard(forceRefresh);
-      if (accountStopped) throw accountChangedError();
-      const { patrol: report, repos: reposPayload } = snapshot;
-      if (!report || !reposPayload) throw new Error(snapshot.patrolError || '无法确认本次巡检数据');
-      const repoMeta = readAccountRepoMeta(userDataDir, accountId);
-      const memory = readAccountMemory(userDataDir, accountId);
-      const policies = memory.policies.byRepo;
-      let preferredId = null;
-      if (policyRepoKey && policies[policyRepoKey]?.preferredProviderId) {
-        preferredId = policies[policyRepoKey].preferredProviderId;
-      } else {
-        const managed = Object.entries(policies).filter(([repoKey, policy]) =>
-          policy.enabled && repoMeta[repoKey]?.status !== 'archived');
-        if (managed.length === 1 && managed[0][1].preferredProviderId) {
-          preferredId = managed[0][1].preferredProviderId;
-        }
-      }
-      const explicitProviderId = options.providerId == null || options.providerId === '' ? null : options.providerId;
-      const provider = explicitProviderId
-        ? resolveAiProvider(explicitProviderId)
-        : ((preferredId && agentEngine.getProviderById(preferredId)) || agentEngine.getActiveProvider());
-      const targetRepo = policyRepoKey
-        ? (reposPayload.items || []).find((item) => `repo:${String(item?.id ?? '')}` === policyRepoKey)
-        : null;
-      const repoName = String(targetRepo?.name || '').slice(0, 160);
-      const recordPatrolTime = (result) => {
-        if (!policyRepoKey && !result.report.stale && !(result.report.sourceTruncated ?? result.report.truncated)) {
-          try {
-            agentEngine.recordPatrolTime();
-          } catch (err) {
-            console.error('记录巡检时间失败:', err?.message || err);
-          }
-        }
+      const accountId = useAi ? admittedAccountId() : await checkedAccountId();
+      const repoMetaAtAdmission = readAccountRepoMeta(userDataDir, accountId);
+      const policies = readAccountMemory(userDataDir, accountId).policies.byRepo;
+      const assignments = Object.fromEntries(Object.entries(policies)
+        .map(([repoKey, policy]) => [repoKey, policy.preferredProviderId || null]));
+      const selected = Object.entries(policies).filter(([repoKey, policy]) =>
+        policy.enabled && repoMetaAtAdmission[repoKey]?.status !== 'archived');
+      const preferredId = policyRepoKey ? assignments[policyRepoKey]
+        : (selected.length === 1 ? assignments[selected[0][0]] : null);
+      const modelSnapshot = agentEngine.readModelsConfig();
+      const byId = (id) => id ? modelSnapshot.providers.find(item => item.id === id) || null : null;
+      const chooseBound = (id) => {
+        if (id === null) return null;
+        if (id === undefined || id === '') return agentEngine.selectActiveProvider(modelSnapshot);
+        if (typeof id !== 'string' || !id.trim() || id.trim().length > 128) throw new Error('指定的 AI 引擎无效');
+        const selectedProvider = byId(id.trim());
+        if (!selectedProvider) throw new Error('指定的 AI 引擎不存在，请刷新接入列表后重试');
+        return selectedProvider;
       };
-      const runGenerate = (ai = null) => generatePatrolJobs({
-        userDataDir,
-        accountId,
-        report,
-        repos: reposPayload.items,
-        repoMeta,
-        policyRepoKey,
-        useAi,
-        provider,
-        getProviderById: (providerId) => agentEngine.getProviderById(providerId),
-        callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
-          agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
-        onTrace: ai ? ai.record : null,
-        signal: ai ? ai.signal : null,
-        isCancelled: ai ? ai.isCancelled : () => Boolean(accountStopped || quitting),
-      });
-      const runAndRecord = async (ai) => {
-        const out = await runGenerate(ai);
+      const provider = options.providerId ? chooseBound(options.providerId)
+        : (byId(preferredId) || chooseBound(options.defaultProviderId));
+      const assignedProviders = new Map(modelSnapshot.providers.map(({ id, name }) => [id, { id, name }]));
+      const runGenerate = async (ai = null) => {
+        if (ai) await confirmTaskAccount(accountId, ai.signal);
+        const snapshot = await readDashboard(forceRefresh, undefined, ai?.signal);
         if (accountStopped || quitting) throw accountChangedError();
-        recordPatrolTime(out);
-        return out;
+        ai?.signal.throwIfAborted();
+        const { patrol: report, repos: reposPayload } = snapshot;
+        if (!report || !reposPayload) throw new Error(snapshot.patrolError || '无法确认本次巡检数据');
+        ai?.updateStep('正在整理巡检发现与维护工单');
+        const result = await generatePatrolJobs({
+          userDataDir, accountId, report, repos: reposPayload.items,
+          repoMeta: readAccountRepoMeta(userDataDir, accountId),
+          policyRepoKey, useAi, provider,
+          assignedProviderIds: useAi ? assignments : null,
+          getProviderById: (providerId) => useAi ? (assignedProviders.get(providerId) || null) : agentEngine.getProviderById(providerId),
+          callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
+            agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
+          onTrace: ai ? trace => ai.record({ ...trace, scanBatchId: report.batchId, scanCheckedAt: report.checkedAt }) : null,
+          signal: ai ? ai.signal : null,
+          isCancelled: ai ? ai.isCancelled : () => Boolean(accountStopped || quitting),
+        });
+        if (accountStopped || quitting) throw accountChangedError();
+        if (!policyRepoKey && !result.report.stale && !(result.report.sourceTruncated ?? result.report.truncated)) {
+          try { agentEngine.recordPatrolTime(); }
+          catch (err) { console.error('记录巡检时间失败:', err?.message || err); }
+        }
+        return {
+          snapshot, report: result.report, deltaSummary: result.deltaSummary, jobs: result.jobs,
+          jobCounts: result.jobCounts, generatedAt: useAi ? new Date().toISOString() : null, aiUsed: result.aiUsed,
+          providerId: result.providerId ?? provider?.id ?? null, providerName: result.providerName,
+          providerKind: result.providerKind ?? providerKindOf(provider), aiSummary: result.aiSummary ?? null,
+          aiRawReply: result.aiRawReply ?? null, durationMs: result.durationMs ?? 0, traceId: result.traceId ?? null,
+          aiError: result.aiError,
+        };
       };
-      let result;
-      if (useAi) {
-        result = await runTrackedAiTask({
-          taskType: 'patrol_plan',
-          scanBatchId: report.batchId,
-          scanCheckedAt: report.checkedAt,
-          taskLabel: 'AI 维护规划',
-          provider,
-          accountId,
-          repoKey: policyRepoKey,
-          repoName,
-          fallbackCode: 'PATROL_GENERATE_FAILED',
-          fallbackError: 'AI 维护规划失败',
-        }, runAndRecord);
-      } else {
-        result = await runAndRecord(null);
-        refreshRuntimeDiagnostics();
-      }
-      return {
-        snapshot,
-        report: result.report,
-        deltaSummary: result.deltaSummary,
-        jobs: result.jobs,
-        jobCounts: result.jobCounts,
-        generatedAt: useAi ? new Date().toISOString() : null,
-        aiUsed: result.aiUsed,
-        providerId: result.providerId ?? provider?.id ?? null,
-        providerName: result.providerName,
-        providerKind: result.providerKind ?? providerKindOf(provider),
-        aiSummary: result.aiSummary ?? null,
-        aiRawReply: result.aiRawReply ?? null,
-        durationMs: result.durationMs ?? 0,
-        traceId: result.traceId ?? null,
-        aiError: result.aiError,
-      };
+      if (useAi) return await runTrackedAiTask({
+        taskType: 'patrol_plan',
+        taskLabel: 'AI 维护规划',
+        initialStepLabel: '正在读取巡检批次与核对账号',
+        provider,
+        accountId,
+        repoKey: policyRepoKey,
+        repoName: getCachedAccountRepo(accountId, policyRepoKey)?.name ?? '',
+        fallbackCode: 'PATROL_GENERATE_FAILED',
+        fallbackError: 'AI 维护规划失败',
+      }, runGenerate);
+      const result = await runGenerate();
+      refreshRuntimeDiagnostics();
+      return result;
     } catch (err) {
       throw toSerializableIpcError(err, 'PATROL_GENERATE_FAILED');
     }
@@ -1892,19 +1913,23 @@ function registerIpc() {
 }
 
 let dashboardSequence = 0;
-async function readDashboard(forceRefresh, onSource) {
+async function readDashboard(forceRefresh, onSource, signal) {
+  signal?.throwIfAborted();
   const batchSequence = ++dashboardSequence;
   const version = ++repoReadVersion;
-  const data = await loadDashboardData(bridgeJsonRaw, Boolean(forceRefresh), {
+  const read = signal ? (route, method, body, opts) => bridgeJsonRaw(route, method, body,
+    { signal: AbortSignal.any([signal, opts.signal]) }) : bridgeJsonRaw;
+  const data = await loadDashboardData(read, Boolean(forceRefresh), {
     publicDiagnostics: true,
     onSource: (source, payload) => {
       if (version === repoReadVersion && !accountStopped && accountVerified) onSource?.(source, payload);
     },
   });
+  signal?.throwIfAborted();
   // Owner and data must come from the currently verified account, not a delayed batch.
   if (data.repos && version === repoReadVersion) {
     if (!accountVerified && !data.repos.stale) {
-      try { await checkedAccountId(); } catch { /* Do not publish until CLI verification succeeds. */ }
+      try { await checkedAccountId(signal); } catch { /* Do not publish until CLI verification succeeds. */ }
     }
     publishRepoProjection(currentAccountId, data.repos, version);
   }

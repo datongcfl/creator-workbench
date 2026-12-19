@@ -984,7 +984,7 @@ class AgentEngine {
     if (!forceAi) {
       return ruleResult;
     }
-    const provider = options.provider || this.getActiveProvider();
+    const provider = Object.hasOwn(options, 'provider') ? options.provider : this.getActiveProvider();
     if (!provider) {
       const message = '未配置默认模型或本机 CLI，仅展示本地规则预审';
       const nowIso = new Date().toISOString();
@@ -1184,7 +1184,7 @@ class AgentEngine {
       throw new Error('缺少有效账号 ID，已拒绝将账号巡检内容写入机器级轨迹');
     }
     const accountId = requireAccountId(options.accountId);
-    const provider = options.provider || this.getActiveProvider();
+    const provider = Object.hasOwn(options, 'provider') ? options.provider : this.getActiveProvider();
     if (!provider) {
       return { ...patrolData, aiSummary: null, aiError: '未配置默认模型或本机 CLI，已展示规则巡检结果' };
     }

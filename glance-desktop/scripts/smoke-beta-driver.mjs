@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
+import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
@@ -35,6 +35,19 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   const jobsFile = join(memoryDir, 'maintenance-jobs.json');
   const partsCatalogFile = join(memoryDir, 'parts-catalog.json');
   const diagnosticsFile = join(dir, 'runtime-diagnostics.json');
+  const holdNextIdentity = () => {
+    rmSync(identityHeld(dir), { force: true });
+    writeFileSync(identityGate(dir), 'hold one normal verification while the desktop changes');
+  };
+  const releaseIdentity = () => rmSync(identityGate(dir), { force: true });
+  const changeSelect = (selector, value) => `(() => {
+    const input = (${selector});
+    if (!input || input.disabled || !Array.from(input.options).some(option => option.value === ${JSON.stringify(value)})) return false;
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`;
+
   const readJsonFile = (file) => JSON.parse(readFileSync(file, 'utf8'));
   async function waitForDisk(check, label) {
     const deadline = Date.now() + 14_000;
@@ -559,6 +572,24 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
     return scopes.includes('bugfix') && scopes.includes('feature');
   }, 'PR04 both rapid edits survived on disk');
 
+  const cadenceSelect = `(() => {
+    const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(alphaRepo)});
+    return [...(card?.querySelectorAll('select') || [])].find(el => [...el.options].some(option => option.textContent === '每 30 天'));
+  })()`;
+  holdNextIdentity();
+  try {
+    await waitFor(changeSelect(cadenceSelect, '14'), 'edit the first cadence before the deferred check');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'first edit is awaiting its ordinary account check');
+    await waitFor(changeSelect(cadenceSelect, '30'), 'queue a newer edit before leaving the pane');
+    await waitFor(activate('仓库'), 'leave patrol while the first two edits are pending');
+    await waitFor(activate('巡检'), 'return to patrol with the same account queue');
+    await waitFor(activate('托管契约'), 'reopen the contract list');
+    await waitFor(`(${cadenceSelect})?.value === '30'`, 'reopened pane shows the still-pending most recent cadence');
+    await waitFor(changeSelect(cadenceSelect, '0'), 'latest cadence set after remount');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1010']?.cadenceDays === 0, 'queue commits latest cadence even across mounts');
+  await waitFor(`(${cadenceSelect})?.value === '0'`, 'latest authoritative cadence remains on screen');
+
   await waitFor(activate('维护工单'), 'patrol jobs tab');
   await waitFor(activate('立即扫描（规则）'), 'rule scan button');
   const alphaTitle = `${alphaRepo} 缺少中文简介`;
@@ -1036,6 +1067,117 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   await waitFor(activate('仓库'), 'return to repository cards');
   await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(legacyNoteMarker)})`, 'restored note shown on its repository card');
 
+  // Observe the provider actually spawned by these real buttons; only an isolated Node fixture runs.
+  const providerCalls = join(dir, 'fixture-ai-provider-calls.jsonl');
+  const sampleProvider = join(dir, 'fixture-ai-provider.cjs');
+  writeFileSync(sampleProvider, String.raw`
+    const { appendFileSync } = require('node:fs');
+    const [id, output, partName] = process.argv.slice(2);
+    let prompt = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => { prompt += chunk; });
+    process.stdin.on('end', () => {
+      const kind = prompt.includes('draftReply') ? 'inbox'
+        : prompt.includes('searchTerms') ? 'parts-terms'
+        : prompt.includes('evaluations') ? 'parts-fit' : 'patrol';
+      appendFileSync(output, JSON.stringify({ id, kind }) + '\n');
+      const body = kind === 'inbox' ? { summary: 'synthetic review from ' + id, verdict: 'changes' }
+        : kind === 'parts-terms' ? { searchTerms: 'json parser' }
+        : kind === 'parts-fit' ? { summary: 'synthetic matching', evaluations: [{ fullName: partName, fitScore: 96 }] }
+        : { jobs: [] };
+      console.log(JSON.stringify(body));
+    });
+  `);
+  const offlineCli = id => ({
+    id, name: id, kind: 'cli', command: process.env.WORKBENCH_BETA_SMOKE_NODE,
+    args: [sampleProvider, id, providerCalls, syntheticPartName], model: id,
+  });
+  writeFileSync(damagedModelFile(dir), JSON.stringify({ activeId: 'audit-a', providers: [offlineCli('audit-a'), offlineCli('audit-b')] }));
+  const callRows = () => existsSync(providerCalls)
+    ? readFileSync(providerCalls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const engineSelect = "document.querySelector('[data-testid=ai-engine-select]')";
+  const expectEngine = (id) => waitFor(`(${engineSelect})?.value === ${JSON.stringify(id)}`, 'engine selector shows ' + id);
+  const switchEngine = async id => {
+    await waitFor(changeSelect(engineSelect, id), 'switch displayed engine to ' + id);
+    await expectEngine(id);
+  };
+  const expectTaskEngine = (id, step) => waitFor(`(() => {
+    const notices = [...document.querySelectorAll('[data-testid=ai-activity-banner]')];
+    return notices.some(node => node.textContent.includes(${JSON.stringify(id)}) && node.textContent.includes(${JSON.stringify(step)}));
+  })()`, 'preflight has its own cancellable task on ' + id);
+  writeFileSync(stateFile(dir), 'queue-one');
+  await waitFor(activate('审片'), 'open inbox for engine admission checks');
+  await waitFor(activate('刷新审片队列'), 'load the synthetic review');
+  await waitFor(activate('synthetic queue item 21'), 'open a version-matched rule review');
+  await webContents.executeJavaScript('window.workbenchAPI.setActiveModel("audit-a")');
+  await expectEngine('audit-a');
+  holdNextIdentity();
+  try {
+    await waitFor(activate('用 audit-a 复核'), 'submit inbox AI on the displayed A engine');
+    await expectTaskEngine('audit-a', '正在核对账号与审片版本');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'preflight is actually pending');
+    await switchEngine('audit-b');
+    assert.equal(callRows().length, 0, 'provider is not called before its preflight completes');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => callRows().some(row => row.id === 'audit-a' && row.kind === 'inbox'), 'inbox actually reached admitted A');
+  await waitFor(`document.body.textContent.includes('synthetic review from audit-a')`, 'review conclusion matches actual admitted engine');
+  assert.equal(callRows().some(row => row.id === 'audit-b'), false);
+
+  // Cancelling before preflight must not start a second model process or consume a slot.
+  const beforeCancelCalls = readJsonFile(usageFile).calls;
+  holdNextIdentity();
+  try {
+    await waitFor(activate('用 audit-b 复核'), 'start a second inbox review');
+    await expectTaskEngine('audit-b', '正在核对账号与审片版本');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'second preflight reached the held check');
+    await waitFor(activate('取消'), 'cancel the second task before sending to the engine');
+    await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'cancelled preflight stops without waiting for provider');
+  } finally { releaseIdentity(); }
+  assert.equal(readJsonFile(usageFile).calls, beforeCancelCalls);
+  assert.equal(callRows().length, 1);
+
+  await waitFor(activate('配件'), 'open the actual accessory search');
+  const setSearch = `(() => {
+    const input = document.querySelector('[data-testid="parts-query-input"]');
+    if (!input) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '查询合成配件');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`;
+  await waitFor(setSearch, 'enter a distinct synthetic accessory query');
+  writeFileSync(stateFile(dir), 'populated');
+  holdNextIdentity();
+  try {
+    await waitFor(activate('AI 选型推荐'), 'submit accessory task on B before rule lookup');
+    await expectTaskEngine('audit-b', '正在核对账号与配件目标');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'accessory preflight is pending');
+    await switchEngine('audit-a');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => callRows().some(row => row.id === 'audit-b' && row.kind.startsWith('parts-')), 'accessory command actually used B');
+  await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'accessory task completely settles');
+  assert.equal(callRows().some(row => row.id === 'audit-a' && row.kind.startsWith('parts-')), false);
+
+  await waitFor(activate('巡检'), 'open patrol with selected default A');
+  await expectEngine('audit-a');
+  await webContents.executeJavaScript(`(async () => {
+    await window.workbenchAPI.savePatrolPolicy('repo:1011', { enabled: false });
+    await window.workbenchAPI.savePatrolPolicy('repo:1010', { preferredProviderId: 'audit-b' });
+  })()`);
+  holdNextIdentity();
+  try {
+    await waitFor(activate('AI 生成维护单'), 'submit planning for the contract assigned B');
+    await expectTaskEngine('audit-b', '正在读取巡检批次与核对账号');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'contract preflight is pending');
+    // Release normally before the new contract save: the old task already captured its assignment.
+    const nextContract = webContents.executeJavaScript("window.workbenchAPI.savePatrolPolicy('repo:1010', { preferredProviderId: 'audit-a' })");
+    releaseIdentity();
+    await nextContract;
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => callRows().some(row => row.id === 'audit-b' && row.kind === 'patrol'), 'planning actually reached captured contract engine B');
+  await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'patrol task completely settles');
+  assert.equal(callRows().some(row => row.id === 'audit-a' && row.kind === 'patrol'), false);
+  console.log('BETA_PR04_ENGINE_ADMISSION_AND_POLICY_ORDER_PASSED');
+
   // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
   await waitFor(activate('接入'), 'preview section before late old-account read');
   await waitFor(activate('边界与数据'), 'boundary tab before late old-account read');
@@ -1102,7 +1244,7 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   assert.equal(existsSync(join(dir, '.bridge-session-token')), false, 'bridge session token must never be written to disk');
   await sleep(1500);
   for (const hidden of [alphaRepo, betaRepo, secondaryRepo, scopedMetaRow.note, legacyNoteMarker, unselectedLegacyMarker])
-    assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(hidden)})`), false);
+    assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(hidden)})`), false, `desktop state must not expose old synthetic material after account stop: ${hidden}`);
   assert.equal(readFileSync(legacyNoteFile(dir), 'utf8'), legacyNoteContents);
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);

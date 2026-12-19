@@ -70,7 +70,6 @@ export const App: React.FC = () => {
   });
 
   const [leftSection, setLeftSection] = useState<LeftSection>('repos');
-  const [gateShowGitHub, setGateShowGitHub] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -141,7 +140,7 @@ export const App: React.FC = () => {
       const actJson = data.activity;
       const inboxJson = data.inbox;
 
-      if (sumJson) setSummary(sumJson);
+      setSummary(sumJson);
       if (reposJson) setRepos(reposJson.items);
       if (starsJson) setStars(starsJson.items);
       if (actJson) { setFeatured(actJson.featured); setEvents(actJson.events); }
@@ -176,6 +175,7 @@ export const App: React.FC = () => {
     } catch {
       if (requestId !== dashboardSeq.current) return;
       const msg = '无法连接本地工作台服务';
+      setSummary(null);
       setDataError(msg);
       setSourceStates(unavailableSources);
       setConnectionNotice({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
@@ -264,9 +264,17 @@ export const App: React.FC = () => {
         if (!accountStopped.current) setRepoMeta(updated);
       } catch (err) {
         if (!accountStopped.current) {
-          const message = err instanceof Error ? err.message : '备注保存失败，原文件未改动';
-          repoMetaPhaseRef.current = 'failed';
-          setRepoMetaPhase('failed'); setRepoMetaError(message);
+          const rawMessage = err instanceof Error ? err.message : '备注保存失败，原文件未改动';
+          const code = (err as { code?: string } | null)?.code;
+          const marker = 'CONFIG_READ_FAILED|';
+          const markerIndex = rawMessage.indexOf(marker);
+          const configReadFailed = code === 'CONFIG_READ_FAILED' || markerIndex >= 0;
+          const message = markerIndex >= 0 ? rawMessage.slice(markerIndex + marker.length) : rawMessage;
+          if (configReadFailed) {
+            repoMetaPhaseRef.current = 'failed';
+            setRepoMetaPhase('failed');
+          }
+          setRepoMetaError(message);
           showToast(message, 'error');
         }
         throw err;
@@ -334,15 +342,12 @@ export const App: React.FC = () => {
     }
   };
 
-  const useWideRightCanvas =
-    wbState.mode === 'split' && leftSection === 'gate' && !gateShowGitHub && !appearanceOpen;
-
   useEffect(() => {
-    window.workbenchAPI.setRightHost(useWideRightCanvas ? 'panel' : 'github');
-  }, [useWideRightCanvas]);
+    window.workbenchAPI.setRightHost('github');
+  }, []);
 
   const bodyStyle: React.CSSProperties =
-    wbState.mode === 'overview' || useWideRightCanvas
+    wbState.mode === 'overview'
       ? { right: 0 }
       : wbState.mode === 'split'
         ? { width: `${wbState.splitWidth}px` }
@@ -356,7 +361,6 @@ export const App: React.FC = () => {
   }, [effectiveColorMode]);
 
   const activeTheme = ASTRYX_THEMES[wbState.themeSlug]?.theme || ASTRYX_THEMES.neutral.theme;
-  const hasActiveModel = Boolean(modelConfig?.providers?.length);
 
   const uiPrefs: UiPrefs = {
     themeSlug: wbState.themeSlug,
@@ -403,7 +407,7 @@ export const App: React.FC = () => {
         <Banner status="error" title={connectionNotice.title} description={connectionNotice.message} />
       </div>
     );
-    if (leftSection === 'models' || leftSection === 'gate') return (
+    if (leftSection === 'models') return (
       <div className="wb-pane wb-beta-policy" data-testid="beta-policy-readonly">
         <Banner status="info" title="只读 Beta" description="左侧只读工作台同步 CLI 账号个人名下的仓库，不含组织协作库。GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭。右侧 GitHub 官方网页独立登录，手动网页操作由你本人完成，不是工作台代写。" />
         {modelConfig?.readError && <Banner status="error" title="模型配置读取失败，原文件未改动" description={modelConfig.readError} />}
@@ -423,7 +427,6 @@ export const App: React.FC = () => {
       return (
         <PatrolPane
           autoPatrolHours={modelConfig?.autoPatrolHours ?? 0}
-          hasActiveModel={false}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           onNotify={showToast}
@@ -434,7 +437,6 @@ export const App: React.FC = () => {
       return (
         <PartsHunterPane
           repos={repos}
-          hasActiveModel={false}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onNotify={showToast}
         />
@@ -532,10 +534,7 @@ export const App: React.FC = () => {
             </div>
           ) : (
             <div className="wb-section-shell">
-              {renderSectionNav(
-                '',
-                useWideRightCanvas ? { width: `${wbState.splitWidth}px` } : undefined,
-              )}
+              {renderSectionNav('')}
               <div className="wb-section-body">{renderActiveSection()}</div>
             </div>
           )}
@@ -558,7 +557,7 @@ export const App: React.FC = () => {
 
         <div
           ref={splitterRef}
-          className={`wb-splitter${wbState.mode !== 'split' || useWideRightCanvas ? ' is-hidden' : ''}${isDragging ? ' is-dragging' : ''}`}
+          className={`wb-splitter${wbState.mode !== 'split' ? ' is-hidden' : ''}${isDragging ? ' is-dragging' : ''}`}
           style={{ left: `${wbState.splitWidth}px` }}
           title="拖动调整分屏宽度"
           onPointerDown={handleSplitterDown}

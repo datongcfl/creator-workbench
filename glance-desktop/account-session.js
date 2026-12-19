@@ -6,13 +6,15 @@ function canonicalId(value) {
 function createAccountSession(readIdentity, onStop) {
   let pinned = null;
   let stopped = false;
-  let initialCheck = null;
+  let inflightVerify = null;
+  let clock = 0;
+  const tick = () => { clock += 1; return clock; };
   function assertActive() { if (stopped) throw new GhReadError('GH_ACCOUNT_CHANGED'); }
   function stop() {
     if (!stopped) { stopped = true; onStop?.(); }
     assertActive();
   }
-  async function verify() {
+  async function runVerify() {
     assertActive();
     let info;
     try { info = await readIdentity(); }
@@ -29,11 +31,20 @@ function createAccountSession(readIdentity, onStop) {
     pinned ||= Object.freeze({ id, login });
     return pinned;
   }
+  function verify({ since = 0 } = {}) {
+    assertActive();
+    if (inflightVerify && inflightVerify.startedAt >= since) return inflightVerify.promise;
+    const startedAt = tick();
+    const promise = runVerify().finally(() => {
+      if (inflightVerify?.promise === promise) inflightVerify = null;
+    });
+    inflightVerify = { promise, startedAt };
+    return promise;
+  }
   function initial() {
     assertActive();
     if (pinned) return Promise.resolve(pinned);
-    if (!initialCheck) initialCheck = verify().finally(() => { initialCheck = null; });
-    return initialCheck;
+    return verify();
   }
   async function read(work) {
     // Once pinned, don't reuse an earlier check for the post-request check.
@@ -41,7 +52,8 @@ function createAccountSession(readIdentity, onStop) {
     let result;
     let failure;
     try { result = await work(identity); } catch (err) { failure = err; }
-    await verify();
+    const completedAt = tick();
+    await verify({ since: completedAt });
     if (failure) throw failure;
     return result;
   }

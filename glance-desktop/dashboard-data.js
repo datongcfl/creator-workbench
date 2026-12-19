@@ -38,7 +38,9 @@ const valid = {
   patrol: (v) => text(v.checkedAt) && Number.isFinite(Date.parse(v.checkedAt)) && count(v.totalRepos) &&
     count(v.openPrs) && count(v.openIssues) && count(v.urgentCount) && list(v.findings, (f) => record(f) && text(f.id) && text(f.title)) &&
     (!('returnedFindingsCount' in v) || (count(v.returnedFindingsCount) && v.returnedFindingsCount === v.findings.length)) &&
-    (!('totalFindingsCount' in v) || (count(v.totalFindingsCount) && v.totalFindingsCount >= v.findings.length && (v.totalFindingsCount === v.findings.length || v.truncated === true))),
+    (!('totalFindingsCount' in v) || (count(v.totalFindingsCount) && v.totalFindingsCount >= v.findings.length && (v.totalFindingsCount === v.findings.length || v.truncated === true))) &&
+    (!('sourceTruncated' in v) || typeof v.sourceTruncated === 'boolean') &&
+    (!('findingsTruncated' in v) || typeof v.findingsTruncated === 'boolean'),
 };
 const validMeta = (v) => ['stale', 'partial', 'truncated'].every((k) => !(k in v) || typeof v[k] === 'boolean') &&
   (!('fetchedAt' in v) || v.fetchedAt === null || (str(v.fetchedAt) && Number.isFinite(Date.parse(v.fetchedAt))));

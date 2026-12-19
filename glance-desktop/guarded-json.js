@@ -13,6 +13,20 @@ class StorageReadError extends Error {
   }
 }
 const isRecord = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+function waitSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function renameWithRetry(from, to, { retries = 3, rename = fs.renameSync, wait = waitSync } = {}) {
+  for (let i = 0; ; i += 1) {
+    try {
+      rename(from, to);
+      return;
+    } catch (err) {
+      if (i >= retries || !['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) throw err;
+      wait(25 * (i + 1));
+    }
+  }
+}
 function readJson(file, fallback, validate = isRecord) {
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); }
@@ -45,12 +59,18 @@ function writeJson(file, value, validate = isRecord, { preserveBackup = false } 
       fs.copyFileSync(file, backup, preserveBackup ? fs.constants.COPYFILE_EXCL : 0);
       newBackup = preserveBackup;
     }
-    fs.renameSync(temp, file);
+    renameWithRetry(temp, file);
   } catch (err) {
-    if (newBackup) fs.rmSync(backup, { force: true });
+    if (newBackup) {
+      try { fs.rmSync(backup, { force: true }); } catch { /* Preserve primary error */ }
+    }
     throw err;
   } finally {
-    if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    try {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    } catch {
+      // Avoid masking the primary write error.
+    }
   }
 }
-module.exports = { readJson, writeJson, isRecord, StorageReadError };
+module.exports = { readJson, writeJson, isRecord, StorageReadError, renameWithRetry };

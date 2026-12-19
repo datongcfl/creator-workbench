@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
+import { REPO_STATUS_LABELS } from '../repo-status';
 import type { LegacyRepoClaim, LegacyRepoPreview } from '../types';
 
 const skippedReasons = {
@@ -8,7 +9,6 @@ const skippedReasons = {
   ambiguous: '存在同名或身份歧义',
   conflict: '当前仓库已有本地资料',
 } as const;
-const statusLabels = { active: '开发中', maintaining: '维护中', shipped: '已交付', archived: '已归档' };
 
 export const LegacyRepoRecovery: React.FC<{
   onConfirm: (revision: string, claim: LegacyRepoClaim) => Promise<void>;
@@ -18,29 +18,58 @@ export const LegacyRepoRecovery: React.FC<{
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState('');
   const [auditError, setAuditError] = useState('');
+  const mounted = useRef(true);
+  const requestSeq = useRef(0);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      requestSeq.current++;
+    };
+  }, []);
 
   async function load() {
+    const requestId = ++requestSeq.current;
     setPreview(null); setSelected(null); setResult(''); setBusy(true);
-    try { setPreview(await window.workbenchAPI.previewLegacyRepoMeta()); }
-    catch (error) { setResult(error instanceof Error ? error.message : '无法读取恢复清单，请重试'); }
-    finally { setBusy(false); }
+    try {
+      const next = await window.workbenchAPI.previewLegacyRepoMeta();
+      if (!mounted.current || requestId !== requestSeq.current) return;
+      setPreview(next);
+    } catch (error) {
+      if (!mounted.current || requestId !== requestSeq.current) return;
+      setResult(error instanceof Error ? error.message : '无法读取恢复清单，请重试');
+    } finally {
+      if (mounted.current && requestId === requestSeq.current) setBusy(false);
+    }
   }
 
   async function confirm() {
     if (!preview || !selected || busy) return;
+    const requestId = ++requestSeq.current;
+    const { revision } = preview;
+    const claim = selected;
     setBusy(true); setPreview(null); setSelected(null); setResult('');
     try {
-      await onConfirm(preview.revision, selected);
+      await onConfirm(revision, claim);
+      if (!mounted.current || requestId !== requestSeq.current) return;
       setResult('已恢复一条本地备注。旧文件未改动。');
     } catch (error) {
+      if (!mounted.current || requestId !== requestSeq.current) return;
       setResult(error instanceof Error ? error.message : '未恢复旧备注，请重新预览');
-    } finally { setBusy(false); }
+    } finally {
+      if (mounted.current && requestId === requestSeq.current) setBusy(false);
+    }
   }
 
   async function openDataFolder() {
     setAuditError('');
-    try { if (await window.workbenchAPI.showLocalDataFolder()) setAuditError('无法打开本地数据目录，请按说明手动查找。'); }
-    catch { setAuditError('无法打开本地数据目录，请按说明手动查找。'); }
+    try {
+      const failed = await window.workbenchAPI.showLocalDataFolder();
+      if (mounted.current && failed) setAuditError('无法打开本地数据目录，请按说明手动查找。');
+    } catch {
+      if (mounted.current) setAuditError('无法打开本地数据目录，请按说明手动查找。');
+    }
   }
 
   return (
@@ -59,7 +88,7 @@ export const LegacyRepoRecovery: React.FC<{
                 <p><strong>{preview.owner}/{repoName}</strong>（旧短名：{legacyKey.slice(5)}，仓库 ID：{repoKey.slice(5)}）</p>
                 {fields.note && <p style={{ whiteSpace: 'pre-wrap' }}>备注：{fields.note}</p>}
                 {fields.localPath && <p>目录：{fields.localPath}</p>}
-                {fields.status && <p>状态：{statusLabels[fields.status]}</p>}
+                {fields.status && <p>状态：{REPO_STATUS_LABELS[fields.status]}</p>}
                 {fields.pinned && <p>置顶：是</p>}
                 <Button size="sm" aria-pressed={selected?.legacyKey === legacyKey}
                   label={`选择恢复 ${repoName}`}

@@ -52,6 +52,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   const [reviewError, setReviewError] = useState<string | null>(null);
   const reviewRequest = useRef(0);
   const inboxRequest = useRef(0);
+  const auditRequest = useRef(0);
 
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -84,12 +85,15 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   }, []);
 
   const loadAuditLog = useCallback(async () => {
+    const requestId = ++auditRequest.current;
     try {
       const res = await window.workbenchAPI.getAuditLog({ limit: 20 });
+      if (requestId !== auditRequest.current) return;
       setAuditItems(res.items || []);
       setAuditError(res.readError || null);
       setAuditNotice(res.notice || '仅显示当前账号绑定的本地记录；不是防篡改日志。');
     } catch (err) {
+      if (requestId !== auditRequest.current) return;
       setAuditError(err instanceof Error ? err.message : '审计日志读取失败');
     }
   }, []);
@@ -127,7 +131,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   useEffect(() => {
     loadInbox();
     loadAuditLog();
-    return () => { inboxRequest.current++; reviewRequest.current++; };
+    return () => { inboxRequest.current++; reviewRequest.current++; auditRequest.current++; };
   }, [loadAuditLog, loadInbox]);
 
   useEffect(() => {
@@ -227,7 +231,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         setReview(null);
       }
       await loadInbox();
+      await loadAuditLog();
     } catch (err) {
+      await loadAuditLog();
       onNotify(err instanceof Error ? err.message : '发送回复失败', 'error');
     } finally {
       setSubmitting(false);

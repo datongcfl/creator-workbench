@@ -1,35 +1,5 @@
-const { spawn, execFileSync } = require('child_process');
-
-function killProcessTree(child) {
-  if (!child) return;
-  try {
-    child.stdin?.destroy();
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-  } catch {
-    // Ignore stream destroy error
-  }
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 3000,
-      });
-    }
-  } catch {
-    // Ignore taskkill error
-  }
-  try {
-    child.kill('SIGKILL');
-  } catch {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Ignore kill error
-    }
-  }
-}
+const { spawn } = require('child_process');
+const { killProcessTree, findExecutable, resolveSafeCommand } = require('./process-utils');
 
 const KNOWN_MCP_COMMANDS = [
   {
@@ -68,21 +38,6 @@ const KNOWN_MCP_COMMANDS = [
     desc: '网页抓取、全站爬取与 Markdown 提取',
   },
 ];
-
-function findExecutable(cmd) {
-  const probe = process.platform === 'win32' ? 'where.exe' : 'which';
-  try {
-    const out = execFileSync(probe, [cmd], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 2500,
-    });
-    const first = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-    return first || null;
-  } catch {
-    return null;
-  }
-}
 
 function detectLocalMcpCandidates() {
   const found = [];
@@ -154,17 +109,18 @@ function runMcpSession(serverConfig, actionFn, timeoutMs = 12000) {
       return;
     }
 
-    const useShell = process.platform === 'win32';
-    const spawnCmd =
-      useShell && /\s/.test(command) && !command.startsWith('"') ? `"${command}"` : command;
-    const finalArgs = useShell
-      ? args.map((a) => (/\s/.test(a) && !a.startsWith('"') ? `"${a}"` : a))
-      : args;
+    let launch;
+    try {
+      launch = resolveSafeCommand(command, args);
+    } catch (err) {
+      reject(err);
+      return;
+    }
 
-    const child = spawn(spawnCmd, finalArgs, {
-      env: { ...process.env, ...extraEnv },
+    const child = spawn(launch.command, launch.args, {
+      env: { ...process.env, ...extraEnv, ...launch.env },
       windowsHide: true,
-      shell: useShell,
+      shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 

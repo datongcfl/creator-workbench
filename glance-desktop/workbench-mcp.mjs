@@ -4,10 +4,14 @@ if (!require('./beta-policy.js').allowMcp) {
   process.stderr.write('只读 Beta 首发未启用 MCP；未读取本地工作台数据。\n');
   process.exit(1);
 }
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import readline from 'node:readline';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const readline = require('node:readline');
+const { readAccountRepoMeta, saveAccountRepoMeta } = require('./account-repo-meta.js');
+const { readJson } = require('./guarded-json.js');
+const { AuditLog } = require('./audit-log.js');
 
 const BRIDGE_BASE = process.env.WORKBENCH_BRIDGE_URL || 'http://127.0.0.1:4782';
 
@@ -26,53 +30,10 @@ function resolveUserDataDir() {
 }
 
 const USER_DATA_DIR = resolveUserDataDir();
-const REPO_META_PATH = path.join(USER_DATA_DIR, 'repo-meta.json');
 const GATE_HISTORY_PATH = path.join(USER_DATA_DIR, 'gate-history.json');
-const AUDIT_LOG_PATH = path.join(USER_DATA_DIR, 'github-audit-log.jsonl');
 
 function readGateHistory() {
-  try {
-    const raw = fs.readFileSync(GATE_HISTORY_PATH, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function readAuditLog(limit = 20, repoFilter = '') {
-  try {
-    const raw = fs.readFileSync(AUDIT_LOG_PATH, 'utf8');
-    const rows = raw
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
-    const cleanRepo = String(repoFilter || '').trim().toLowerCase();
-    const filtered = cleanRepo
-      ? rows.filter((r) => String(r.repo || '').toLowerCase() === cleanRepo)
-      : rows;
-    return { count: filtered.length, items: filtered.slice(-limit).reverse() };
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return { count: 0, items: [] };
-    }
-    return { count: 0, items: [], readError: err?.message || '审计日志读取失败' };
-  }
-}
-
-function readRepoMeta() {
-  try {
-    const raw = fs.readFileSync(REPO_META_PATH, 'utf8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeRepoMeta(map) {
-  fs.mkdirSync(USER_DATA_DIR, { recursive: true });
-  fs.writeFileSync(REPO_META_PATH, JSON.stringify(map, null, 2), 'utf8');
+  return readJson(GATE_HISTORY_PATH, [], (value) => Array.isArray(value));
 }
 
 function readBridgeSessionToken() {
@@ -107,6 +68,17 @@ async function bridgeJson(pathname, method = 'GET', body = undefined) {
     throw new Error(json?.error || `Workbench bridge returned HTTP ${res.status}`);
   }
   return json;
+}
+
+async function currentAccountId() {
+  const who = await bridgeJson('/api/whoami');
+  const id = typeof who?.accountId === 'string'
+    ? who.accountId
+    : Number.isSafeInteger(who?.accountId) && who.accountId > 0
+      ? String(who.accountId)
+      : '';
+  if (!/^[1-9][0-9]*$/.test(id)) throw new Error('无法确认当前绑定的 GitHub 账号 ID');
+  return id;
 }
 
 const TOOLS = [
@@ -149,7 +121,7 @@ const TOOLS = [
   },
   {
     name: 'workbench_save_repo_note',
-    description: 'Save a note, status, or local folder path for a repository in Creator Workbench.',
+    description: 'Save a note, status, or pinned flag for a repository in Creator Workbench.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -174,7 +146,7 @@ const TOOLS = [
   },
   {
     name: 'workbench_get_audit_log',
-    description: 'Read reconcilable GitHub write audit records (PR merges, issue closes, rejections, created issues) from Creator Workbench.',
+    description: 'Read reconcilable GitHub write audit records for the currently bound account from Creator Workbench.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -196,18 +168,24 @@ async function executeTool(name, args = {}) {
 
   if (name === 'workbench_list_repos') {
     const scope = ['all', 'public', 'private'].includes(args.scope) ? args.scope : 'all';
-    const data = await bridgeJson(`/api/repos?scope=${scope}`);
-    const meta = readRepoMeta();
+    const [data, accountId] = await Promise.all([
+      bridgeJson(`/api/repos?scope=${scope}`),
+      currentAccountId(),
+    ]);
+    const meta = readAccountRepoMeta(USER_DATA_DIR, accountId);
     const q = String(args.query || '').trim().toLowerCase();
     const merged = (data.items || [])
-      .map((r) => ({ ...r, localMeta: meta[`repo:${r.name}`] || null }))
+      .map((r) => ({
+        ...r,
+        localMeta: r && r.id ? meta[`repo:${r.id}`] || null : null,
+      }))
       .filter((r) => {
         if (!q) return true;
         const note = r.localMeta?.note || '';
         return (
-          r.name.toLowerCase().includes(q) ||
-          r.description.toLowerCase().includes(q) ||
-          r.language.toLowerCase().includes(q) ||
+          String(r.name || '').toLowerCase().includes(q) ||
+          String(r.description || '').toLowerCase().includes(q) ||
+          String(r.language || '').toLowerCase().includes(q) ||
           note.toLowerCase().includes(q)
         );
       });
@@ -229,17 +207,26 @@ async function executeTool(name, args = {}) {
   if (name === 'workbench_save_repo_note') {
     const repo = String(args.repo || '').trim();
     if (!repo) throw new Error('repo is required');
-    const key = `repo:${repo}`;
-    const map = readRepoMeta();
-    const prev = map[key] || {};
-    map[key] = {
-      ...prev,
-      ...(args.note !== undefined ? { note: String(args.note) } : {}),
-      ...(args.status !== undefined ? { status: args.status } : {}),
-      ...(args.pinned !== undefined ? { pinned: Boolean(args.pinned) } : {}),
-    };
-    writeRepoMeta(map);
-    return { ok: true, repo, localMeta: map[key] };
+    const [accountId, data] = await Promise.all([
+      currentAccountId(),
+      bridgeJson('/api/repos?scope=all'),
+    ]);
+    const matches = (data.items || []).filter((r) => r && r.name === repo);
+    if (matches.length !== 1) throw new Error('未找到唯一匹配的仓库，未保存本地备注');
+    const repoId = String(matches[0].id || '');
+    if (!/^[1-9][0-9]*$/.test(repoId)) throw new Error('仓库缺少稳定 ID，未保存本地备注');
+    const repoKey = `repo:${repoId}`;
+    const patch = {};
+    if (args.note !== undefined) patch.note = String(args.note);
+    if (args.status !== undefined) {
+      if (!['active', 'maintaining', 'shipped', 'archived'].includes(args.status)) {
+        throw new Error('无效的仓库状态');
+      }
+      patch.status = args.status;
+    }
+    if (args.pinned !== undefined) patch.pinned = Boolean(args.pinned);
+    const updated = saveAccountRepoMeta(USER_DATA_DIR, accountId, repoKey, patch);
+    return { ok: true, repo, repoKey, localMeta: updated[repoKey] || null };
   }
 
   if (name === 'workbench_get_gate_history') {
@@ -253,7 +240,10 @@ async function executeTool(name, args = {}) {
 
   if (name === 'workbench_get_audit_log') {
     const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
-    return readAuditLog(limit, args.repo || '');
+    const accountId = await currentAccountId();
+    const result = new AuditLog(path.join(USER_DATA_DIR, 'audit-accounts', accountId))
+      .read(limit, args.repo || '');
+    return { count: result.totalCount, items: result.items, readError: result.readError };
   }
 
   throw new Error(`Unknown tool: ${name}`);

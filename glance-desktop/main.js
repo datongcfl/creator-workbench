@@ -1,8 +1,8 @@
-const { app, BrowserWindow, Menu, WebContentsView, dialog, ipcMain, nativeTheme, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, shell, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
 const { DualGateEngine } = require('./dual-gate-engine');
 const { AuditLog } = require('./audit-log');
@@ -17,8 +17,17 @@ const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
 const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
-const { launchVSCode } = require('./local-launch');
+const { launchVSCode, isSafeLocalDirectory } = require('./local-launch');
+const { isGitHubUrl, isOAuthPopupUrl, isSafeExternalUrl, resolveNavigationAction } = require('./url-policy');
 const { readBetaSettings, saveBetaSettings } = require('./beta-settings');
+const { createDebouncedTask } = require('./debounced-task');
+const { createPatrolScheduler } = require('./patrol-scheduler');
+const {
+  VALID_THEMES,
+  isDarkOnlyTheme,
+  resolveEffectiveColorMode,
+  normalizeLightModeTheme,
+} = require('./theme-registry');
 
 const BRIDGE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 const GLANCE_DIR = path.resolve(__dirname, '..', 'glance-github');
@@ -33,30 +42,15 @@ let githubHome = 'https://github.com';
 const TOP_BAR_HEIGHT = 48;
 const SPLITTER_WIDTH = 6;
 
-const GITHUB_HOSTS = new Set([
-  'github.com',
-  'gist.github.com',
-  'github.dev',
-  'raw.githubusercontent.com',
-  'codeload.github.com',
-]);
-
-const OAUTH_POPUP_HOSTS = new Set([
-  'accounts.google.com',
-  'appleid.apple.com',
-]);
-
 const spawnedChildren = [];
 let mainWindow = null;
 let githubView = null;
 let agentEngine = null;
 let dualGateEngine = null;
-let auditLog = null;
 let writeGateway = null;
-let patrolTimer = null;
+let patrolScheduler = null;
 let backgroundError = null;
 
-const VALID_THEMES = ['neutral', 'stone', 'chocolate', 'gothic', 'matcha'];
 const VALID_FONTS = ['sans', 'wenkai', 'serif', 'mono'];
 const VALID_SCALES = ['sm', 'md', 'lg'];
 const VALID_LAYOUTS = ['card', 'compact'];
@@ -75,14 +69,6 @@ const DEFAULT_UI_PREFS = {
   sortBy: 'updated',
   overviewCols: 3,
 };
-
-const THEME_MENU_ITEMS = [
-  { slug: 'neutral', label: '极简灰 · Neutral' },
-  { slug: 'stone', label: '暖石板 · Stone' },
-  { slug: 'chocolate', label: '暖可可 · Chocolate' },
-  { slug: 'gothic', label: '深蓝灰 · Gothic（纯暗色）' },
-  { slug: 'matcha', label: '森系抹茶 · Matcha' },
-];
 
 let prefsReadError = null;
 let quitting = false;
@@ -104,7 +90,6 @@ if (betaSmokeDir) {
 let isSmokeMode = false;
 let githubLoading = false;
 let rightHost = 'github';
-const rendererConsoleErrors = [];
 
 function getPrefsPath() {
   return path.join(app.getPath('userData'), 'workbench-prefs.json');
@@ -158,13 +143,15 @@ function savePrefs() {
   try {
     withUserPrefs(getPrefsPath(), prefs);
     prefsReadError = null;
-  } catch (err) {
-    prefsReadError = err.message;
+  } catch {
+    prefsReadError = '界面设置保存失败，原文件未改动；请检查本地数据目录权限或磁盘空间。';
   }
 }
 
+const savePrefsSoon = createDebouncedTask(savePrefs, 250);
+
 function getEffectiveColorMode() {
-  return prefs.themeSlug === 'gothic' ? 'dark' : prefs.colorMode;
+  return resolveEffectiveColorMode(prefs.themeSlug, prefs.colorMode);
 }
 
 function applyColorMode() {
@@ -188,12 +175,20 @@ async function ensureBridgeService() {
   if (!fs.existsSync(bridgeScript) || !fs.existsSync(RENDERER_INDEX)) {
     throw new Error('工作台文件不完整。请重新解压完整的 Beta 包；从源码运行时请先按 README 安装依赖并构建前端。');
   }
-  const child = spawn(process.execPath.endsWith('node.exe') ? process.execPath : 'node', [bridgeScript, ...(betaSmokeDir ? ['--beta-smoke'] : [])], {
+  const child = spawn(/node(\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : 'node', [bridgeScript, ...(betaSmokeDir ? ['--beta-smoke'] : [])], {
     cwd: GLANCE_DIR,
     env: { ...process.env, WORKBENCH_USER_DATA: app.getPath('userData'), WORKBENCH_SESSION_TOKEN: BRIDGE_SESSION_TOKEN },
     windowsHide: true,
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
+  let bridgeStderrTail = '';
+  const onBridgeStderr = (chunk) => {
+    bridgeStderrTail = (bridgeStderrTail + String(chunk)).slice(-1024);
+  };
+  if (child.stderr) {
+    child.stderr.on('data', onBridgeStderr);
+    child.stderr.on('error', () => {});
+  }
   spawnedChildren.push(child);
   child.on('error', () => {}); // Startup listener reports errors; absorb late errors during cleanup.
   let bridgeReady = false;
@@ -203,8 +198,17 @@ async function ensureBridgeService() {
     if (bridgeReady) stopForAccountChange();
     else stopQueued = true;
   });
-  await waitForBridgeReady(child, BRIDGE_SESSION_TOKEN);
+  try {
+    await waitForBridgeReady(child, BRIDGE_SESSION_TOKEN);
+  } catch (err) {
+    if (bridgeStderrTail && err && typeof err === 'object') err.bridgeStderrTail = bridgeStderrTail;
+    throw err;
+  }
   bridgeReady = true;
+  if (child.stderr) {
+    child.stderr.removeListener('data', onBridgeStderr);
+    child.stderr.resume();
+  }
   if (stopQueued) stopForAccountChange();
   child.once('exit', () => {
     if (!quitting) {
@@ -233,7 +237,8 @@ function stopForAccountChange() {
   legacyRecoveryPreview = null;
   currentOwner = '';
   githubHome = 'https://github.com';
-  if (patrolTimer) clearInterval(patrolTimer);
+  writeGateway = null;
+  patrolScheduler?.stop();
   pushState();
 }
 function stoppedReply() {
@@ -275,28 +280,6 @@ async function readLegacyRecoveryInputs() {
   const dir = app.getPath('userData');
   return { dir, accountId, owner: scope.owner, repos: scope.items, legacy: readLegacyRepoMeta(dir),
     current: readAccountRepoMeta(dir, accountId) };
-}
-
-function isGitHubUrl(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-    return GITHUB_HOSTS.has(u.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function isOAuthPopupUrl(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    const host = u.hostname.toLowerCase();
-    if (OAUTH_POPUP_HOSTS.has(host)) return true;
-    if (host === 'github.com' && u.pathname.startsWith('/login/oauth')) return true;
-    return false;
-  } catch {
-    return false;
-  }
 }
 
 function clampSplitWidth(requested, contentWidth) {
@@ -448,9 +431,11 @@ function createWindow() {
     },
   });
 
-  mainWindow.webContents.on('console-message', (_ev, level, message) => {
-    if (level >= 3) rendererConsoleErrors.push(message);
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event) => {
+    event.preventDefault();
   });
+  mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
 
   if (betaSmokeDir) mainWindow.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
   mainWindow.loadFile(RENDERER_INDEX);
@@ -465,6 +450,18 @@ function createWindow() {
   if (betaSmokeDir) githubView.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
   githubView.setBackgroundColor('#0d1117');
 
+  const guardGithubNav = (event, url, _isInPlace, isMainFrame = true) => {
+    const action = resolveNavigationAction(url, isMainFrame);
+    if (!action.preventDefault) return;
+    event.preventDefault();
+    if (action.openExternal) void shell.openExternal(url).catch(() => {});
+  };
+  githubView.webContents.on('will-navigate', guardGithubNav);
+  githubView.webContents.on('will-redirect', guardGithubNav);
+  githubView.webContents.session.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(permission === 'clipboard-sanitized-write');
+  });
+
   const rawUa = githubView.webContents.getUserAgent();
   const cleanUa = rawUa
     .replace(/\sElectron\/[^\s]+/g, '')
@@ -473,13 +470,22 @@ function createWindow() {
 
   githubView.webContents.setWindowOpenHandler(({ url }) => {
     if (isOAuthPopupUrl(url)) {
-      return { action: 'allow' };
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          webPreferences: {
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+          },
+        },
+      };
     }
     if (isGitHubUrl(url)) {
       githubView.webContents.loadURL(url);
       return { action: 'deny' };
     }
-    shell.openExternal(url);
+    if (isSafeExternalUrl(url)) void shell.openExternal(url).catch(() => {});
     return { action: 'deny' };
   });
 
@@ -552,7 +558,7 @@ function registerIpc() {
     if (typeof width !== 'number' || !Number.isFinite(width) || !mainWindow) return;
     const [w] = mainWindow.getContentSize();
     prefs.splitWidth = clampSplitWidth(width, w);
-    savePrefs();
+    savePrefsSoon.schedule();
     layoutViews();
     pushState();
   });
@@ -568,8 +574,8 @@ function registerIpc() {
   on('workbench:set-color-mode', (_ev, mode) => {
     if (!['dark', 'light'].includes(mode)) return;
     prefs.colorMode = mode;
-    if (mode === 'light' && prefs.themeSlug === 'gothic') {
-      prefs.themeSlug = 'neutral';
+    if (mode === 'light') {
+      prefs.themeSlug = normalizeLightModeTheme(prefs.themeSlug);
     }
     savePrefs();
     applyColorMode();
@@ -580,8 +586,8 @@ function registerIpc() {
     if (!patch || typeof patch !== 'object') return;
     if (VALID_THEMES.includes(patch.themeSlug)) prefs.themeSlug = patch.themeSlug;
     if (['dark', 'light'].includes(patch.colorMode)) prefs.colorMode = patch.colorMode;
-    if (prefs.colorMode === 'light' && prefs.themeSlug === 'gothic') {
-      if (patch.colorMode === 'light') prefs.themeSlug = 'neutral';
+    if (patch.colorMode === 'light' && isDarkOnlyTheme(prefs.themeSlug)) {
+      prefs.themeSlug = normalizeLightModeTheme(prefs.themeSlug);
     }
     if (VALID_FONTS.includes(patch.fontPreset)) prefs.fontPreset = patch.fontPreset;
     if (VALID_SCALES.includes(patch.fontScale)) prefs.fontScale = patch.fontScale;
@@ -600,50 +606,6 @@ function registerIpc() {
     savePrefs();
     applyColorMode();
     pushState();
-  });
-
-  on('workbench:open-theme-menu', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const effective = getEffectiveColorMode();
-    const template = [
-      ...THEME_MENU_ITEMS.map((item) => ({
-        label: item.label,
-        type: 'radio',
-        checked: prefs.themeSlug === item.slug,
-        click: () => {
-          prefs.themeSlug = item.slug;
-          savePrefs();
-          applyColorMode();
-          pushState();
-        },
-      })),
-      { type: 'separator' },
-      {
-        label: '暗色模式',
-        type: 'radio',
-        checked: effective === 'dark',
-        click: () => {
-          prefs.colorMode = 'dark';
-          savePrefs();
-          applyColorMode();
-          pushState();
-        },
-      },
-      {
-        label: '浅色模式',
-        type: 'radio',
-        checked: effective === 'light',
-        click: () => {
-          prefs.colorMode = 'light';
-          if (prefs.themeSlug === 'gothic') prefs.themeSlug = 'neutral';
-          savePrefs();
-          applyColorMode();
-          pushState();
-        },
-      },
-    ];
-    const menu = Menu.buildFromTemplate(template);
-    menu.popup({ window: mainWindow });
   });
 
   on('workbench:nav-back', () => {
@@ -673,7 +635,7 @@ function registerIpc() {
   on('workbench:open-external', () => {
     if (githubView && !githubView.webContents.isDestroyed()) {
       const current = githubView.webContents.getURL() || githubHome;
-      shell.openExternal(current);
+      if (isSafeExternalUrl(current)) void shell.openExternal(current).catch(() => {});
     }
   });
 
@@ -693,7 +655,12 @@ function registerIpc() {
     if (repoMetaReadyAccountId !== accountId) throw new Error('仓库备注尚未成功加载，暂不能保存');
     try { return saveAccountRepoMeta(app.getPath('userData'), accountId, repoKey, patch); }
     catch (err) {
-      if (err.code === 'CONFIG_READ_FAILED') repoMetaReadyAccountId = null;
+      if (err.code === 'CONFIG_READ_FAILED') {
+        repoMetaReadyAccountId = null;
+        const wrapped = new Error(`CONFIG_READ_FAILED|${err.message}`);
+        wrapped.code = err.code;
+        throw wrapped;
+      }
       throw err;
     }
   });
@@ -729,7 +696,7 @@ function registerIpc() {
 
   handle('workbench:open-folder', async (_ev, folderPath) => {
     await checkedAccountId();
-    if (typeof folderPath !== 'string' || !folderPath) return 'Invalid path';
+    if (!isSafeLocalDirectory(folderPath)) return '仅允许打开已存在的本地目录';
     return shell.openPath(folderPath);
   });
 
@@ -915,8 +882,9 @@ function registerIpc() {
     );
   });
 
-  handle('workbench:run-patrol', async (_ev, deep) => {
-    const patrolData = validateBridgePayload('patrol', await bridgeJson('/api/patrol'));
+  handle('workbench:run-patrol', async (_ev, deep, forceRefresh) => {
+    const patrolPath = forceRefresh ? '/api/patrol?refresh=1' : '/api/patrol';
+    const patrolData = validateBridgePayload('patrol', await bridgeJson(patrolPath));
     return agentEngine.runDeepPatrol(patrolData, Boolean(deep));
   });
 
@@ -962,7 +930,20 @@ function registerIpc() {
 
   const currentBetaConfig = () => {
     const config = agentEngine.getPublicModelConfig();
-    return { ...config, ...readBetaSettings(app.getPath('userData'), config.autoPatrolHours), providers: [], activeId: null };
+    let betaSettings = null;
+    let betaError = null;
+    try {
+      betaSettings = readBetaSettings(app.getPath('userData'), config.autoPatrolHours);
+    } catch (err) {
+      betaError = err?.message || '本地巡检设置读取失败，原文件未改动';
+    }
+    return {
+      ...config,
+      ...(betaSettings || {}),
+      providers: [],
+      activeId: null,
+      readError: [config.readError, betaError].filter(Boolean).join('；') || null,
+    };
   };
   handle('workbench:get-model-config', currentBetaConfig);
 
@@ -1015,24 +996,29 @@ function registerIpc() {
     return bridgeJson(`/api/repo/context?${qs.toString()}`);
   });
 
-  handle('workbench:get-gate-config', () => dualGateEngine.getConfig());
+  const requireDualGate = () => {
+    if (!dualGateEngine) throw new Error('只读 Beta 未启用双门 AI 引擎');
+    return dualGateEngine;
+  };
+
+  handle('workbench:get-gate-config', () => requireDualGate().getConfig());
 
   handle('workbench:run-gate', (_ev, params) =>
-    dualGateEngine.runGate(params, (progress) => {
+    requireDualGate().runGate(params, (progress) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('workbench:gate-progress', progress);
       }
     }),
   );
 
-  handle('workbench:abort-gate', (_ev, runId) => dualGateEngine.abortRun(runId));
+  handle('workbench:abort-gate', (_ev, runId) => requireDualGate().abortRun(runId));
 
   handle('workbench:save-gate-decision', (_ev, { recordId, disputeChoice }) =>
-    dualGateEngine.saveDecision(recordId, disputeChoice),
+    requireDualGate().saveDecision(recordId, disputeChoice),
   );
 
   handle('workbench:delete-gate-history', (_ev, recordId) =>
-    dualGateEngine.deleteHistory(recordId),
+    requireDualGate().deleteHistory(recordId),
   );
 
   handle('workbench:get-audit-log', async (_ev, { limit, repo } = {}) => {
@@ -1042,298 +1028,46 @@ function registerIpc() {
   });
 }
 
-function waitForFinishLoad(wc, timeoutMs = 20000) {
-  return new Promise((resolve, reject) => {
-    if (!wc.isLoading()) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error('Timed out waiting for did-finish-load'));
-    }, timeoutMs);
-    function onDone() {
-      cleanup();
-      resolve();
-    }
-    function cleanup() {
-      clearTimeout(timer);
-      wc.removeListener('did-finish-load', onDone);
-    }
-    wc.on('did-finish-load', onDone);
+function startPatrolScheduler() {
+  patrolScheduler = createPatrolScheduler({
+    intervalMs: 30 * 60 * 1000,
+    isBlocked: () => Boolean(accountStopped || quitting),
+    getEngine: () => agentEngine,
+    readSettings: (hours) => readBetaSettings(app.getPath('userData'), hours),
+    fetchPatrol: () => bridgeJson('/api/patrol'),
+    validatePatrol: (value) => validateBridgePayload('patrol', value),
+    setBackgroundError: (value) => { backgroundError = value; },
+    pushState,
   });
-}
-
-function waitForStopLoading(wc, timeoutMs = 20000) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error('Timed out waiting for did-stop-loading'));
-    }, timeoutMs);
-    function onDone() {
-      if (!wc.isLoading()) {
-        cleanup();
-        resolve();
-      }
-    }
-    function cleanup() {
-      clearTimeout(timer);
-      wc.removeListener('did-stop-loading', onDone);
-    }
-    wc.on('did-stop-loading', onDone);
-  });
-}
-
-function captureDesktopRegion(bounds, outPath) {
-  return new Promise((resolve, reject) => {
-    const psScript = [
-      'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
-      `$b = New-Object System.Drawing.Bitmap(${bounds.width}, ${bounds.height})`,
-      '$g = [System.Drawing.Graphics]::FromImage($b)',
-      `$g.CopyFromScreen(${bounds.x}, ${bounds.y}, 0, 0, $b.Size)`,
-      `$b.Save('${outPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)`,
-      '$g.Dispose()',
-      '$b.Dispose()',
-    ].join('; ');
-    execFile('powershell.exe', ['-NoProfile', '-Command', psScript], (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
-}
-
-async function runSmokeTest(shotDirArg) {
-  const shotDir = shotDirArg || path.resolve(__dirname, '..', 'verify-shots');
-  fs.mkdirSync(shotDir, { recursive: true });
-
-  prefs.mode = 'split';
-  prefs.splitWidth = 460;
-  Object.assign(prefs, DEFAULT_UI_PREFS);
-  applyColorMode();
-  layoutViews();
-  pushState();
-
-  await Promise.all([
-    waitForFinishLoad(mainWindow.webContents),
-    waitForFinishLoad(githubView.webContents),
-  ]);
-
-  // Wait until Astryx repo cards render from bridge API
-  for (let i = 0; i < 40; i++) {
-    const count = await mainWindow.webContents.executeJavaScript(
-      `document.querySelectorAll('.wb-repo-card').length`,
-    );
-    if (count > 0) break;
-    await sleep(250);
-  }
-  await sleep(1500);
-
-  mainWindow.show();
-  mainWindow.focus();
-  await sleep(300);
-
-  const bounds = mainWindow.getBounds();
-  prefs.colorMode = 'light';
-  applyColorMode();
-  pushState();
-  await sleep(600);
-  await captureDesktopRegion(bounds, path.join(shotDir, '00-repos-split-light.png'));
-  prefs.colorMode = 'dark';
-  applyColorMode();
-  pushState();
-  await sleep(300);
-
-  const initialStats = await mainWindow.webContents.executeJavaScript(`
-    (() => ({
-      repoCount: document.querySelectorAll('.wb-repo-card, .wb-compact-row, .wb-flat-item').length,
-      kpis: Array.from(document.querySelectorAll('.wb-kpi-num')).map(el => el.textContent),
-    }))();
-  `);
-
-  // Universal Smoke Test: verify CLI detection, two-way MCP self-probe, and dynamic inbox
-  // 1. Open "接入" tab -> "本机 CLI" sub-tab
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('接入'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(500);
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-models-pane [role="radio"], .wb-models-pane button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('本机 CLI'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(1200);
-  const detectedClis = await mainWindow.webContents.executeJavaScript(
-    `document.querySelectorAll('.wb-cli-candidate').length`,
-  );
-  await captureDesktopRegion(bounds, path.join(shotDir, '01-cli-detected.png'));
-
-  // 2. Switch to "MCP 连接" sub-tab and run self-probe against workbench-mcp.mjs
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-models-pane [role="radio"], .wb-models-pane button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('MCP'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(600);
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const btn = Array.from(document.querySelectorAll('.wb-models-pane button')).find(b => b.textContent && b.textContent.includes('自测 MCP'));
-      if (btn) btn.click();
-    })();
-  `);
-  await sleep(1600);
-  const mcpToolsCount = await mainWindow.webContents.executeJavaScript(
-    `document.querySelectorAll('.wb-mcp-tool-badge').length`,
-  );
-  await captureDesktopRegion(bounds, path.join(shotDir, '02-mcp-panel.png'));
-
-  // 3. Switch to "审片" tab and verify universal dynamic inbox
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('审片'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(800);
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const firstItem = document.querySelector('.wb-inbox-item');
-      if (firstItem) firstItem.click();
-    })();
-  `);
-  await sleep(1800);
-  const inboxStats = await mainWindow.webContents.executeJavaScript(`
-    (() => ({
-      inboxCount: document.querySelectorAll('.wb-inbox-item').length,
-      reviewCardVisible: Boolean(document.querySelector('.wb-review-card')),
-    }))();
-  `);
-  await captureDesktopRegion(bounds, path.join(shotDir, '03-inbox-universal.png'));
-
-  // 4. Switch to "把关" tab in split mode -> toggle post-gate -> capture
-  await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const segs = Array.from(document.querySelectorAll('.wb-section-nav [role="radio"], .wb-section-nav button'));
-      const tab = segs.find(el => el.textContent && el.textContent.includes('把关'));
-      if (tab) tab.click();
-    })();
-  `);
-  await sleep(900);
-  const gatePaneRendered = await mainWindow.webContents.executeJavaScript(
-    `Boolean(document.querySelector('.wb-gate-pane')) && Boolean(document.querySelector('.wb-gate-overview-grid'))`,
-  );
-  const navClippedTabs = await mainWindow.webContents.executeJavaScript(`
-    Array.from(document.querySelectorAll('.wb-section-nav [role="radio"]'))
-      .filter(el => el.scrollWidth > el.clientWidth + 2)
-      .map(el => el.textContent)
-  `);
-  await captureDesktopRegion(bounds, path.join(shotDir, '04-gate-split.png'));
-
-  // 4b. Verify Light mode parity on "把关" tab
-  prefs.colorMode = 'light';
-  applyColorMode();
-  pushState();
-  await sleep(700);
-  await captureDesktopRegion(bounds, path.join(shotDir, '04-gate-split-light.png'));
-  prefs.colorMode = 'dark';
-  applyColorMode();
-  pushState();
-  await sleep(400);
-
-  // 5. Switch to overview mode while on "把关" tab -> verify wide 2-column layout -> capture
-  prefs.mode = 'overview';
-  layoutViews();
-  pushState();
-  await sleep(700);
-  const gateOverviewRendered = await mainWindow.webContents.executeJavaScript(
-    `Boolean(document.querySelector('.wb-gate-overview-grid'))`,
-  );
-  await captureDesktopRegion(bounds, path.join(shotDir, '05-gate-overview.png'));
-
-  const report = {
-    owner: currentOwner,
-    astryxRendered: initialStats.repoCount > 0,
-    repoCount: initialStats.repoCount,
-    detectedClis,
-    mcpToolsCount,
-    inboxCount: inboxStats.inboxCount,
-    reviewCardVisible: inboxStats.reviewCardVisible,
-    gatePaneRendered,
-    gateOverviewRendered,
-    navClippedTabs,
-    githubLoaded: githubView.webContents.getURL().startsWith('https://github.com/'),
-    rendererConsoleErrors: rendererConsoleErrors.length,
-    errors: rendererConsoleErrors,
-  };
-
-  console.log(JSON.stringify(report, null, 2));
-  if (
-    !report.owner ||
-    !report.astryxRendered ||
-    !report.githubLoaded ||
-    report.detectedClis === 0 ||
-    report.mcpToolsCount !== 8 ||
-    !report.gatePaneRendered ||
-    !report.gateOverviewRendered ||
-    report.navClippedTabs.length > 0 ||
-    report.rendererConsoleErrors > 0
-  ) {
-    process.exitCode = 1;
-  }
-}
-
-function startAutoPatrolScheduler() {
-  if (patrolTimer) clearInterval(patrolTimer);
-  patrolTimer = setInterval(async () => {
-    try {
-      if (!agentEngine) return;
-      const cfg = agentEngine.readModelsConfig();
-      const { autoPatrolHours } = readBetaSettings(app.getPath('userData'), cfg.autoPatrolHours);
-      if (!autoPatrolHours) return;
-      const usage = agentEngine.readUsage();
-      const elapsedMs = usage.lastPatrolAt ? Date.now() - new Date(usage.lastPatrolAt).getTime() : Infinity;
-      if (elapsedMs >= autoPatrolHours * 3600 * 1000) {
-        const report = validateBridgePayload('patrol', await bridgeJson('/api/patrol'));
-        if (!report.stale && !report.truncated) {
-          agentEngine.recordPatrolTime();
-          backgroundError = null;
-        } else {
-          backgroundError = '定时巡检只取得部分或历史数据，未更新成功时间；请打开巡检页重试。';
-        }
-        pushState();
-      }
-    } catch {
-      backgroundError = '定时巡检未完成，未更新成功时间；请打开巡检页重试。';
-      pushState();
-    }
-  }, 30 * 60 * 1000);
+  patrolScheduler.start();
+  return patrolScheduler;
 }
 
 app.whenReady().then(async () => {
   if (betaSmokeRequested && !betaSmokeDir) { console.error('BETA_SMOKE_FAILED: fixture directory required'); app.exit(2); return; }
-  const isLegacySmoke = process.argv.includes('--smoke-test');
-  isSmokeMode = isLegacySmoke || Boolean(betaSmokeDir);
+  isSmokeMode = Boolean(betaSmokeDir);
   const userDataDir = app.getPath('userData');
   // The live token stays in process memory; no token file is created.
   try { fs.mkdirSync(userDataDir, { recursive: true }); }
   catch { dialog.showErrorBox('无法打开本地数据目录', '请检查目录权限后重试；原数据未改动。'); app.quit(); return; }
-  agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN);
+  let safeStorageImpl = null;
+  try {
+    const available = typeof safeStorage.isAsyncEncryptionAvailable === 'function'
+      ? await safeStorage.isAsyncEncryptionAvailable()
+      : safeStorage.isEncryptionAvailable();
+    if (available) safeStorageImpl = safeStorage;
+  } catch {
+    safeStorageImpl = null;
+  }
+  agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN, { safeStorage: safeStorageImpl });
   dualGateEngine = beta.allowModels ? new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN) : null;
-  auditLog = new AuditLog(path.join(userDataDir, 'audit-beta-safety'));
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
   try {
     await ensureBridgeService();
   } catch (err) {
+    if (err && err.bridgeStderrTail) console.error('Bridge startup stderr:', err.bridgeStderrTail);
     if (betaSmokeDir) { console.error('BETA_SMOKE_FAILED:', err.message); app.exit(1); }
     else { dialog.showErrorBox('无法启动只读 Beta', err.message); app.quit(); }
     return;
@@ -1341,7 +1075,7 @@ app.whenReady().then(async () => {
   createWindow();
   applyColorMode();
   if (!isSmokeMode) {
-    startAutoPatrolScheduler();
+    startPatrolScheduler();
   }
 
   if (betaSmokeDir) {
@@ -1353,22 +1087,14 @@ app.whenReady().then(async () => {
       console.error('BETA_SMOKE_FAILED:', err.message);
       app.exit(1);
     }
-  } else if (isLegacySmoke) {
-    const shotArg = process.argv.find((a) => a.startsWith('--shot-dir='));
-    const shotDir = shotArg ? shotArg.slice('--shot-dir='.length) : undefined;
-    try {
-      await runSmokeTest(shotDir);
-    } catch (err) {
-      console.error('SMOKE_TEST_FAILED:', err);
-      process.exitCode = 1;
-    } finally {
-      app.quit();
-    }
   }
 });
 
 app.on('before-quit', () => {
   quitting = true;
+  patrolScheduler?.stop();
+  patrolScheduler = null;
+  savePrefsSoon.flush();
   try {
     fs.rmSync(path.join(app.getPath('userData'), '.bridge-session-token'), { force: true });
   } catch {

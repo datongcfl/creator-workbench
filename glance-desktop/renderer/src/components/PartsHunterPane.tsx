@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
@@ -12,7 +12,7 @@ import type { PartCandidate, PartsHuntResult, RepoItem } from '../types';
 
 interface PartsHunterPaneProps {
   repos: RepoItem[];
-  hasActiveModel: boolean;
+  hasActiveModel?: boolean;
   onOpenUrl: (url: string) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
@@ -28,7 +28,7 @@ const QUICK_NEEDS = [
 
 export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   repos,
-  hasActiveModel,
+  hasActiveModel = false,
   onOpenUrl,
   onNotify,
 }) => {
@@ -38,6 +38,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [searchError, setSearchError] = useState<string | null>(null);
   const requestSeq = useRef(0);
   const [result, setResult] = useState<PartsHuntResult | null>(null);
+
+  useEffect(() => () => { requestSeq.current++; }, []);
   const [starringName, setStarringName] = useState<string | null>(null);
 
   const handleHunt = async (customQuery?: string) => {
@@ -120,7 +122,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       >
         <option value="">不限仓库（自由搜 GitHub 开源配件）</option>
         {repos.map((r) => (
-          <option key={r.name} value={r.name}>
+          <option key={r.id} value={r.name}>
             给 {r.name} 找配件（{r.language}）
           </option>
         ))}

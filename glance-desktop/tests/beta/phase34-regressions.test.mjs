@@ -1,0 +1,313 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { resolveSafeCommand, findExecutable, selectExecutableCandidate } from '../../process-utils.js';
+import { AgentEngine } from '../../agent-engine.js';
+import { AuditLog } from '../../audit-log.js';
+import { VALID_THEMES, DARK_ONLY_THEMES, resolveEffectiveColorMode, normalizeLightModeTheme } from '../../theme-registry.js';
+import { createBridge } from '../../../glance-github/github-bridge.mjs';
+
+const read = (name) => fs.readFileSync(new URL('../../' + name, import.meta.url), 'utf8');
+const scratch = (t, prefix = 'wb-phase34-') => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+test('command resolution refuses non-whitelisted batch shims and PowerShell scripts', (t) => {
+  const dir = scratch(t);
+  const evil = path.join(dir, 'evil-tool.cmd');
+  fs.writeFileSync(evil, '@"%~dp0node_modules\\evil\\index.js" %*\r\n');
+  fs.mkdirSync(path.join(dir, 'node_modules', 'evil'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules', 'evil', 'index.js'), '');
+  assert.throws(() => resolveSafeCommand(evil), /白名单/);
+
+  const ps1 = path.join(dir, 'tool.ps1');
+  fs.writeFileSync(ps1, 'Write-Output hi');
+  assert.throws(() => resolveSafeCommand(ps1), /PowerShell/);
+
+  assert.equal(findExecutable('nested\\tool.exe'), null);
+  const direct = resolveSafeCommand(process.execPath, ['--version']);
+  assert.equal(direct.command, process.execPath);
+  assert.deepEqual(direct.args, ['--version']);
+  assert.deepEqual(direct.env, {});
+
+  assert.equal(
+    selectExecutableCandidate(['C:\\npm\\codex', 'C:\\npm\\codex.cmd', 'C:\\bin\\codex.exe'], 'win32'),
+    'C:\\bin\\codex.exe',
+  );
+  assert.equal(
+    selectExecutableCandidate(['C:\\npm\\claude', 'C:\\npm\\claude.ps1', 'C:\\npm\\claude.cmd'], 'win32'),
+    'C:\\npm\\claude.cmd',
+  );
+  assert.equal(
+    selectExecutableCandidate(['C:\\npm\\unknown', 'C:\\npm\\unknown.cmd', 'C:\\npm\\tool.ps1'], 'win32'),
+    null,
+  );
+  assert.equal(selectExecutableCandidate(['/usr/bin/foo', '/usr/local/bin/foo'], 'linux'), '/usr/bin/foo');
+});
+
+test('whitelisted Windows batch shim resolves to a direct Node entry without shell execution', (t) => {
+  const dir = scratch(t);
+  const shim = path.join(dir, 'codex.cmd');
+  fs.writeFileSync(shim, '@"%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+  const entry = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, 'console.log("ok")');
+  const launch = resolveSafeCommand(shim, ['exec', '--prompt']);
+  assert.equal(launch.command, process.execPath);
+  assert.equal(launch.args[0], entry);
+  assert.deepEqual(launch.args.slice(1), ['exec', '--prompt']);
+  assert.equal(launch.env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(launch.resolvedPath, shim);
+});
+
+test('agent provider keys are encrypted with safeStorage and baseUrl is allowlisted', (t) => {
+  const dir = scratch(t);
+  const fakeStorage = {
+    encryptString: (value) => Buffer.from('enc:' + value, 'utf8'),
+    decryptString: (buf) => {
+      const value = buf.toString('utf8');
+      if (!value.startsWith('enc:')) throw new Error('bad ciphertext');
+      return value.slice(4);
+    },
+  };
+  const engine = new AgentEngine(dir, 'http://127.0.0.1:4782', '', { safeStorage: fakeStorage });
+  const publicConfig = engine.saveModelProvider({
+    id: 'p1', kind: 'api', name: 'demo', baseUrl: 'https://api.example.com/v1',
+    model: 'demo-model', apiKey: 'sk-secret-123456', setAsActive: true,
+  });
+  assert.equal(JSON.stringify(publicConfig).includes('sk-secret-123456'), false);
+  const raw = fs.readFileSync(path.join(dir, 'ai-models.json'), 'utf8');
+  assert.equal(raw.includes('sk-secret-123456'), false);
+  const stored = JSON.parse(raw);
+  assert.equal(stored.providers[0].apiKey, undefined);
+  assert.ok(stored.providers[0].apiKeyEncrypted);
+  assert.equal(engine.readModelsConfig().providers[0].apiKey, 'sk-secret-123456');
+  assert.equal(engine.lastModelsReadError, null);
+
+  for (const baseUrl of ['ftp://example.com/v1', 'http://example.com/v1', 'https://user:pass@example.com/v1', 'file:///C:/x']) {
+    assert.throws(() => engine.saveModelProvider({
+      id: 'bad-' + baseUrl, kind: 'api', name: 'bad', baseUrl, model: 'm', apiKey: 'k',
+    }), /Base URL/);
+  }
+  assert.doesNotThrow(() => engine.saveModelProvider({
+    id: 'local', kind: 'api', name: 'local', baseUrl: 'http://127.0.0.1:11434/v1', model: 'm', apiKey: 'k',
+  }));
+  assert.doesNotThrow(() => engine.saveModelProvider({
+    id: 'localhost', kind: 'api', name: 'local', baseUrl: 'http://localhost:11434/v1', model: 'm', apiKey: 'k',
+  }));
+
+  const encryptedDir = scratch(t);
+  fs.writeFileSync(path.join(encryptedDir, 'ai-models.json'), JSON.stringify({
+    providers: [{ id: 'p1', kind: 'api', name: 'demo', baseUrl: 'https://api.example.com/v1', model: 'm', apiKeyEncrypted: 'ZW5jOnNr' }],
+    activeId: 'p1', dailyLimit: 40, autoPatrolHours: 0,
+  }));
+  const lockedEngine = new AgentEngine(encryptedDir);
+  const cfg = lockedEngine.readModelsConfig();
+  assert.equal(cfg.providers[0].apiKey, '');
+  assert.equal(lockedEngine.lastModelsReadError !== null, true);
+  assert.match(lockedEngine.lastModelsReadError, /无法解密/);
+  assert.equal(new AgentEngine(dir, 'http://127.0.0.1:4782', '', { safeStorage: null }).safeStorage, null);
+  assert.match(read('agent-engine.js'), /safeStorage !== undefined \? safeStorage : detectSafeStorage\(\)/);
+});
+
+test('audit log rotates past the configured size cap and keeps the active archive readable', (t) => {
+  const dir = scratch(t);
+  const log = new AuditLog(dir, { maxBytes: 220 });
+  for (let i = 0; i < 4; i += 1) {
+    log.append({ action: 'test', repo: 'sample/repo', ok: false, blocked: true, detail: 'd'.repeat(80) + i });
+  }
+  assert.equal(fs.existsSync(log.archivePath), true);
+  assert.ok(fs.statSync(log.logPath).size <= 400);
+  const result = log.read(50, '');
+  assert.equal(result.readError, null);
+  assert.ok(result.items.length >= 1);
+});
+
+test('theme registry keeps gothic dark-only and normalizes light mode consistently', () => {
+  assert.ok(Object.isFrozen(VALID_THEMES));
+  assert.deepEqual([...DARK_ONLY_THEMES], ['gothic']);
+  assert.equal(resolveEffectiveColorMode('gothic', 'light'), 'dark');
+  assert.equal(resolveEffectiveColorMode('neutral', 'light'), 'light');
+  assert.equal(normalizeLightModeTheme('gothic'), 'neutral');
+  assert.equal(normalizeLightModeTheme('matcha'), 'matcha');
+  const main = read('main.js');
+  assert.match(main, /require\('\.\/theme-registry'\)/);
+  assert.doesNotMatch(main, /renderer\/src\/theme-registry/);
+  assert.match(read('renderer/src/themes.ts'), /from '\.\.\/\.\.\/theme-registry\.js'/);
+});
+
+test('repo status labels and stable keys are shared from single sources', () => {
+  const labels = read('renderer/src/repo-status.ts');
+  for (const value of ['进行中', '维护中', '已定版', '归档']) assert.match(labels, new RegExp(value));
+  const repoCard = read('renderer/src/components/RepoCard.tsx');
+  const legacy = read('renderer/src/components/LegacyRepoRecovery.tsx');
+  assert.match(repoCard, /import \{ REPO_STATUS_LABELS \} from '\.\.\/repo-status'/);
+  assert.match(legacy, /import \{ REPO_STATUS_LABELS \} from '\.\.\/repo-status'/);
+  assert.doesNotMatch(repoCard, /const STATUS_LABEL/);
+  assert.doesNotMatch(legacy, /const statusLabels/);
+  assert.match(read('renderer/src/components/WorkspacePane.tsx'), /key=\{repo\.id\}/);
+  assert.match(read('renderer/src/components/PartsHunterPane.tsx'), /key=\{r\.id\}/);
+});
+
+test('dead code and legacy IPC are removed while lifecycle guards remain', () => {
+  const main = read('main.js');
+  const preload = read('preload.js');
+  const app = read('renderer/src/App.tsx');
+  assert.doesNotMatch(main, /runSmokeTest|open-theme-menu|audit-beta-safety/);
+  assert.doesNotMatch(main, /let auditLog|patrolTimer/);
+  assert.match(main, /require\('\.\/patrol-scheduler'\)/);
+  assert.match(main, /patrolScheduler\?\.stop\(\)/);
+  assert.match(main, /writeGateway = null;/);
+  assert.match(main, /const requireDualGate = \(\) => \{[\s\S]*?if \(!dualGateEngine\) throw/);
+  assert.match(main, /betaError = err\?\.message[\s\S]*?readError: \[config\.readError, betaError\]/);
+  const savePrefsBlock = main.slice(main.indexOf('function savePrefs()'), main.indexOf('const savePrefsSoon'));
+  assert.match(savePrefsBlock, /prefsReadError = '界面设置保存失败，原文件未改动；请检查本地数据目录权限或磁盘空间。'/);
+  assert.doesNotMatch(savePrefsBlock, /err\.message/);
+  assert.doesNotMatch(preload, /openThemeMenu/);
+  assert.doesNotMatch(app, /gateShowGitHub|hasActiveModel/);
+  assert.doesNotMatch(app, /openThemeMenu/);
+  assert.doesNotMatch(app, /useWideRightCanvas/);
+  assert.doesNotMatch(app, /leftSection === 'gate'/);
+  for (const name of [
+    'saveModelProvider', 'deleteModelProvider', 'setActiveModel', 'testModelProvider',
+    'detectLocalClis', 'getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer',
+    'callMcpTool', 'probeWorkbenchMcp', 'getRepoContext', 'getGateConfig', 'runGate',
+    'abortGate', 'saveGateDecision', 'deleteGateHistory', 'onGateProgress',
+  ]) {
+    assert.doesNotMatch(preload, new RegExp(name));
+    assert.doesNotMatch(read('renderer/src/types.ts'), new RegExp(name));
+  }
+  assert.match(preload, /updateAgentSettings/);
+  assert.match(preload, /getAuditLog/);
+  assert.equal(fs.existsSync(new URL('../../renderer/src/components/ModelsPane.tsx', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('../../renderer/src/components/GatePane.tsx', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.mts', import.meta.url)), true);
+  assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.ts', import.meta.url)), true);
+  assert.match(read('renderer/src/types.ts'), /sourceTruncated\?: boolean;[\s\S]*?findingsTruncated\?: boolean;/);
+});
+
+test('workbench MCP uses account-scoped metadata, guarded JSON and per-account audit', () => {
+  const mcp = read('workbench-mcp.mjs');
+  assert.match(mcp, /require\('\.\/account-repo-meta\.js'\)/);
+  assert.match(mcp, /readAccountRepoMeta\(USER_DATA_DIR, accountId\)/);
+  assert.match(mcp, /saveAccountRepoMeta\(USER_DATA_DIR, accountId, repoKey, patch\)/);
+  assert.match(mcp, /require\('\.\/guarded-json\.js'\)/);
+  assert.match(mcp, /new AuditLog\(path\.join\(USER_DATA_DIR, 'audit-accounts', accountId\)\)/);
+  assert.match(mcp, /\/api\/whoami/);
+  assert.doesNotMatch(mcp, /repo-meta\.json/);
+  assert.doesNotMatch(mcp, /repo:\$\{r\.name\}/);
+  assert.match(mcp, /repo:\$\{r\.id\}/);
+});
+
+test('duplicate helpers are centralized and bridge aligns starState', () => {
+  const bridge = read('../glance-github/github-bridge.mjs');
+  const writeGuard = read('write-guard.js');
+  const agent = read('agent-engine.js');
+  const mcpClient = read('mcp-client.js');
+  const dualGate = read('dual-gate-engine.js');
+  assert.match(bridge, /require\('\.\.\/glance-desktop\/crypto-utils\.js'\)/);
+  assert.doesNotMatch(bridge, /function timingSafeMatch/);
+  assert.doesNotMatch(writeGuard, /function timingSafeMatch/);
+  assert.doesNotMatch(agent, /function killProcessTree|function extractJsonSafe/);
+  assert.doesNotMatch(mcpClient, /function killProcessTree|function findExecutable/);
+  assert.doesNotMatch(dualGate, /function extractJson/);
+  assert.match(dualGate, /require\('\.\/json-extract'\)/);
+  assert.doesNotMatch(agent, /shell:\s*true/);
+  assert.doesNotMatch(mcpClient, /shell:\s*true/);
+  assert.match(agent, /resolveSafeCommand/);
+  assert.match(mcpClient, /resolveSafeCommand/);
+  assert.match(bridge, /starState: alreadyStarred === true \? 'starred' : alreadyStarred === false \? 'not-starred' : 'unknown'/);
+});
+
+test('repo pagination only marks truncation after a non-empty lookahead row', async () => {
+  const make = (lookahead) => {
+    const calls = [];
+    const bridge = createBridge({
+      initialOwner: 'sample',
+      reposPageSize: 2,
+      reposMaxPages: 2,
+      runGhRaw: async () => JSON.stringify({ id: 101, login: 'sample' }),
+      runGhJson: async (args) => {
+        const target = args[1] || '';
+        if (target.startsWith('user/repos?')) {
+          calls.push(target);
+          const page = Number(new URLSearchParams(target.split('?')[1]).get('page'));
+          const size = Number(new URLSearchParams(target.split('?')[1]).get('per_page'));
+          const offset = (page - 1) * size;
+          if (offset >= 4) return lookahead.slice(0, size);
+          return [1, 2].map((n) => ({
+            id: page * 10 + n, name: `repo-${page}-${n}`, private: false, owner: { id: 101 },
+            updated_at: `2026-01-0${page}T00:00:00Z`, html_url: `https://example.invalid/${page}-${n}`,
+          }));
+        }
+        return [];
+      },
+    });
+    return { bridge, calls };
+  };
+  const full = make([]);
+  const fullResult = await full.bridge.loadAllReposMeta();
+  assert.equal(fullResult.data.items.length, 4);
+  assert.equal(fullResult.data.truncated, false);
+  assert.ok(full.calls.some((c) => c.includes('per_page=1') && c.includes('page=5')));
+
+  const more = make([{ id: 99, name: 'extra', private: false, owner: { id: 101 }, updated_at: '2026-01-09T00:00:00Z', html_url: 'https://example.invalid/extra' }]);
+  const moreResult = await more.bridge.loadAllReposMeta();
+  assert.equal(moreResult.data.items.length, 4);
+  assert.equal(moreResult.data.truncated, true);
+});
+
+test('invalid dates, owner prefix casing and starState are handled without NaN', async () => {
+  const bridge = createBridge({
+    initialOwner: 'sample',
+    now: () => Date.parse('2026-01-10T00:00:00Z'),
+    runGhRaw: async () => JSON.stringify({ id: 101, login: 'sample' }),
+    runGhJson: async (args) => {
+      const target = args[1] || '';
+      if (target.startsWith('user/repos?')) {
+        return [
+          { id: 1, name: 'bad', private: false, owner: { id: 101 }, updated_at: 'not-a-date', html_url: 'https://example.invalid/bad' },
+          { id: 2, name: 'good', private: false, owner: { id: 101 }, updated_at: '2026-01-09T00:00:00Z', html_url: 'https://example.invalid/good' },
+        ];
+      }
+      if (target.startsWith('users/sample/events')) {
+        return [{ type: 'PushEvent', repo: { name: 'SAMPLE/Widget' }, created_at: 'invalid', payload: { size: 1 } }];
+      }
+      return [];
+    },
+  });
+  const repos = await bridge.loadAllReposMeta();
+  assert.equal(repos.data.items[0].name, 'good');
+  const bad = repos.data.items.find((r) => r.name === 'bad');
+  assert.equal(bad.updatedText, '未知');
+  assert.equal(bad.updatedText.includes('NaN'), false);
+  const activity = await bridge.loadActivityMeta();
+  assert.equal(activity.data.events[0].repo, 'Widget');
+  assert.equal(activity.data.events[0].timeText, '未知');
+
+  const searchItem = {
+    fullName: 'sample/part', description: '', language: 'JS', stargazersCount: 500,
+    updatedAt: 'invalid', license: { key: 'mit', name: 'MIT' }, url: 'https://example.invalid/part',
+    isPrivate: false, visibility: 'public',
+  };
+  const searchBridge = (starredRows) => createBridge({
+    initialOwner: 'sample',
+    runGhRaw: async () => JSON.stringify({ id: 101, login: 'sample' }),
+    runGhJson: async (args) => {
+      if (args[0] === 'search') return [searchItem];
+      if ((args[1] || '').startsWith('users/sample/starred')) return starredRows;
+      return [];
+    },
+  });
+  const starred = await searchBridge([{ id: 9, full_name: 'sample/part' }]).searchParts({ query: 'part', searchTerms: 'part' });
+  assert.equal(starred.items[0].alreadyStarred, true);
+  assert.equal(starred.items[0].starState, 'starred');
+  assert.equal(starred.items[0].updatedText, '未知');
+  const notStarred = await searchBridge([]).searchParts({ query: 'part', searchTerms: 'part' });
+  assert.equal(notStarred.items[0].alreadyStarred, false);
+  assert.equal(notStarred.items[0].starState, 'not-starred');
+});

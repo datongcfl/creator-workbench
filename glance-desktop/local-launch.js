@@ -3,10 +3,15 @@ const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
+function isSafeLocalDirectory(folderPath, { stat = (name) => fs.statSync(name) } = {}) {
+  if (typeof folderPath !== 'string' || !folderPath) return false;
+  if (/^(?:\\\\|\/\/)/.test(folderPath)) return false;
+  if (!path.isAbsolute(folderPath)) return false;
+  try { return stat(folderPath).isDirectory(); } catch { return false; }
+}
 async function launchVSCode(folderPath, { platform = process.platform, run = execFileAsync, start = spawn, isDirectory = (name) => fs.statSync(name).isDirectory(), exists = fs.existsSync } = {}) {
-  if (typeof folderPath !== 'string' || !path.isAbsolute(folderPath)) return false;
+  if (!isSafeLocalDirectory(folderPath, { stat: (name) => ({ isDirectory: () => isDirectory(name) }) })) return false;
   try {
-    if (!isDirectory(folderPath)) return false;
     let executable = 'code';
     if (platform === 'win32') {
       const { stdout } = await run('where.exe', ['code'], { windowsHide: true, timeout: 4000 });
@@ -23,4 +28,4 @@ async function launchVSCode(folderPath, { platform = process.platform, run = exe
     });
   } catch { return false; }
 }
-module.exports = { launchVSCode };
+module.exports = { launchVSCode, isSafeLocalDirectory };

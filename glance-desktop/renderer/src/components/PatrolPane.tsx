@@ -13,7 +13,7 @@ import type { PatrolFinding, PatrolReport } from '../types';
 
 interface PatrolPaneProps {
   autoPatrolHours: number;
-  hasActiveModel: boolean;
+  hasActiveModel?: boolean;
   onOpenUrl: (url: string) => void;
   onUpdateAutoPatrol: (hours: number) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
@@ -27,7 +27,7 @@ const PRIORITY_VARIANT: Record<PatrolFinding['priority'], 'error' | 'warning' | 
 
 export const PatrolPane: React.FC<PatrolPaneProps> = ({
   autoPatrolHours,
-  hasActiveModel,
+  hasActiveModel = false,
   onOpenUrl,
   onUpdateAutoPatrol,
   onNotify,
@@ -39,13 +39,13 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [creatingId, setCreatingId] = useState<string | null>(null);
   const patrolRequest = useRef(0);
 
-  const runPatrol = useCallback(async (deep = false) => {
+  const runPatrol = useCallback(async (deep = false, forceRefresh = false) => {
     const requestId = ++patrolRequest.current;
     if (deep) setDeepLoading(true);
     else setLoading(true);
     setError(null);
     try {
-      const res = await window.workbenchAPI.runPatrol(deep);
+      const res = await window.workbenchAPI.runPatrol(deep, forceRefresh);
       if (requestId !== patrolRequest.current) return;
       setReport(res);
       if (res.stale) {
@@ -68,7 +68,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   }, [onNotify]);
 
   useEffect(() => {
-    runPatrol(false);
+    runPatrol(false, false);
     return () => { patrolRequest.current++; };
   }, [runPatrol]);
 
@@ -115,7 +115,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             size="sm"
             icon={<RefreshCw size={13} />}
             isLoading={loading}
-            onClick={() => runPatrol(false)}
+            onClick={() => runPatrol(false, true)}
           />
           <Button
             label="AI 参谋"
@@ -124,7 +124,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             icon={<Sparkles size={13} />}
             isLoading={deepLoading}
             isDisabled={true}
-            onClick={() => runPatrol(true)}
+            onClick={() => runPatrol(true, true)}
           />
         </div>
       </div>

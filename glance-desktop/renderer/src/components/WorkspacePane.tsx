@@ -196,6 +196,12 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   }, [activeTab, query, sortBy]);
 
   useEffect(() => {
+    if (kbdIndex < 0) return;
+    const target = listHostRef.current?.querySelector(`[data-kbd-index="${kbdIndex}"]`);
+    target?.scrollIntoView({ block: 'nearest' });
+  }, [kbdIndex]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (mode === 'github') return;
       const activeEl = document.activeElement as HTMLElement | null;
@@ -208,21 +214,11 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
       if (e.key === 'ArrowDown') {
         if (allSortedCards.length === 0) return;
         e.preventDefault();
-        setKbdIndex((prev) => {
-          const next = prev < allSortedCards.length - 1 ? prev + 1 : 0;
-          const target = listHostRef.current?.querySelector(`[data-kbd-index="${next}"]`);
-          target?.scrollIntoView({ block: 'nearest' });
-          return next;
-        });
+        setKbdIndex((prev) => (prev < allSortedCards.length - 1 ? prev + 1 : 0));
       } else if (e.key === 'ArrowUp') {
         if (allSortedCards.length === 0) return;
         e.preventDefault();
-        setKbdIndex((prev) => {
-          const next = prev > 0 ? prev - 1 : allSortedCards.length - 1;
-          const target = listHostRef.current?.querySelector(`[data-kbd-index="${next}"]`);
-          target?.scrollIntoView({ block: 'nearest' });
-          return next;
-        });
+        setKbdIndex((prev) => (prev > 0 ? prev - 1 : allSortedCards.length - 1));
       } else if (e.key === 'Enter' && kbdIndex >= 0 && allSortedCards[kbdIndex]) {
         const isInSearch = searchInputRef.current?.contains(activeEl);
         if (isInSearch || activeEl === document.body) {
@@ -551,7 +547,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
               <div className="wb-quick-list" style={{ marginTop: 8 }}>
                 {rightHighlightRepos.map((repo) => (
                   <button
-                    key={repo.name}
+                    key={repo.id}
                     type="button"
                     className="wb-quick-link"
                     onClick={() => onOpenUrl(repo.url)}

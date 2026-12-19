@@ -59,7 +59,7 @@ export async function runBetaSmoke(mainWindow, dir) {
   const metaStatus = (phase, controlsDisabled) => `(() => {
     const heading = document.querySelector('[data-testid="beta-repo-meta"]');
     const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.textContent.includes(${JSON.stringify(starOnlyRepo)}));
-    const controls = card && [...card.querySelectorAll('button')].filter(el => ['备注与目录','置顶仓库'].includes(el.getAttribute('aria-label')));
+    const controls = card && [...card.querySelectorAll('button')].filter(el => ['备注与目录','置顶仓库','取消置顶'].includes(el.getAttribute('aria-label')));
     return Boolean(heading?.dataset.metaState === ${JSON.stringify(phase)} && controls?.length === 2 &&
       controls.every(el => (el.disabled || el.getAttribute('aria-disabled') === 'true') === ${JSON.stringify(controlsDisabled)}));
   })()`;
@@ -72,6 +72,15 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('置顶仓库'), 'pin through UI');
   await waitFor(`document.querySelector('button[aria-label="取消置顶"]') != null`, 'pin result returned');
   assert.deepEqual(JSON.parse(readFileSync(scopedMetaFile(dir), 'utf8'))[smokeMetaKey], { ...scopedMetaRow, pinned: true });
+
+  writeFileSync(scopedMetaFile(dir), damagedScopedMeta);
+  await waitFor(activate('取消置顶'), 'unpin triggers save during simulated mid-session config corruption');
+  await waitFor(metaStatus('failed', true), 'save config read failure switches metadata UI to failed and disables controls');
+  assert.equal(readFileSync(scopedMetaFile(dir), 'utf8'), damagedScopedMeta);
+  writeFileSync(scopedMetaFile(dir), JSON.stringify({ [smokeMetaKey]: { ...scopedMetaRow, pinned: true } }));
+  await waitFor(activate('重试加载仓库备注'), 'retry metadata after mid-session read failure');
+  await waitFor(metaStatus('ready', false), 'mid-session retry returns metadata UI to ready');
+  assert.equal(JSON.parse(readFileSync(scopedMetaFile(dir), 'utf8'))[smokeMetaKey].pinned, true);
 
   writeFileSync(stateFile(dir), 'populated');
   await waitFor(activate('全部'), 'owned repositories filter');

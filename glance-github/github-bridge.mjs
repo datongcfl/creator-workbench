@@ -1,9 +1,9 @@
 import http from 'node:http';
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { pathToFileURL } from 'node:url';
-import { isAbsolute, join } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { isAbsolute, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -14,6 +14,7 @@ const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessag
 const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/write-guard.js');
 const { DualGateEngine } = require('../glance-desktop/dual-gate-engine.js');
 const { AuditLog } = require('../glance-desktop/audit-log.js');
+const { timingSafeMatch } = require('../glance-desktop/crypto-utils.js');
 
 const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 3 * 60 * 1000;
@@ -61,13 +62,6 @@ function mapWritePathToAction(pathname, body = {}) {
   return 'unknown';
 }
 
-function timingSafeMatch(expected, actual) {
-  const a = Buffer.from(String(expected || ''), 'utf8');
-  const b = Buffer.from(String(actual || ''), 'utf8');
-  if (a.length === 0 || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
 function assertRepoName(repo) {
   if (typeof repo !== 'string' || !/^[A-Za-z0-9._-]+$/.test(repo)) {
     throw new Error('仓库名格式不合法');
@@ -112,14 +106,73 @@ function fallbackSearchTerms(query) {
   return q;
 }
 
-async function readJsonBody(req) {
-  const chunks = [];
-  for await (const chunk of req) {
-    chunks.push(chunk);
+class HttpRequestError extends Error {
+  constructor(statusCode, code, message) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
-  if (!raw) return {};
-  return JSON.parse(raw);
+}
+
+function readJsonBody(req, { maxBytes = 64 * 1024, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      reject(new HttpRequestError(413, 'PAYLOAD_TOO_LARGE', '请求体超过允许上限'));
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+    };
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) {
+        reject(error);
+        if (!req.complete && typeof req.resume === 'function') req.resume();
+      } else {
+        resolve(value);
+      }
+    };
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        finish(new HttpRequestError(413, 'PAYLOAD_TOO_LARGE', '请求体超过允许上限'));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        finish(null, {});
+        return;
+      }
+      try {
+        finish(null, JSON.parse(raw));
+      } catch {
+        finish(new HttpRequestError(400, 'INVALID_JSON', '请求体不是有效 JSON'));
+      }
+    };
+    const onError = () => finish(new HttpRequestError(400, 'BODY_READ_FAILED', '请求体读取失败'));
+    const onAborted = () => finish(new HttpRequestError(400, 'BODY_ABORTED', '请求体读取中断'));
+    const timer = setTimeout(() => {
+      finish(new HttpRequestError(408, 'BODY_TIMEOUT', '请求体读取超时'));
+    }, timeoutMs);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
 }
 
 async function defaultRunGhRaw(args) {
@@ -242,9 +295,29 @@ export function createBridge(options = {}) {
     inflight.delete(key);
   }
 
+  function parseIsoMs(iso) {
+    if (typeof iso !== 'string' || !iso.trim()) return NaN;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+
+  function sortTimeMs(iso) {
+    const ms = parseIsoMs(iso);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function stripOwnerPrefix(fullName, owner) {
+    if (typeof fullName !== 'string') return '';
+    const prefix = `${owner}/`;
+    return fullName.toLowerCase().startsWith(prefix.toLowerCase())
+      ? fullName.slice(prefix.length)
+      : fullName;
+  }
+
   function formatRelativeZh(iso) {
-    if (!iso) return '未知';
-    const diffSec = Math.max(0, Math.floor((now() - new Date(iso).getTime()) / 1000));
+    const ms = parseIsoMs(iso);
+    if (!Number.isFinite(ms)) return '未知';
+    const diffSec = Math.max(0, Math.floor((now() - ms) / 1000));
     if (diffSec < 60) return '刚刚';
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
@@ -254,8 +327,9 @@ export function createBridge(options = {}) {
   }
 
   function daysSince(iso) {
-    if (!iso) return 999;
-    return Math.max(0, Math.floor((now() - new Date(iso).getTime()) / 86400000));
+    const ms = parseIsoMs(iso);
+    if (!Number.isFinite(ms)) return 999;
+    return Math.max(0, Math.floor((now() - ms) / 86400000));
   }
 
   async function resolveOwner() {
@@ -362,28 +436,35 @@ export function createBridge(options = {}) {
   async function fetchOwnedRepos() {
     const raw = [];
     let truncated = false;
-    for (let page = 1; page <= reposMaxPages; page += 1) {
-      const pageItems = await runGhJson([
-        'api',
-        `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=${reposPageSize}&page=${page}`,
-      ]);
+    const validateOwnedPage = (pageItems) => {
       if (!Array.isArray(pageItems)) throw new Error('GitHub 仓库列表格式错误');
       if (account.current) {
         if (pageItems.some((row) => !canonicalId(row?.owner?.id) || !canonicalId(row?.id))) throw new GhReadError('GH_UNAVAILABLE');
         if (pageItems.some((row) => canonicalId(row.owner.id) !== account.current.id)) account.stop();
       }
-      const list = pageItems;
-      raw.push(...list);
-      if (list.length < reposPageSize) {
+      return pageItems;
+    };
+
+    for (let page = 1; page <= reposMaxPages; page += 1) {
+      const pageItems = validateOwnedPage(await runGhJson([
+        'api',
+        `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=${reposPageSize}&page=${page}`,
+      ]));
+      raw.push(...pageItems);
+      if (pageItems.length < reposPageSize) {
         break;
       }
       if (page === reposMaxPages) {
-        truncated = true;
+        const lookahead = validateOwnedPage(await runGhJson([
+          'api',
+          `user/repos?affiliation=owner&sort=updated&direction=desc&per_page=1&page=${reposMaxPages * reposPageSize + 1}`,
+        ]));
+        truncated = lookahead.length > 0;
       }
     }
 
     const items = raw
-      .sort((a, b) => new Date(b.updated_at || b.updatedAt) - new Date(a.updated_at || a.updatedAt))
+      .sort((a, b) => sortTimeMs(b.updated_at || b.updatedAt) - sortTimeMs(a.updated_at || a.updatedAt))
       .map((r) => {
         const updatedAt = r.updated_at || r.updatedAt || '';
         const stars = Number(r.stargazers_count ?? r.stargazerCount) || 0;
@@ -457,7 +538,7 @@ export function createBridge(options = {}) {
   }
 
   function mapEventZh(ev, owner) {
-    const repo = ev.repo?.name?.replace(`${owner}/`, '') || '仓库';
+    const repo = stripOwnerPrefix(ev.repo?.name, owner) || '仓库';
     const url = `https://github.com/${ev.repo?.name || owner}`;
     const timeText = formatRelativeZh(ev.created_at);
     let action = '更新动态';
@@ -482,7 +563,7 @@ export function createBridge(options = {}) {
       'activity',
       async () => {
         const [repos, rawEvents] = await Promise.all([
-          loadAllReposMeta(),
+          loadAllReposMeta({ forceRefresh }),
           runGhJson(['api', `users/${owner}/events?per_page=15`]),
         ]);
         if (repos.stale) throw new Error(repos.staleError || '仓库回源失败，动态保留历史缓存');
@@ -589,7 +670,7 @@ export function createBridge(options = {}) {
           const repo =
             repoMatch?.[1] ||
             item.repository?.name ||
-            item.repository?.nameWithOwner?.replace(`${owner}/`, '') ||
+            stripOwnerPrefix(item.repository?.nameWithOwner, owner) ||
             'unknown';
           const updatedAt = item.updated_at || item.updatedAt || '';
           const createdAt = item.created_at || item.createdAt || '';
@@ -611,7 +692,7 @@ export function createBridge(options = {}) {
         const prItems = prRes.items.map(mapItem('pr'));
         const issueItems = issueRes.items.map(mapItem('issue'));
         const items = [...prItems, ...issueItems].sort(
-          (a, b) => new Date(b.updatedAt) - new Date(a.updatedAt),
+          (a, b) => sortTimeMs(b.updatedAt) - sortTimeMs(a.updatedAt),
         );
         const totalCount = prRes.totalCount + issueRes.totalCount;
         const truncated = prRes.truncated || issueRes.truncated || items.length < totalCount;
@@ -1049,8 +1130,9 @@ export function createBridge(options = {}) {
       ? staleTimes[0] || freshTimes[0]
       : freshTimes[freshTimes.length - 1] || new Date(now()).toISOString();
 
+    const sourceTruncated = Boolean(reposMeta.data.truncated || inbox.truncated);
     const findingsTruncated = findings.length > 24;
-    const truncated = Boolean(reposMeta.data.truncated || inbox.truncated || findingsTruncated);
+    const truncated = Boolean(sourceTruncated || findingsTruncated);
     const truncationWarning =
       [inbox.truncationWarning, reposMeta.data.truncationWarning,
         findingsTruncated ? `巡检仅展示前 24 条（共 ${findings.length} 条）` : null].filter(Boolean).join('；') || null;
@@ -1061,6 +1143,8 @@ export function createBridge(options = {}) {
       stale,
       staleError,
       truncated,
+      sourceTruncated,
+      findingsTruncated,
       truncationWarning,
       totalRepos: repos.length,
       openPrs: inbox.prTotalCount ?? inbox.prCount,
@@ -1114,6 +1198,7 @@ export function createBridge(options = {}) {
     const items = raw.map((r) => {
       const licenseKey = (r.license?.key || '').toLowerCase();
       const ageDays = daysSince(r.updatedAt);
+      const alreadyStarred = starredMeta?.stale ? null : starredSet.has(String(r.fullName || '').toLowerCase()) ? true : starsIncomplete ? null : false;
       return {
         fullName: r.fullName,
         description: r.description || '暂无简介',
@@ -1124,7 +1209,8 @@ export function createBridge(options = {}) {
         activeRecently: ageDays <= 365,
         licenseName: r.license?.name || '未标明协议',
         safeLicense: SAFE_LICENSES.has(licenseKey),
-        alreadyStarred: starredMeta?.stale ? null : starredSet.has(String(r.fullName || '').toLowerCase()) ? true : starsIncomplete ? null : false,
+        alreadyStarred,
+        starState: alreadyStarred === true ? 'starred' : alreadyStarred === false ? 'not-starred' : 'unknown',
         url: r.url,
       };
     });
@@ -1271,44 +1357,75 @@ export function startBridgeServer(
   const cleanSessionToken = rawToken ? String(rawToken).trim() : null;
   const enforceSessionToken = true;
 
-  const auditBlockedWriteRequest = async (req, pathname, reason) => {
-    let body = {};
-    try {
-      body = await readJsonBody(req);
-    } catch {
-      body = {};
+  const blockedAuditWindow = [];
+  const BLOCKED_AUDIT_LIMIT = 30;
+  const BLOCKED_AUDIT_WINDOW_MS = 60 * 1000;
+  const allowBlockedAudit = () => {
+    const nowMs = Date.now();
+    while (blockedAuditWindow.length && nowMs - blockedAuditWindow[0] >= BLOCKED_AUDIT_WINDOW_MS) {
+      blockedAuditWindow.shift();
     }
-    return bridge.recordWriteAudit?.({
-      action: mapWritePathToAction(pathname, body),
-      repo: String(body?.repo || body?.fullName || ''),
-      number: body?.number ?? null,
-      kind: body?.kind || null,
-      headSha: String(body?.expectedHeadSha || ''),
-      gateRecordId: String(body?.gateRecordId || ''),
-      ok: false,
-      blocked: true,
-      error: reason,
-      detail: '本地桥 HTTP 会话鉴权拦截',
-    });
+    if (blockedAuditWindow.length >= BLOCKED_AUDIT_LIMIT) return false;
+    blockedAuditWindow.push(nowMs);
+    return true;
+  };
+  const auditBlockedWriteRequest = (pathname, reason) => {
+    if (!allowBlockedAudit()) {
+      return { audited: false, warning: '拦截日志已限频跳过' };
+    }
+    let auditError = null;
+    try {
+      auditError = typeof bridge.recordWriteAudit === 'function'
+        ? (bridge.recordWriteAudit({
+            action: mapWritePathToAction(pathname, {}),
+            repo: '',
+            number: null,
+            kind: null,
+            headSha: '',
+            gateRecordId: '',
+            ok: false,
+            blocked: true,
+            error: reason,
+            detail: '本地桥 HTTP 会话鉴权拦截（未读取未鉴权请求体）',
+          }) || null)
+        : '本地审计未配置';
+    } catch (err) {
+      auditError = err?.message || '本地审计日志写入失败';
+    }
+    return auditError
+      ? { audited: false, warning: '本地审计日志写入失败' }
+      : { audited: true, warning: null };
   };
 
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
     const isWritePath = WRITE_PATHS.has(reqUrl.pathname);
+    const respondForbidden = (body) => {
+      const closeConnection = !req.complete;
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...(closeConnection ? { Connection: 'close' } : {}),
+      });
+      res.end(JSON.stringify(body), () => {
+        if (closeConnection) req.socket?.destroy();
+      });
+    };
 
     if (req.method === 'OPTIONS') {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: '本地桥禁止浏览器跨源预检', code: 'SESSION_FORBIDDEN' }));
+      respondForbidden({ error: '本地桥禁止浏览器跨源预检', code: 'SESSION_FORBIDDEN' });
       return;
     }
 
     if (req.headers.origin) {
       const reason = '本地桥禁止浏览器跨源访问';
-      const auditError = isWritePath && req.method === 'POST'
-        ? await auditBlockedWriteRequest(req, reqUrl.pathname, reason) : null;
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: reason, code: 'SESSION_FORBIDDEN', auditedByBridge: isWritePath && req.method === 'POST' && auditError === null,
-        ...(auditError ? { auditWarning: '本地审计日志写入失败' } : {}) }));
+      const audit = isWritePath && req.method === 'POST'
+        ? auditBlockedWriteRequest(reqUrl.pathname, reason) : null;
+      respondForbidden({
+        error: reason,
+        code: 'SESSION_FORBIDDEN',
+        auditedByBridge: Boolean(audit?.audited),
+        ...(audit && !audit.audited ? { auditWarning: audit.warning || '本地审计日志写入失败' } : {}),
+      });
       return;
     }
 
@@ -1320,17 +1437,14 @@ export function startBridgeServer(
       if (enforceSessionToken) {
         if (!cleanSessionToken || !timingSafeMatch(cleanSessionToken, reqToken)) {
           const reason = '缺少或无效的本地桥会话令牌（X-Workbench-Session-Token）';
-          const auditError = isWritePath && req.method === 'POST'
-            ? await auditBlockedWriteRequest(req, reqUrl.pathname, reason) : null;
-          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(
-            JSON.stringify({
-              error: reason,
-              code: 'SESSION_FORBIDDEN',
-              auditedByBridge: isWritePath && req.method === 'POST' && auditError === null,
-              ...(auditError ? { auditWarning: '本地审计日志写入失败' } : {}),
-            }),
-          );
+          const audit = isWritePath && req.method === 'POST'
+            ? auditBlockedWriteRequest(reqUrl.pathname, reason) : null;
+          respondForbidden({
+            error: reason,
+            code: 'SESSION_FORBIDDEN',
+            auditedByBridge: Boolean(audit?.audited),
+            ...(audit && !audit.audited ? { auditWarning: audit.warning || '本地审计日志写入失败' } : {}),
+          });
           return;
         }
       }
@@ -1348,7 +1462,10 @@ export function startBridgeServer(
           payload = { owner: identity.login, accountId: identity.id, truncated: data.truncated,
             items: data.items.map(({ id, name }) => ({ id, name })) };
         } else if (reqUrl.pathname === '/api/summary') {
-          payload = await bridge.loadSummary({ includeStars: reqUrl.searchParams.get('includeStars') !== '0' });
+          payload = await bridge.loadSummary({
+            forceRefresh,
+            includeStars: reqUrl.searchParams.get('includeStars') !== '0',
+          });
         } else if (reqUrl.pathname === '/api/repos') {
           const scope = reqUrl.searchParams.get('scope') || 'all';
           const reposMeta = await bridge.loadAllReposMeta({ forceRefresh });
@@ -1408,7 +1525,7 @@ export function startBridgeServer(
           const body = await readJsonBody(req);
           payload = await bridge.rejectInboxItem(body, authMeta);
         } else if (reqUrl.pathname === '/api/patrol') {
-          payload = await bridge.buildPatrolReport();
+          payload = await bridge.buildPatrolReport({ forceRefresh });
         } else if (reqUrl.pathname === '/api/issues/create' && req.method === 'POST') {
           const body = await readJsonBody(req);
           payload = await bridge.createIssue(body, authMeta);
@@ -1441,12 +1558,19 @@ export function startBridgeServer(
       });
       res.end(JSON.stringify(payload));
     } catch (err) {
-      const errStatus =
-        err?.code === 'GH_ACCOUNT_CHANGED' ? 409 : err?.statusCode === 403 || err instanceof WriteAuthorizationError ? 403 : 500;
-      res.writeHead(errStatus, { 'Content-Type': 'application/json; charset=utf-8' });
+      const httpError = err instanceof HttpRequestError;
+      const errStatus = httpError ? err.statusCode
+        : err?.code === 'GH_ACCOUNT_CHANGED' ? 409
+          : err?.statusCode === 403 || err instanceof WriteAuthorizationError ? 403 : 500;
+      res.writeHead(errStatus, {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...(httpError ? { Connection: 'close' } : {}),
+      });
       res.end(
         JSON.stringify({
-          ...(errStatus === 403 ? { error: '只读 Beta 不允许此操作', code: 'WRITE_FORBIDDEN' } : publicBridgeFailure(err)),
+          ...(httpError ? { error: err.message, code: err.code }
+            : errStatus === 403 ? { error: '只读 Beta 不允许此操作', code: 'WRITE_FORBIDDEN' }
+              : publicBridgeFailure(err)),
           ...(typeof err?.auditedByBridge === 'boolean' ? { auditedByBridge: err.auditedByBridge } : {}),
           ...(err?.auditWarning ? { auditWarning: err.auditWarning } : {}),
         }),
@@ -1480,8 +1604,20 @@ export function startBridgeServer(
   return server;
 }
 
-const isMainModule =
-  Boolean(process.argv[1]) && pathToFileURL(process.argv[1]).href === import.meta.url;
+export function isDirectEntry(argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    const actual = realpathSync.native(resolve(argv1));
+    const self = realpathSync.native(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? actual.toLowerCase() === self.toLowerCase()
+      : actual === self;
+  } catch {
+    return false;
+  }
+}
+
+const isMainModule = isDirectEntry();
 
 if (isMainModule) {
   const token = process.env.WORKBENCH_SESSION_TOKEN || process.env.WORKBENCH_WRITE_TOKEN || null;

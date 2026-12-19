@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { extractJsonSafe } = require('./json-extract');
 
 const ANTI_TOOL_GUARD =
   '严禁执行任何 shell 命令、读取本地磁盘文件或调用外部工具，只基于下方提供的上下文摘要直接回复。';
@@ -36,23 +37,6 @@ const GATE_DOMAIN_PACKS = [
     postActions: ['复制返工指令', '保存把关记录'],
   },
 ];
-
-function extractJsonSafe(text) {
-  const raw = String(text || '').trim();
-  if (!raw) return null;
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  const firstBrace = candidate.indexOf('{');
-  const lastBrace = candidate.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try {
-      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
 
 function summarizePlainText(raw, maxItems = 3) {
   const lines = String(raw || '')

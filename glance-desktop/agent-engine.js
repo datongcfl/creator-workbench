@@ -1,8 +1,10 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const mcpClient = require('./mcp-client');
+const { killProcessTree, resolveSafeCommand } = require('./process-utils');
+const { extractJsonSafe } = require('./json-extract');
 const beta = require('./beta-policy');
 const { readJson, writeJson } = require('./guarded-json');
 const { validModels } = require('./storage-schema');
@@ -104,37 +106,6 @@ function ensureCliSandboxDir() {
   return dir;
 }
 
-function killProcessTree(child) {
-  if (!child) return;
-  try {
-    child.stdin?.destroy();
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-  } catch {
-    // Ignore stream destroy error
-  }
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 3000,
-      });
-    }
-  } catch {
-    // Ignore taskkill error
-  }
-  try {
-    child.kill('SIGKILL');
-  } catch {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Ignore kill error
-    }
-  }
-}
-
 function maskKey(key) {
   const s = String(key || '').trim();
   if (!s) return '';
@@ -143,15 +114,37 @@ function maskKey(key) {
 }
 
 function extractJsonBlock(text) {
-  const raw = String(text || '').trim();
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  const firstBrace = candidate.indexOf('{');
-  const lastBrace = candidate.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  const parsed = extractJsonSafe(text);
+  if (parsed === null) throw new Error('模型未返回有效 JSON 格式');
+  return parsed;
+}
+
+function isAllowedProviderBaseUrl(raw) {
+  try {
+    const url = new URL(String(raw || '').trim());
+    if (url.username || url.password) return false;
+    if (url.protocol === 'https:') return true;
+    if (url.protocol === 'http:') {
+      const host = url.hostname.toLowerCase();
+      return host === '127.0.0.1' || host === 'localhost';
+    }
+    return false;
+  } catch {
+    return false;
   }
-  throw new Error('模型未返回有效 JSON 格式');
+}
+
+function detectSafeStorage() {
+  if (!process.versions.electron) return null;
+  try {
+    const electron = require('electron');
+    const storage = electron?.safeStorage;
+    return storage && typeof storage.isEncryptionAvailable === 'function' && storage.isEncryptionAvailable()
+      ? storage
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 class AgentEngine {
@@ -159,6 +152,7 @@ class AgentEngine {
     userDataDir,
     bridgeBase = 'http://127.0.0.1:4782',
     bridgeSessionToken = process.env.WORKBENCH_SESSION_TOKEN || '',
+    { safeStorage } = {},
   ) {
     this.userDataDir = userDataDir;
     this.bridgeBase = bridgeBase;
@@ -166,21 +160,72 @@ class AgentEngine {
     this.modelsPath = path.join(userDataDir, 'ai-models.json');
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
     this.mcpPath = path.join(userDataDir, 'mcp-servers.json');
+    this.safeStorage = safeStorage !== undefined ? safeStorage : detectSafeStorage();
     this._usageCache = null;
     this.lastModelsReadError = null;
     this.lastMcpReadError = null;
   }
 
+  _decryptProvider(provider) {
+    if (!provider || typeof provider !== 'object' || typeof provider.apiKeyEncrypted !== 'string' || !provider.apiKeyEncrypted) {
+      return { provider, error: null };
+    }
+    if (!this.safeStorage) {
+      return {
+        provider: { ...provider, apiKey: '' },
+        error: '模型 API Key 已加密但当前环境无法解密，请重新保存该模型',
+      };
+    }
+    try {
+      const decoded = this.safeStorage.decryptString(Buffer.from(provider.apiKeyEncrypted, 'base64'));
+      const { apiKeyEncrypted: _encrypted, ...rest } = provider;
+      return { provider: { ...rest, apiKey: decoded }, error: null };
+    } catch {
+      return {
+        provider: { ...provider, apiKey: '' },
+        error: '模型 API Key 解密失败，请重新保存该模型',
+      };
+    }
+  }
+
+  _normalizeProviderForStorage(provider) {
+    if (!provider || typeof provider !== 'object') return provider;
+    const { apiKey, apiKeyEncrypted, ...rest } = provider;
+    if (provider.kind === 'cli') return rest;
+    if (typeof apiKey === 'string' && apiKey) {
+      if (this.safeStorage) {
+        return {
+          ...rest,
+          apiKeyEncrypted: this.safeStorage.encryptString(apiKey).toString('base64'),
+        };
+      }
+      return { ...rest, apiKey };
+    }
+    if (typeof apiKeyEncrypted === 'string' && apiKeyEncrypted) {
+      return { ...rest, apiKeyEncrypted };
+    }
+    return rest;
+  }
+
   readModelsConfig() {
     try {
       const parsed = readJson(this.modelsPath, {}, validModels);
-      this.lastModelsReadError = null;
+      const keyErrors = [];
+      const providers = [];
+      if (Array.isArray(parsed.providers)) {
+        for (const rawProvider of parsed.providers) {
+          const { provider, error } = this._decryptProvider(rawProvider);
+          if (error) keyErrors.push(error);
+          providers.push(provider);
+        }
+      }
+      this.lastModelsReadError = keyErrors.length ? keyErrors.join('；') : null;
       return {
         ...parsed,
         activeId: parsed.activeId || null,
         dailyLimit: Number(parsed.dailyLimit) > 0 ? Number(parsed.dailyLimit) : 40,
         autoPatrolHours: Number(parsed.autoPatrolHours) >= 0 ? Number(parsed.autoPatrolHours) : 0,
-        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+        providers,
       };
     } catch (err) {
       if (err && err.code === 'ENOENT') {
@@ -198,7 +243,13 @@ class AgentEngine {
   }
 
   writeModelsConfig(cfg) {
-    writeJson(this.modelsPath, cfg, validModels);
+    const storageCfg = {
+      ...cfg,
+      providers: Array.isArray(cfg.providers)
+        ? cfg.providers.map((provider) => this._normalizeProviderForStorage(provider))
+        : [],
+    };
+    writeJson(this.modelsPath, storageCfg, validModels);
   }
 
   readUsage() {
@@ -325,6 +376,9 @@ class AgentEngine {
       if (!nextProvider.baseUrl || !nextProvider.model || !nextProvider.apiKey) {
         throw new Error('Base URL、模型名称和 API Key 均不能为空');
       }
+      if (!isAllowedProviderBaseUrl(nextProvider.baseUrl)) {
+        throw new Error('模型 Base URL 仅允许 https://，本地调试仅允许 http://127.0.0.1 或 http://localhost');
+      }
     }
 
     if (existingIdx >= 0) {
@@ -447,19 +501,19 @@ class AgentEngine {
         }
       }
 
-      const useShell = process.platform === 'win32';
-      const spawnCmd =
-        useShell && /\s/.test(provider.command) && !provider.command.startsWith('"')
-          ? `"${provider.command}"`
-          : provider.command;
-      const finalArgs = useShell
-        ? spawnArgs.map((a) => (/\s/.test(a) && !a.startsWith('"') ? `"${a}"` : a))
-        : spawnArgs;
+      let launch;
+      try {
+        launch = resolveSafeCommand(provider.command, spawnArgs);
+      } catch (err) {
+        reject(err);
+        return;
+      }
 
-      const child = spawn(spawnCmd, finalArgs, {
+      const child = spawn(launch.command, launch.args, {
         cwd: sandboxDir,
+        env: { ...process.env, ...launch.env },
         windowsHide: true,
-        shell: useShell,
+        shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
@@ -567,6 +621,10 @@ class AgentEngine {
     }
     if (provider.kind === 'cli') {
       return this.callCliProvider(provider, systemPrompt, userPrompt, signal);
+    }
+
+    if (!isAllowedProviderBaseUrl(provider.baseUrl)) {
+      throw new Error('模型 Base URL 仅允许 https://，本地调试仅允许 http://127.0.0.1 或 http://localhost');
     }
 
     const cfg = this.readModelsConfig();
@@ -783,7 +841,8 @@ class AgentEngine {
   }
 
   async runDeepPatrol(patrolData, deep = false) {
-    if (!patrolData.stale && !patrolData.truncated) this.recordPatrolTime();
+    const sourceTruncated = patrolData.sourceTruncated ?? patrolData.truncated;
+    if (!patrolData.stale && !sourceTruncated) this.recordPatrolTime();
     if (!deep) {
       return { ...patrolData, aiSummary: null };
     }

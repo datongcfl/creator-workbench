@@ -1,10 +1,37 @@
 const fs = require('fs');
 const path = require('path');
+const { renameWithRetry } = require('./guarded-json');
+
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 
 class AuditLog {
-  constructor(userDataDir) {
+  constructor(userDataDir, { maxBytes = DEFAULT_MAX_BYTES } = {}) {
     this.userDataDir = userDataDir;
     this.logPath = path.join(userDataDir, 'github-audit-log.jsonl');
+    this.archivePath = `${this.logPath}.1`;
+    this.maxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_BYTES;
+  }
+
+  rotateIfNeeded(nextBytes) {
+    let size = 0;
+    try {
+      size = fs.statSync(this.logPath).size;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      throw err;
+    }
+    if (size === 0 || size + nextBytes <= this.maxBytes) return;
+    try {
+      fs.rmSync(this.archivePath, { force: true });
+    } catch {
+      // A replacement archive is best effort; failing to remove it should not lose the active log.
+      return;
+    }
+    try {
+      renameWithRetry(this.logPath, this.archivePath);
+    } catch {
+      // Keep appending to the active log if Windows holds a lock during rotation.
+    }
   }
 
   append(entry) {
@@ -26,7 +53,9 @@ class AuditLog {
     };
 
     fs.mkdirSync(this.userDataDir, { recursive: true });
-    fs.appendFileSync(this.logPath, `${JSON.stringify(record)}\n`, 'utf8');
+    const line = `${JSON.stringify(record)}\n`;
+    this.rotateIfNeeded(Buffer.byteLength(line, 'utf8'));
+    fs.appendFileSync(this.logPath, line, 'utf8');
     return record;
   }
 
@@ -80,4 +109,4 @@ class AuditLog {
   }
 }
 
-module.exports = { AuditLog };
+module.exports = { AuditLog, DEFAULT_MAX_BYTES };

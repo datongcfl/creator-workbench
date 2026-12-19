@@ -1,4 +1,4 @@
-const crypto = require('crypto');
+const { timingSafeMatch } = require('./crypto-utils');
 const beta = require('./beta-policy');
 
 const ALLOWED_WRITE_ACTIONS = [
@@ -23,13 +23,6 @@ class WriteAuthorizationError extends Error {
 function isPositiveInt(val) {
   const n = Number(val);
   return Number.isInteger(n) && n > 0;
-}
-
-function timingSafeMatch(expected, actual) {
-  const a = Buffer.from(String(expected || ''), 'utf8');
-  const b = Buffer.from(String(actual || ''), 'utf8');
-  if (a.length === 0 || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
 }
 
 class WriteGateway {

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -8,6 +8,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Code2, FolderOpen, Pencil, Pin, Star } from 'lucide-react';
+import { REPO_STATUS_LABELS } from '../repo-status';
 import type { Density, ListLayout, RepoLocalMeta, RepoMetaPatch, RepoStatus, SurfaceStyle } from '../types';
 
 export interface UnifiedCardItem {
@@ -40,13 +41,6 @@ interface RepoCardProps {
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
-const STATUS_LABEL: Record<RepoStatus, string> = {
-  active: '进行中',
-  maintaining: '维护中',
-  shipped: '已定版',
-  archived: '归档',
-};
-
 const STATUS_VARIANT: Record<RepoStatus, 'success' | 'accent' | 'neutral' | 'warning'> = {
   active: 'success',
   maintaining: 'accent',
@@ -74,6 +68,10 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const [localPathDraft, setLocalPathDraft] = useState(meta?.localPath || '');
   const [saving, setSaving] = useState(false);
   const baseline = useRef({ note: '', localPath: '', status: 'none' });
+
+  useEffect(() => {
+    if (!metaReady) setEditing(false);
+  }, [metaReady]);
 
   const openEditor = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -238,7 +236,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             {currentStatus && (
               <StatusDot
                 variant={STATUS_VARIANT[currentStatus]}
-                label={STATUS_LABEL[currentStatus]}
+                label={REPO_STATUS_LABELS[currentStatus]}
               />
             )}
             <span className="wb-repo-title" title={item.description ? `${item.title} — ${item.description}` : item.title}>
@@ -298,7 +296,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
           {currentStatus && (
             <StatusDot
               variant={STATUS_VARIANT[currentStatus]}
-              label={STATUS_LABEL[currentStatus]}
+              label={REPO_STATUS_LABELS[currentStatus]}
             />
           )}
           <span className="wb-repo-title" title={item.title}>
@@ -308,7 +306,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
 
         <div className="wb-repo-badges">
           {currentStatus && (
-            <Badge label={STATUS_LABEL[currentStatus]} variant="neutral" />
+            <Badge label={REPO_STATUS_LABELS[currentStatus]} variant="neutral" />
           )}
           {item.visibilityLabel && (
             <span className="wb-vis-tag">{item.visibilityLabel}</span>

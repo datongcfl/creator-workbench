@@ -1,6 +1,6 @@
 export type ViewMode = 'overview' | 'split' | 'github';
 
-export type LeftSection = 'repos' | 'inbox' | 'patrol' | 'gate' | 'parts' | 'models';
+export type LeftSection = 'repos' | 'inbox' | 'patrol' | 'parts' | 'models';
 
 export type ThemeSlug = 'neutral' | 'stone' | 'chocolate' | 'gothic' | 'matcha';
 
@@ -176,6 +176,8 @@ export interface PatrolReport {
   stale?: boolean;
   staleError?: string | null;
   truncated?: boolean;
+  sourceTruncated?: boolean;
+  findingsTruncated?: boolean;
   truncationWarning?: string | null;
   totalRepos: number;
   openPrs: number;
@@ -495,7 +497,6 @@ export interface WorkbenchAPI {
   setMode: (mode: ViewMode) => void;
   setRightHost: (host: 'github' | 'panel') => void;
   setSplitWidth: (width: number) => void;
-  openThemeMenu: () => void;
   setTheme: (slug: ThemeSlug) => void;
   setColorMode: (mode: ColorMode) => void;
   updatePrefs: (patch: Partial<UiPrefs>) => void;
@@ -553,7 +554,7 @@ export interface WorkbenchAPI {
     auditRecorded?: boolean;
     auditWarning?: string;
   }>;
-  runPatrol: (deep?: boolean) => Promise<PatrolReport>;
+  runPatrol: (deep?: boolean, forceRefresh?: boolean) => Promise<PatrolReport>;
   createGitHubIssue: (params: { repo: string; title: string; body: string }) => Promise<{
     ok: boolean;
     url: string;
@@ -568,26 +569,8 @@ export interface WorkbenchAPI {
     auditWarning?: string;
   }>;
   getModelConfig: () => Promise<ModelConfigPublic>;
-  saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
-  deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;
-  setActiveModel: (id: string) => Promise<ModelConfigPublic>;
-  testModelProvider: (id: string) => Promise<{ ok: boolean; latencyMs?: number; reply?: string; error?: string }>;
   updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number }) => Promise<ModelConfigPublic>;
-  detectLocalClis: () => Promise<LocalCliCandidate[]>;
-  getMcpConfig: () => Promise<McpConfigPublic>;
-  saveMcpServer: (server: { id?: string; name: string; command: string; args: string[] | string }) => Promise<McpConfigPublic>;
-  deleteMcpServer: (id: string) => Promise<McpConfigPublic>;
-  probeMcpServer: (id: string) => Promise<McpProbeResult>;
-  callMcpTool: (id: string, toolName: string, args?: Record<string, unknown>) => Promise<unknown>;
-  probeWorkbenchMcp: () => Promise<McpProbeResult>;
-  getRepoContext: (repo: string) => Promise<RepoContextData>;
-  getGateConfig: () => Promise<GateConfigPublic>;
-  runGate: (params: GateRunParams) => Promise<GateRecord>;
-  abortGate: (runId?: string) => Promise<{ ok: boolean; abortedRunId?: string }>;
-  saveGateDecision: (recordId: string, disputeChoice: 'a' | 'b' | 'hold' | null) => Promise<GateRecord[]>;
-  deleteGateHistory: (recordId: string) => Promise<GateRecord[]>;
   getAuditLog: (params?: { limit?: number; repo?: string }) => Promise<AuditLogResponse>;
-  onGateProgress: (callback: (progress: GateProgressEvent) => void) => () => void;
 }
 
 declare global {

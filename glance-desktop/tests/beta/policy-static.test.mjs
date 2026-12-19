@@ -31,6 +31,6 @@ test('standalone MCP exits before local record resolution', () => {
 test('Beta guard logging does not append to the separate legacy audit archive', () => {
   const main = source('main.js');
   const bridge = source('../glance-github/github-bridge.mjs');
-  assert.match(main, /new AuditLog\(path.join\(userDataDir, 'audit-beta-safety'\)\)/);
+  assert.doesNotMatch(main, /new AuditLog\(path.join\(userDataDir, 'audit-beta-safety'\)\)/);
   assert.match(bridge, /new AuditLog\(join\(userDataDir, 'audit-beta-safety'\)\)/);
 });

@@ -409,6 +409,143 @@ test('parts show unknown collection state and partial-source warning rather than
   assert.equal(banner.props.description, '收藏清单仅取近期60项');
 });
 
+test('App keeps metadata editable after transient save failures and fails only on config read errors', async () => {
+  const unsub = () => noop;
+  let saves = 0;
+  const app = component('App', {
+    loadDashboardData: async () => ({
+      state: 'complete', summary: { owner: 'sample', totalRepos: 1, publicCount: 1, privateCount: 0, recentStarsCount: 0 },
+      repos: { items: [{ id: 1, name: 'repo', description: '', language: 'TypeScript', stars: 1, starsText: '1', updatedText: '刚刚', updatedAt: '2026-01-01T00:00:00Z', url: 'https://github.com/sample/repo', isPrivate: false, visibilityLabel: '公开' }] },
+      stars: null, activity: null, inbox: null, inboxError: null,
+    }),
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getModelConfig: async () => null,
+    getRepoMeta: async () => ({ 'repo:1': { note: 'old' } }),
+    saveRepoMeta: async () => {
+      saves += 1;
+      if (saves === 1) throw new Error('temporary disk busy');
+      if (saves === 2) throw new Error('CONFIG_READ_FAILED|damaged config');
+      const err = new Error('code-only failure');
+      err.code = 'CONFIG_READ_FAILED';
+      throw err;
+    },
+  });
+  for (let i = 0; i < 4; i += 1) { app.render(); await app.effects(); }
+  const props = () => nodes(app.render()).find(n => n.type === 'WorkspacePane').props;
+  assert.equal(props().repoMetaPhase, 'ready');
+  await assert.rejects(props().onSaveMeta('repo:1', { note: 'draft' }), /temporary disk busy/);
+  app.render();
+  assert.equal(props().repoMetaPhase, 'ready');
+  assert.match(props().repoMetaError, /temporary disk busy/);
+  await assert.rejects(props().onSaveMeta('repo:1', { note: 'draft 2' }), /CONFIG_READ_FAILED\|damaged config/);
+  app.render();
+  assert.equal(props().repoMetaPhase, 'failed');
+  assert.equal(props().repoMetaError, 'damaged config');
+  props().onRetryRepoMeta();
+  for (let i = 0; i < 3; i += 1) { app.render(); await app.effects(); }
+  assert.equal(props().repoMetaPhase, 'ready');
+  await assert.rejects(props().onSaveMeta('repo:1', { note: 'draft 3' }), /code-only failure/);
+  app.render();
+  assert.equal(props().repoMetaPhase, 'failed');
+  assert.equal(props().repoMetaError, 'code-only failure');
+});
+
+test('App clears a previous summary when the next successful response omits it', async () => {
+  const unsub = () => noop;
+  let calls = 0;
+  const app = component('App', {
+    loadDashboardData: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { state: 'complete', summary: { owner: 'stale-owner', totalRepos: 3 },
+          repos: null, stars: null, activity: null, inbox: null, inboxError: null };
+      }
+      return { state: 'failed', dataError: '仓库暂不可用', summary: null,
+        repos: null, stars: null, activity: null, inbox: null, inboxError: null };
+    },
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getModelConfig: async () => null,
+  });
+  for (let i = 0; i < 3; i += 1) { app.render(); await app.effects(); }
+  assert.equal(nodes(app.render()).find(n => n.type === 'WorkspacePane').props.summary.owner, 'stale-owner');
+  await nodes(app.render()).find(n => n.type === 'TopBar').props.onRefreshData();
+  await tick();
+  assert.equal(nodes(app.render()).find(n => n.type === 'WorkspacePane').props.summary, null);
+});
+
+test('App clears the previous summary when dashboard IPC rejects outright', async () => {
+  const unsub = () => noop;
+  let calls = 0;
+  const app = component('App', {
+    loadDashboardData: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { state: 'complete', summary: { owner: 'stale-owner', totalRepos: 3 },
+          repos: null, stars: null, activity: null, inbox: null, inboxError: null };
+      }
+      throw new Error('bridge crashed');
+    },
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getModelConfig: async () => null,
+  });
+  for (let i = 0; i < 3; i += 1) { app.render(); await app.effects(); }
+  assert.equal(nodes(app.render()).find(n => n.type === 'WorkspacePane').props.summary.owner, 'stale-owner');
+  await nodes(app.render()).find(n => n.type === 'TopBar').props.onRefreshData();
+  await tick();
+  const props = nodes(app.render()).find(n => n.type === 'WorkspacePane').props;
+  assert.equal(props.summary, null);
+  assert.match(props.dataError, /无法连接本地工作台服务/);
+});
+
+test('RepoCard closes its open editor when metadata becomes unavailable', async () => {
+  const view = component('RepoCard', { openFolder: async () => '' });
+  let tree = view.render(repoProps({ meta: {}, metaReady: true }));
+  await button(tree, '备注与目录').props.onClick({ stopPropagation: noop });
+  tree = view.render(repoProps({ meta: {}, metaReady: true }));
+  assert.ok(nodes(tree).some(n => n.type === 'TextInput' && n.props.label === '项目中文备注'));
+  view.render(repoProps({ meta: {}, metaReady: false }));
+  await view.effects();
+  tree = view.render(repoProps({ meta: {}, metaReady: false }));
+  assert.equal(nodes(tree).some(n => n.type === 'TextInput' && n.props.label === '项目中文备注'), false);
+});
+
+test('parts and legacy preview ignore late responses after unmount', async () => {
+  const partsDeferred = deferred();
+  const parts = component('PartsHunterPane', { huntParts: () => partsDeferred.promise });
+  const partsProps = { repos: [], onNotify: noop, onOpenUrl: noop };
+  let partsTree = parts.render(partsProps);
+  await parts.effects();
+  const input = nodes(partsTree).find(n => n.props.label === '搜索开源配件');
+  input.props.onChange('widget');
+  partsTree = parts.render(partsProps);
+  button(partsTree, '找配件').props.onClick();
+  parts.unmount();
+  partsDeferred.resolve({ mode: 'rule', effectiveQuery: 'widget', items: [{ fullName: 'late/part', starsText: '1', description: '', language: '', url: 'https://example.invalid' }], truncated: false });
+  await tick();
+  partsTree = parts.render(partsProps);
+  assert.equal(text(partsTree).includes('late/part'), false);
+
+  const legacyDeferred = deferred();
+  const legacy = component('LegacyRepoRecovery', { previewLegacyRepoMeta: () => legacyDeferred.promise });
+  const legacyProps = { onConfirm: async () => {} };
+  let legacyTree = legacy.render(legacyProps);
+  await legacy.effects();
+  button(legacyTree, '预览旧备注').props.onClick();
+  legacy.unmount();
+  legacyDeferred.resolve({ revision: 'r1', owner: 'sample', candidates: [{ legacyKey: 'repo:late', repoKey: 'repo:9', repoName: 'late-repo', fields: {} }], skipped: [] });
+  await tick();
+  legacyTree = legacy.render(legacyProps);
+  assert.equal(text(legacyTree).includes('late-repo'), false);
+});
+
+test('inbox reject failure refreshes audit log and keyboard scrolling stays in an effect', () => {
+  const inbox = readFileSync(new URL('../../renderer/src/components/InboxPane.tsx', import.meta.url), 'utf8');
+  assert.match(inbox, /catch \(err\) \{\s*await loadAuditLog\(\);/);
+  assert.match(inbox, /return \(\) => \{ inboxRequest\.current\+\+; reviewRequest\.current\+\+; auditRequest\.current\+\+; \};/);
+  const workspace = readFileSync(new URL('../../renderer/src/components/WorkspacePane.tsx', import.meta.url), 'utf8');
+  assert.match(workspace, /useEffect\(\(\) => \{\s*if \(kbdIndex < 0\) return;[\s\S]*?scrollIntoView\(\{ block: 'nearest' \}\)[\s\S]*?\}, \[kbdIndex\]\);/);
+});
+
 test('default and small typography retain the agreed minimums and narrow notices are not ellipsized', () => {
   const css = readFileSync(new URL('../../renderer/src/styles/app.css', import.meta.url), 'utf8');
   const scale = name => css.match(new RegExp('\\.wb-shell\\[data-font-scale="' + name + '"\\] \\{([^}]+)\\}'))?.[1];

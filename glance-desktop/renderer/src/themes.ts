@@ -4,6 +4,7 @@ import { stoneTheme } from '@astryxdesign/theme-stone/built';
 import { chocolateTheme } from '@astryxdesign/theme-chocolate/built';
 import { gothicTheme } from '@astryxdesign/theme-gothic/built';
 import { matchaTheme } from '@astryxdesign/theme-matcha/built';
+import { DARK_ONLY_THEMES, VALID_THEMES } from '../../theme-registry.js';
 import type { Density, FontPreset, FontScale, SortBy, ThemeSlug } from './types';
 
 export interface ThemeMeta {
@@ -17,6 +18,8 @@ export interface ThemeMeta {
   };
   theme: DefinedTheme;
 }
+
+export const THEME_SLUGS = VALID_THEMES as ThemeSlug[];
 
 export const ASTRYX_THEMES: Record<ThemeSlug, ThemeMeta> = {
   neutral: {
@@ -40,7 +43,7 @@ export const ASTRYX_THEMES: Record<ThemeSlug, ThemeMeta> = {
   gothic: {
     label: '深蓝灰',
     desc: '纯暗沉稳',
-    darkOnly: true,
+    darkOnly: DARK_ONLY_THEMES.includes('gothic'),
     swatch: { bg: '#11151d', card: '#1a202c', accent: '#9bb3d6' },
     theme: gothicTheme,
   },

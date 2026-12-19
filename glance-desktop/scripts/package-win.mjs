@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -31,6 +31,21 @@ try {
     cwd: desktop, stdio: 'inherit',
   });
   cpSync(dirname(electron), stage, { recursive: true });
+  // PowerShell Compress-Archive rejects timestamps before 1980 (Electron's dist
+  // files carry the 1980-01-01 UTC zip epoch, which is 1979 in negative UTC offsets).
+  const normalizedTime = new Date();
+  const normalizeTree = (entry) => {
+    try {
+      if (lstatSync(entry).isSymbolicLink()) return;
+      utimesSync(entry, normalizedTime, normalizedTime);
+      if (lstatSync(entry).isDirectory()) {
+        for (const child of readdirSync(entry)) normalizeTree(join(entry, child));
+      }
+    } catch {
+      // Best-effort: only fixes archive timestamp compatibility.
+    }
+  };
+  normalizeTree(stage);
   const resources = join(stage, 'resources');
   rmSync(join(resources, 'default_app.asar'), { force: true });
   const app = join(resources, 'app');

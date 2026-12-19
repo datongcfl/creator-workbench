@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs",
     "start": "electron .",
-    "smoke": "electron . --smoke-test",
+    "smoke": "node scripts/smoke-beta.mjs",
     "test:beta": "node --test tests/beta/*.test.mjs",
     "package:win": "node scripts/package-win.mjs",
     "smoke:beta": "node scripts/smoke-beta.mjs",

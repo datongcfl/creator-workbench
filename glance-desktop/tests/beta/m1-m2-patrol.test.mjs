@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
+import http from 'node:http';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createBridge, startBridgeServer } from '../../../glance-github/github-bridge.mjs';
@@ -55,6 +56,32 @@ const enablePolicy = (userData, accountId, repoId, patch = {}) => memory.savePat
   },
 );
 
+const writeFakeCli = (dir, name, scriptBody) => {
+  if (process.platform === 'win32') {
+    const shim = path.join(dir, `${name}.cmd`);
+    const entry = path.join(dir, 'node_modules', name, 'bin', `${name}.js`);
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, scriptBody);
+    fs.writeFileSync(shim, `@"%~dp0node_modules\\${name}\\bin\\${name}.js" %*\r\n`);
+    return shim;
+  }
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, `#!/usr/bin/env node\n${scriptBody}\n`);
+  fs.chmodSync(file, 0o755);
+  return file;
+};
+
+const cliCaptureScript = (capturePath, output) => [
+  "const fs = require('node:fs');",
+  "let input = '';",
+  "process.stdin.setEncoding('utf8');",
+  "process.stdin.on('data', (chunk) => { input += chunk; });",
+  "process.stdin.on('end', () => {",
+  `  fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ args: process.argv.slice(2), input, cwd: process.cwd() }));`,
+  `  process.stdout.write(${JSON.stringify(output)});`,
+  '});',
+].join('\n');
+
 // ---------------------------------------------------------------------------
 // M1: policy, CLI presets, safe spawn and credential storage
 // ---------------------------------------------------------------------------
@@ -65,6 +92,7 @@ test('M1 policy and agy preset enable model planning while keeping writes and MC
     readOnly: true,
     allowGitHubWrites: false,
     allowModels: true,
+    allowDualGate: false,
     allowMcp: false,
   });
   assert.equal(SAFE_WINDOWS_SHIMS.has('agy'), true);
@@ -639,6 +667,29 @@ test('M2 baseline marks new and recurring jobs and refuses overwrite on truncate
   assert.equal(regeneratedB.delta, 'recurring');
   assert.equal(result.deltaSummary.recurringCount, 1);
   assert.equal(result.deltaSummary.newCount, 0);
+  const baselinePruned = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+  assert.equal(baselinePruned.findingFingerprints[planner.fingerprintFinding('repo:301', 'bugfix', fA)], undefined);
+  assert.ok(baselinePruned.findingFingerprints[planner.fingerprintFinding('repo:301', 'bugfix', fB)]);
+  const activeA = result.jobs.find((job) => job.title === '修复 A' && job.status === 'ready');
+  assert.ok(activeA);
+  planner.updateMaintenanceJob({
+    userDataDir: userData,
+    accountId: '301',
+    jobId: activeA.id,
+    status: 'dismissed',
+    now: () => new Date('2026-12-18T05:30:00.000Z'),
+  });
+  result = await planner.generatePatrolJobs({
+    userDataDir: userData,
+    accountId: '301',
+    report: reportOf([fA]),
+    repos,
+    repoMeta,
+    now: () => new Date('2026-12-18T06:00:00.000Z'),
+  });
+  const regeneratedA = result.jobs.find((job) => job.title === '修复 A' && job.status === 'ready');
+  assert.ok(regeneratedA);
+  assert.equal(regeneratedA.delta, 'new');
 });
 
 test('M2 active fingerprints never create duplicate ready or dispatched jobs', async (t) => {
@@ -685,6 +736,10 @@ test('M2 active fingerprints never create duplicate ready or dispatched jobs', a
     now: () => new Date('2026-12-18T00:04:00.000Z'),
   });
   result = await run(5);
+  assert.equal(result.jobs.length, 1);
+  assert.equal(result.jobs[0].status, 'accepted');
+  assert.equal(result.deltaSummary.candidateCount, 0);
+  result = await run(8 * 24 * 60);
   assert.equal(result.jobs.length, 2);
   const nextJob = result.jobs.find((job) => job.id !== firstId);
   assert.equal(nextJob.status, 'ready');
@@ -732,6 +787,9 @@ test('M2 rejection guardrail flows into next handoff and AI user prompt with rec
   assert.equal(storedGuardrails.byRepo['repo:501'][0].rule, guardrailText);
 
   result = await run(2);
+  assert.equal(result.jobs.length, 1);
+  assert.equal(result.jobs.some((job) => job.status === 'ready'), false);
+  result = await run(8 * 24);
   assert.equal(result.jobs.length, 2);
   const nextJob = result.jobs.find((job) => job.status === 'ready');
   assert.ok(nextJob.brief.guardrailsApplied.includes(guardrailText));
@@ -743,12 +801,12 @@ test('M2 rejection guardrail flows into next handoff and AI user prompt with rec
     accountId: '501',
     jobId: nextJob.id,
     status: 'dismissed',
-    now: () => new Date(baseNow + 2.5 * 3600000),
+    now: () => new Date(baseNow + (8 * 24 + 0.5) * 3600000),
   });
 
   let captured = null;
   const provider = { id: 'p-ai', name: 'Synthetic Planner' };
-  const aiResult = await run(3, {
+  const aiResult = await run(8 * 24 + 1, {
     useAi: true,
     provider,
     callProvider: async (p, systemPrompt, userPrompt, maxTokens) => {
@@ -879,6 +937,640 @@ test('M2 AI failures, invalid payloads and timeouts fall back to rule jobs with 
   assert.equal(noProvider.aiUsed, false);
   assert.match(noProvider.aiError, /未配置默认模型或本机 CLI/);
   assert.equal(noProvider.jobs.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Review regression coverage (Blockers, Majors and Nits)
+// ---------------------------------------------------------------------------
+
+test('M1 CLI handles early stdin close without EPIPE crash and caps output at 2MB', async (t) => {
+  const engine = new AgentEngine(scratch(t));
+  const exitDir = scratch(t, 'wb-cli-exit-');
+  const exitShim = writeFakeCli(exitDir, 'agy', 'process.exit(0);');
+  const baseProvider = {
+    kind: 'cli',
+    preset: 'agy',
+    name: 'Exit CLI',
+    command: exitShim,
+    args: ['--mode', 'plan'],
+  };
+  await assert.rejects(
+    engine.callCliProvider(baseProvider, 'SYSTEM', 'X'.repeat(512 * 1024)),
+    /未返回有效输出|退出码/,
+  );
+
+  const floodDir = scratch(t, 'wb-cli-flood-');
+  const floodShim = writeFakeCli(floodDir, 'agy', [
+    "const chunk = 'A'.repeat(64 * 1024);",
+    'for (let i = 0; i < 40; i += 1) process.stdout.write(chunk);',
+    'setTimeout(() => {}, 5000);',
+  ].join('\n'));
+  await assert.rejects(
+    engine.callCliProvider({ ...baseProvider, command: floodShim }, 'SYSTEM', 'USER'),
+    /2MB/,
+  );
+});
+
+test('M1 CLI forces read-only flags and aligns detection with safe resolution', async (t) => {
+  const engine = new AgentEngine(scratch(t));
+  const codexDir = scratch(t, 'wb-cli-codex-');
+  const codexCapture = path.join(codexDir, 'capture.json');
+  const codexShim = writeFakeCli(codexDir, 'codex', cliCaptureScript(codexCapture, 'CODEX_OK'));
+  const codexReply = await engine.callCliProvider({
+    kind: 'cli',
+    preset: 'codex',
+    name: 'Fake Codex',
+    command: codexShim,
+    args: ['-s', 'danger-full-access', '--sandbox=workspace-write'],
+  }, 'SYSTEM', 'USER');
+  assert.equal(codexReply, 'CODEX_OK');
+  const codexCaptured = JSON.parse(fs.readFileSync(codexCapture, 'utf8'));
+  const sandboxIndex = codexCaptured.args.indexOf('-s');
+  assert.ok(sandboxIndex >= 0);
+  assert.equal(codexCaptured.args[sandboxIndex + 1], 'read-only');
+  assert.equal(codexCaptured.args.includes('danger-full-access'), false);
+  assert.equal(codexCaptured.args.some((arg) => arg === '--sandbox' || arg.startsWith('--sandbox=')), false);
+
+  const agyDir = scratch(t, 'wb-cli-agy-');
+  const agyCapture = path.join(agyDir, 'capture.json');
+  const agyShim = writeFakeCli(agyDir, 'agy', cliCaptureScript(agyCapture, 'AGY_OK'));
+  const agyReply = await engine.callCliProvider({
+    kind: 'cli',
+    preset: 'custom',
+    name: 'Fake Antigravity',
+    command: agyShim,
+    args: ['--mode=build', '-p'],
+  }, 'SYSTEM', 'USER');
+  assert.equal(agyReply, 'AGY_OK');
+  assert.deepEqual(JSON.parse(fs.readFileSync(agyCapture, 'utf8')).args, ['--mode', 'plan', '--output-format', 'text', '-p']);
+
+  if (process.platform === 'win32') {
+    const binDir = scratch(t, 'wb-path-');
+    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') || 'PATH';
+    const originalPath = process.env[pathKey];
+    t.after(() => { process.env[pathKey] = originalPath; });
+    const shim = path.join(binDir, 'agy.cmd');
+    fs.writeFileSync(shim, '@echo off\r\n"C:\\tools\\agy.exe" %*\r\n');
+    process.env[pathKey] = `${binDir};${originalPath}`;
+    assert.equal(engine.detectLocalClis().some((item) => item.preset === 'agy'), false);
+    const entry = path.join(binDir, 'node_modules', 'agy', 'bin', 'agy.js');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, 'process.stdout.write("ok");');
+    fs.writeFileSync(shim, '@"%~dp0node_modules\\agy\\bin\\agy.js" %*\r\n');
+    const detected = engine.detectLocalClis().find((item) => item.preset === 'agy');
+    assert.ok(detected);
+    assert.equal(fs.realpathSync.native(detected.resolvedPath).toLowerCase(), fs.realpathSync.native(shim).toLowerCase());
+  }
+});
+
+test('M1 cloud callProvider forbids redirects and validates model input', async (t) => {
+  const engine = new AgentEngine(scratch(t));
+  for (const bad of [null, 'text', []]) {
+    assert.throws(() => engine.saveModelProvider(bad), /模型配置参数无效/);
+  }
+  const baseProvider = {
+    id: 'p-cloud',
+    kind: 'api',
+    name: 'Synthetic Cloud',
+    baseUrl: 'https://api.example.com/v1',
+    model: 'demo',
+    apiKey: 'sk-synthetic',
+  };
+  let redirected = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${server.address().port}/redirected` });
+      res.end();
+      return;
+    }
+    redirected += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: 'SHOULD_NOT_FOLLOW' } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const port = server.address().port;
+  await assert.rejects(
+    engine.callProvider({ ...baseProvider, baseUrl: `http://127.0.0.1:${port}/v1` }, 'SYSTEM', 'USER'),
+  );
+  assert.equal(redirected, 0);
+
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let seenInit = null;
+  globalThis.fetch = async (_url, init) => {
+    seenInit = init;
+    return { ok: false, status: 502, text: async () => 'bad gateway' };
+  };
+  await assert.rejects(engine.callProvider(baseProvider, 'SYSTEM', 'USER'), /模型接口返回 502/);
+  assert.equal(seenInit.redirect, 'error');
+});
+
+test('M2 AI planning injects active rules and filters hidden AI jobs without swallowing findings', async (t) => {
+  const userData = scratch(t);
+  const repos = [{ id: 701, name: 'alpha' }];
+  const repoMeta = { 'repo:701': { status: 'active' } };
+  enablePolicy(userData, '701', 701, { scopes: ['bugfix'] });
+  const f1 = finding({ repo: 'alpha', id: 'p0-ai-1', title: '修复一', reason: '原因一' });
+  const f2 = finding({ repo: 'alpha', id: 'p0-ai-2', title: '修复二', reason: '原因二' });
+  const f3 = finding({ repo: 'alpha', id: 'p0-ai-3', title: '修复三', reason: '原因三' });
+  const fp3 = planner.fingerprintFinding('repo:701', 'bugfix', f3);
+  const baseMs = Date.parse('2026-12-18T00:00:00.000Z');
+  memory.savePatrolRule(userData, '701', {
+    id: 'snooze-ai',
+    repoKey: 'repo:701',
+    category: 'bugfix',
+    fingerprint: fp3,
+    action: 'snooze',
+    until: new Date(baseMs + 7 * 24 * 3600 * 1000).toISOString(),
+    reason: 'AI 也要遵守暂缓',
+  });
+  let capturedPrompt = null;
+  const result = await planner.generatePatrolJobs({
+    userDataDir: userData,
+    accountId: '701',
+    report: reportOf([f1, f2, f3]),
+    repos,
+    repoMeta,
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    now: () => new Date(baseMs),
+    callProvider: async (_p, _s, userPrompt, _maxTokens, signal) => {
+      capturedPrompt = userPrompt;
+      assert.ok(signal instanceof AbortSignal);
+      return JSON.stringify({
+        jobs: [
+          { repoKey: 'repo:701', category: 'bugfix', priority: 'P1', title: '修复一', rationale: 'AI 解释一' },
+          { repoKey: 'repo:701', category: 'bugfix', priority: 'P1', title: '修复三', rationale: 'AI 尝试恢复已暂缓项' },
+        ],
+      });
+    },
+  });
+  assert.ok(capturedPrompt.includes('生效降噪规则'));
+  assert.ok(capturedPrompt.includes(fp3));
+  assert.ok(capturedPrompt.includes('AI 也要遵守暂缓'));
+  assert.equal(result.aiUsed, true);
+  const titles = result.jobs.map((job) => job.title);
+  assert.ok(titles.includes('修复一'));
+  assert.ok(titles.includes('修复二'));
+  assert.equal(titles.includes('修复三'), false);
+  assert.ok(result.deltaSummary.suppressedCount >= 1);
+});
+
+test('M2 unmatched AI jobs use title fingerprints and wildcard ignore blocks them', async (t) => {
+  const userData = scratch(t);
+  const repos = [{ id: 702, name: 'alpha' }];
+  const repoMeta = { 'repo:702': { status: 'active' } };
+  enablePolicy(userData, '702', 702, { scopes: ['bugfix'] });
+  const baseMs = Date.parse('2026-12-18T00:00:00.000Z');
+  const result = await planner.generatePatrolJobs({
+    userDataDir: userData,
+    accountId: '702',
+    report: reportOf([]),
+    repos,
+    repoMeta,
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    now: () => new Date(baseMs),
+    callProvider: async () => JSON.stringify({
+      jobs: [
+        { repoKey: 'repo:702', category: 'bugfix', priority: 'P2', title: 'AI 补充一', rationale: '新发现一' },
+        { repoKey: 'repo:702', category: 'bugfix', priority: 'P2', title: ' ai   补充一 ', rationale: '重复标题' },
+        { repoKey: 'repo:702', category: 'bugfix', priority: 'P2', title: 'AI 补充二', rationale: '新发现二' },
+      ],
+    }),
+  });
+  assert.equal(result.aiUsed, true);
+  assert.equal(result.jobs.length, 2);
+  const first = result.jobs.find((job) => job.title === 'AI 补充一');
+  const second = result.jobs.find((job) => job.title === 'AI 补充二');
+  assert.ok(first && second);
+  assert.notEqual(first.fingerprint, second.fingerprint);
+
+  const ignoredData = scratch(t);
+  enablePolicy(ignoredData, '703', 703, { scopes: ['bugfix'] });
+  memory.savePatrolRule(ignoredData, '703', {
+    id: 'ignore-all-ai',
+    repoKey: 'repo:703',
+    category: 'bugfix',
+    fingerprint: '*',
+    action: 'ignore',
+    until: null,
+    reason: '整类忽略',
+  });
+  const ignored = await planner.generatePatrolJobs({
+    userDataDir: ignoredData,
+    accountId: '703',
+    report: reportOf([finding({ repo: 'alpha', id: 'p0-ignored-ai' })]),
+    repos: [{ id: 703, name: 'alpha' }],
+    repoMeta: { 'repo:703': { status: 'active' } },
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    now: () => new Date(baseMs),
+    callProvider: async () => JSON.stringify({
+      jobs: [{ repoKey: 'repo:703', category: 'bugfix', priority: 'P1', title: 'AI 新告警', rationale: '应被规则拦截' }],
+    }),
+  });
+  assert.equal(ignored.jobs.length, 0);
+  assert.equal(ignored.aiUsed, false);
+  assert.match(ignored.aiError, /未返回可用/);
+  assert.ok(ignored.deltaSummary.suppressedCount >= 1);
+});
+
+test('M2 async AI generation merges concurrent updates and cancellation prevents writes', async (t) => {
+  const baseMs = Date.parse('2026-12-18T00:00:00.000Z');
+  const baseIso = new Date(baseMs).toISOString();
+  const makeStarted = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  // A: concurrent accept + guardrail during AI wait must be preserved.
+  const userData = scratch(t);
+  enablePolicy(userData, '801', 801, { scopes: ['bugfix'] });
+  const repos = [{ id: 801, name: 'alpha' }];
+  const repoMeta = { 'repo:801': { status: 'active' } };
+  const f = finding({ repo: 'alpha', id: 'p0-concurrent', title: '并发修复' });
+  const pre = await planner.generatePatrolJobs({
+    userDataDir: userData,
+    accountId: '801',
+    report: reportOf([f]),
+    repos,
+    repoMeta,
+    now: () => new Date(baseMs),
+  });
+  const jobId = pre.jobs[0].id;
+  const startedA = makeStarted();
+  let releaseA;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const pendingA = planner.generatePatrolJobs({
+    userDataDir: userData,
+    accountId: '801',
+    report: reportOf([f]),
+    repos,
+    repoMeta,
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    now: () => new Date(baseMs + 3600000),
+    callProvider: async () => {
+      startedA.resolve();
+      await gateA;
+      return JSON.stringify({
+        jobs: [{ repoKey: 'repo:801', category: 'bugfix', priority: 'P1', title: '并发修复', rationale: 'AI 生成' }],
+      });
+    },
+  });
+  await startedA.promise;
+  planner.updateMaintenanceJob({
+    userDataDir: userData,
+    accountId: '801',
+    jobId,
+    status: 'accepted',
+    feedbackNote: '并发完成',
+    now: () => new Date(baseMs + 30 * 60000),
+  });
+  memory.saveRepoGuardrail(userData, '801', 'repo:801', { rule: '并发红线' });
+  releaseA();
+  const resultA = await pendingA;
+  assert.equal(resultA.jobs.length, 1);
+  assert.equal(resultA.jobs[0].status, 'accepted');
+  assert.equal(memory.readMemoryFile(userData, '801', 'jobs').jobs[0].status, 'accepted');
+  assert.equal(memory.readMemoryFile(userData, '801', 'guardrails').byRepo['repo:801'][0].rule, '并发红线');
+
+  // B: concurrent ignore rule + dismiss must win over stale generation snapshot.
+  const userDataB = scratch(t);
+  enablePolicy(userDataB, '802', 802, { scopes: ['bugfix'] });
+  const reposB = [{ id: 802, name: 'alpha' }];
+  const repoMetaB = { 'repo:802': { status: 'active' } };
+  const fB = finding({ repo: 'alpha', id: 'p0-concurrent-b', title: '并发忽略' });
+  const preB = await planner.generatePatrolJobs({
+    userDataDir: userDataB,
+    accountId: '802',
+    report: reportOf([fB]),
+    repos: reposB,
+    repoMeta: repoMetaB,
+    now: () => new Date(baseMs),
+  });
+  const startedB = makeStarted();
+  let releaseB;
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const pendingB = planner.generatePatrolJobs({
+    userDataDir: userDataB,
+    accountId: '802',
+    report: reportOf([fB]),
+    repos: reposB,
+    repoMeta: repoMetaB,
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    now: () => new Date(baseMs + 3600000),
+    callProvider: async () => {
+      startedB.resolve();
+      await gateB;
+      return JSON.stringify({
+        jobs: [{ repoKey: 'repo:802', category: 'bugfix', priority: 'P1', title: '并发忽略', rationale: 'AI 生成' }],
+      });
+    },
+  });
+  await startedB.promise;
+  memory.savePatrolRule(userDataB, '802', {
+    id: 'concurrent-ignore',
+    repoKey: 'repo:802',
+    category: 'bugfix',
+    fingerprint: '*',
+    action: 'ignore',
+    until: null,
+    reason: '并发忽略',
+  });
+  planner.updateMaintenanceJob({
+    userDataDir: userDataB,
+    accountId: '802',
+    jobId: preB.jobs[0].id,
+    status: 'dismissed',
+    now: () => new Date(baseMs + 30 * 60000),
+  });
+  releaseB();
+  const resultB = await pendingB;
+  assert.equal(resultB.jobs.length, 1);
+  assert.equal(resultB.jobs[0].status, 'dismissed');
+  assert.equal(memory.readMemoryFile(userDataB, '802', 'rules').rules.length, 1);
+  assert.equal(memory.readMemoryFile(userDataB, '802', 'jobs').jobs[0].status, 'dismissed');
+  assert.ok(resultB.deltaSummary.suppressedCount >= 1);
+
+  // C: account switch/cancellation during AI wait must abort and write nothing.
+  const userDataC = scratch(t);
+  enablePolicy(userDataC, '803', 803, { scopes: ['bugfix'] });
+  const reposC = [{ id: 803, name: 'alpha' }];
+  const repoMetaC = { 'repo:803': { status: 'active' } };
+  const fC = finding({ repo: 'alpha', id: 'p0-cancel-old', title: '取消前旧项' });
+  const preC = await planner.generatePatrolJobs({
+    userDataDir: userDataC,
+    accountId: '803',
+    report: reportOf([fC]),
+    repos: reposC,
+    repoMeta: repoMetaC,
+    now: () => new Date(baseIso),
+  });
+  const jobsPath = memory.memoryFilePath(userDataC, '803', 'jobs');
+  const baselinePath = memory.memoryFilePath(userDataC, '803', 'baseline');
+  const jobsBefore = fs.readFileSync(jobsPath, 'utf8');
+  const baselineBefore = fs.readFileSync(baselinePath, 'utf8');
+  let cancelled = false;
+  const startedC = makeStarted();
+  let capturedSignal = null;
+  const pendingC = planner.generatePatrolJobs({
+    userDataDir: userDataC,
+    accountId: '803',
+    report: reportOf([finding({ repo: 'alpha', id: 'p0-cancel-new', title: '取消新增项' })]),
+    repos: reposC,
+    repoMeta: repoMetaC,
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    isCancelled: () => cancelled,
+    now: () => new Date(baseMs + 2 * 3600000),
+    callProvider: async (_p, _s, _u, _m, signal) => {
+      capturedSignal = signal;
+      startedC.resolve();
+      await new Promise((resolve) => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort', resolve, { once: true });
+      });
+      return JSON.stringify({
+        jobs: [{ repoKey: 'repo:803', category: 'bugfix', priority: 'P1', title: '取消新增项', rationale: '不应写入' }],
+      });
+    },
+  });
+  await startedC.promise;
+  cancelled = true;
+  await new Promise((resolve, reject) => {
+    if (capturedSignal.aborted) { resolve(); return; }
+    const timer = setTimeout(() => reject(new Error('cancellation signal was not aborted')), 2000);
+    capturedSignal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+  await assert.rejects(pendingC, (err) => {
+    assert.equal(err.code, 'GH_ACCOUNT_CHANGED');
+    assert.match(err.message, /^GH_ACCOUNT_CHANGED\|/);
+    return true;
+  });
+  assert.equal(fs.readFileSync(jobsPath, 'utf8'), jobsBefore);
+  assert.equal(fs.readFileSync(baselinePath, 'utf8'), baselineBefore);
+  assert.equal(preC.jobs.length, 1);
+});
+
+test('M2 AI timeout aborts the provider AbortSignal', async (t) => {
+  const userData = scratch(t);
+  enablePolicy(userData, '804', 804, { scopes: ['bugfix'] });
+  let capturedSignal = null;
+  const result = await planner.generatePatrolJobs({
+    userDataDir: userData,
+    accountId: '804',
+    report: reportOf([finding({ repo: 'alpha', id: 'p0-timeout-signal' })]),
+    repos: [{ id: 804, name: 'alpha' }],
+    repoMeta: { 'repo:804': { status: 'active' } },
+    useAi: true,
+    provider: { id: 'p-ai', name: 'Synthetic AI' },
+    aiTimeoutMs: 20,
+    now: () => new Date('2026-12-18T00:00:00.000Z'),
+    callProvider: (_p, _s, _u, _m, signal) => {
+      capturedSignal = signal;
+      return new Promise(() => {});
+    },
+  });
+  assert.equal(result.aiUsed, false);
+  assert.match(result.aiError, /超时/);
+  assert.ok(capturedSignal);
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(result.jobs.length, 1);
+});
+
+test('M2 terminal suppression covers scanner-deps and dirty fingerprint stays stable', async (t) => {
+  const day = 24 * 3600 * 1000;
+  const baseMs = Date.parse('2026-12-18T00:00:00.000Z');
+  const userData = scratch(t);
+  enablePolicy(userData, '901', 901, { scopes: ['deps'] });
+  const depsScan = async () => ({
+    manifests: ['package.json'],
+    dependencies: ['react@19.0.0'],
+    git: { available: false, dirtyCount: 0, statusLines: [], commits: [] },
+  });
+  const depsBase = {
+    userDataDir: userData,
+    accountId: '901',
+    report: reportOf([]),
+    repos: [{ id: 901, name: 'alpha' }],
+    repoMeta: { 'repo:901': { status: 'active', localPath: 'C:\\synthetic\\repo-901' } },
+    scanRepository: depsScan,
+  };
+  let result = await planner.generatePatrolJobs({ ...depsBase, now: () => new Date(baseMs) });
+  assert.equal(result.jobs.length, 1);
+  const depsJob = result.jobs[0];
+  planner.updateMaintenanceJob({
+    userDataDir: userData,
+    accountId: '901',
+    jobId: depsJob.id,
+    status: 'accepted',
+    feedbackNote: '已升级',
+    now: () => new Date(baseMs + 60000),
+  });
+  result = await planner.generatePatrolJobs({ ...depsBase, now: () => new Date(baseMs + 120000) });
+  assert.equal(result.jobs.length, 1);
+  assert.equal(result.jobs[0].status, 'accepted');
+  assert.equal(result.deltaSummary.candidateCount, 0);
+  result = await planner.generatePatrolJobs({ ...depsBase, now: () => new Date(baseMs + 8 * day) });
+  assert.equal(result.jobs.length, 2);
+  const renewed = result.jobs.find((job) => job.id !== depsJob.id);
+  assert.equal(renewed.status, 'ready');
+  assert.equal(renewed.delta, 'recurring');
+
+  const userData2 = scratch(t);
+  enablePolicy(userData2, '902', 902, { scopes: ['hygiene'] });
+  let statusLines = [' M a.ts'];
+  const dirtyScan = async () => ({
+    manifests: [],
+    dependencies: [],
+    git: { available: true, dirtyCount: statusLines.length, statusLines: [...statusLines], commits: [] },
+  });
+  const dirtyBase = {
+    userDataDir: userData2,
+    accountId: '902',
+    report: reportOf([]),
+    repos: [{ id: 902, name: 'alpha' }],
+    repoMeta: { 'repo:902': { status: 'active', localPath: 'C:\\synthetic\\repo-902' } },
+    scanRepository: dirtyScan,
+  };
+  result = await planner.generatePatrolJobs({ ...dirtyBase, now: () => new Date(baseMs) });
+  assert.equal(result.jobs.length, 1);
+  const dirtyJob = result.jobs[0];
+  planner.updateMaintenanceJob({
+    userDataDir: userData2,
+    accountId: '902',
+    jobId: dirtyJob.id,
+    status: 'dismissed',
+    now: () => new Date(baseMs + 60000),
+  });
+  memory.savePatrolRule(userData2, '902', {
+    id: 'dirty-snooze',
+    repoKey: 'repo:902',
+    category: 'hygiene',
+    fingerprint: dirtyJob.fingerprint,
+    action: 'snooze',
+    until: new Date(baseMs + 7 * day).toISOString(),
+    reason: '暂缓脏树',
+  });
+  statusLines = [' M a.ts', '?? b.ts'];
+  result = await planner.generatePatrolJobs({ ...dirtyBase, now: () => new Date(baseMs + 2 * 3600000) });
+  assert.equal(result.jobs.length, 1);
+  assert.equal(result.jobs.some((job) => job.status === 'ready'), false);
+  assert.equal(result.deltaSummary.suppressedCount, 1);
+});
+
+test('M2 baseline fingerprints enforce cap and rule save overwrites same scope tuple', (t) => {
+  const candidates = Array.from({ length: 620 }, (_, index) => ({
+    fingerprint: `fp-${index}`,
+    priority: index < 5 ? 'P0' : index < 100 ? 'P1' : 'P2',
+  }));
+  const baseline = planner.buildBaselineFingerprints({}, candidates, '2026-12-18T00:00:00.000Z');
+  assert.equal(Object.keys(baseline).length, 500);
+  assert.ok(baseline['fp-0']);
+  assert.ok(baseline['fp-4']);
+  assert.equal(baseline['fp-619'], undefined);
+  const meta = { firstSeenAt: '2026-12-18T00:00:00.000Z', lastSeenAt: '2026-12-18T00:00:00.000Z', priority: 'P2' };
+  const tooMany = {
+    version: 1,
+    capturedAt: '2026-12-18T00:00:00.000Z',
+    findingFingerprints: Object.fromEntries(Array.from({ length: 501 }, (_, index) => [`f${index}`, meta])),
+    openInboxIds: [],
+  };
+  assert.equal(memory.validBaseline(tooMany), false);
+  tooMany.findingFingerprints = Object.fromEntries(Object.entries(tooMany.findingFingerprints).slice(0, 500));
+  assert.equal(memory.validBaseline(tooMany), true);
+
+  const userData = scratch(t);
+  const first = memory.savePatrolRule(userData, '1001', {
+    id: 'rule-overwrite',
+    repoKey: 'repo:1001',
+    category: 'bugfix',
+    fingerprint: 'fp-same',
+    action: 'snooze',
+    until: '2026-12-25T00:00:00.000Z',
+    reason: 'first',
+  });
+  assert.equal(first.length, 1);
+  const createdAt = first[0].createdAt;
+  const second = memory.savePatrolRule(userData, '1001', {
+    repoKey: 'repo:1001',
+    category: 'bugfix',
+    fingerprint: 'fp-same',
+    action: 'ignore',
+    until: null,
+    reason: 'second',
+  });
+  assert.equal(second.length, 1);
+  assert.equal(second[0].id, 'rule-overwrite');
+  assert.equal(second[0].action, 'ignore');
+  assert.equal(second[0].reason, 'second');
+  assert.equal(second[0].createdAt, createdAt);
+});
+
+test('M2 scanner parses pyproject extras and rejects symlinked manifests', async (t) => {
+  const dir = scratch(t);
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir);
+  fs.writeFileSync(
+    path.join(repoDir, 'pyproject.toml'),
+    '[project]\nname = "extras-py"\ndependencies = [\n  "pydantic[email]>=2.0",\n  "uvicorn[standard]>=0.1",\n  "httpx>=0.27",\n]\n',
+  );
+  const result = await scanner.scanLocalRepository(repoDir, { gitRunner: async () => '' });
+  assert.ok(result.dependencies.includes('pydantic[email]>=2.0'));
+  assert.ok(result.dependencies.includes('uvicorn[standard]>=0.1'));
+  assert.ok(result.dependencies.includes('httpx>=0.27'));
+
+  const linkRepo = path.join(dir, 'link-repo');
+  fs.mkdirSync(linkRepo);
+  const target = path.join(dir, 'outside-package.json');
+  fs.writeFileSync(target, JSON.stringify({ name: 'outside', dependencies: { leaked: '1.0.0' } }));
+  try {
+    fs.symlinkSync(target, path.join(linkRepo, 'package.json'), 'file');
+  } catch (err) {
+    if (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'UNKNOWN') {
+      t.skip('symlink creation not permitted on this machine');
+      return;
+    }
+    throw err;
+  }
+  const linked = await scanner.scanLocalRepository(linkRepo, { gitRunner: async () => '' });
+  assert.deepEqual(linked.manifests, []);
+  assert.equal(linked.dependencies.includes('leaked@1.0.0'), false);
+  assert.ok(linked.notes.some((note) => note.includes('符号链接')));
+});
+
+test('M2 review regressions are wired in main, renderer and CLI boundaries', () => {
+  const main = read('main.js');
+  for (const channel of ['save-model-provider', 'delete-model-provider', 'set-active-model']) {
+    const start = main.indexOf(`handle('workbench:${channel}'`);
+    const end = main.indexOf('});', start);
+    assert.ok(start >= 0 && end > start, `${channel} handler missing`);
+    assert.match(main.slice(start, end), /return currentBetaConfig\(\)/);
+  }
+  assert.match(main, /agentEngine\.recordPatrolTime\(\)/);
+  assert.match(main, /isCancelled: \(\) => Boolean\(accountStopped \|\| quitting\)/);
+  assert.match(main, /callProvider: \(p, systemPrompt, userPrompt, maxTokens, signal\) =>/);
+  assert.match(main, /repoMeta\[repoKey\]\?\.status !== 'archived'/);
+  assert.match(main, /beta\.allowDualGate \? new DualGateEngine/);
+  const agent = read('agent-engine.js');
+  assert.match(agent, /child\.stdin\.on\('error', \(\) => \{\}\)/);
+  assert.match(agent, /redirect: 'error'/);
+  assert.match(agent, /resolveSafeCommand\(item\.command, item\.args\)/);
+  assert.match(agent, /if \(isCodex\)[\s\S]*?spawnArgs\.push\('-s', 'read-only'\)/);
+  assert.match(agent, /if \(isAgy\)[\s\S]*?spawnArgs\.push\('--mode', 'plan'\)/);
+  const app = read('renderer/src/App.tsx');
+  assert.match(app, /activeProvider\.hasKey === true/);
+  const parts = read('renderer/src/components/PartsHunterPane.tsx');
+  assert.doesNotMatch(parts, /label="AI 选型增强"/);
+  assert.match(parts, /规则检索公开仓库/);
+  const modelPane = read('renderer/src/components/ModelSettingsPane.tsx');
+  assert.match(modelPane, /Error invoking remote method/);
+  assert.match(modelPane, /mountedRef/);
 });
 
 // ---------------------------------------------------------------------------

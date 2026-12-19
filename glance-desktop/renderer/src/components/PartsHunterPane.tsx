@@ -7,7 +7,7 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { ExternalLink, Search, Sparkles, Star } from 'lucide-react';
+import { ExternalLink, Search, Star } from 'lucide-react';
 import type { PartCandidate, PartsHuntResult, RepoItem } from '../types';
 
 interface PartsHunterPaneProps {
@@ -28,7 +28,6 @@ const QUICK_NEEDS = [
 
 export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   repos,
-  hasActiveModel = false,
   onOpenUrl,
   onNotify,
 }) => {
@@ -106,12 +105,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         <div>
           <Heading level={5} className="wb-section-heading">开源配件猎手</Heading>
           <span className="wb-meta">
-            {hasActiveModel
-              ? 'AI 将自动提炼英文关键词并评估适配度'
-              : '仅搜索公开仓库；检索词发给 GitHub，不发给 AI 模型'}
+            规则检索公开仓库；检索词发给 GitHub，不发给 AI 模型（AI 选型增强将在后续里程碑开放）
           </span>
         </div>
-        {hasActiveModel && <Badge label="AI 选型增强" icon={<Sparkles size={11} />} variant="info" />}
       </div>
 
       <select

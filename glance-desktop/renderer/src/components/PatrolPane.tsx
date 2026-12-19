@@ -9,7 +9,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Check, Clock, Copy, EyeOff, Plus, RefreshCw, Shield, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, Clock, Copy, ExternalLink, EyeOff, Plus, RefreshCw, Shield, Sparkles, Trash2, X } from 'lucide-react';
 import { patrolPresentation } from '../data-status.mjs';
 import { REPO_STATUS_LABELS } from '../repo-status';
 import type {
@@ -114,6 +114,8 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
   const patrolRequest = useRef(0);
   const workspaceRequest = useRef(0);
+  const policyQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const policiesRef = useRef<Record<string, PatrolPolicy>>({});
 
   const loadWorkspace = useCallback(async () => {
     if (typeof window.workbenchAPI.getPatrolWorkspace !== 'function') return;
@@ -182,12 +184,42 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         ...prev,
         jobs: res.jobs,
         baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
-      } : prev);
+      } : {
+        policies: {},
+        rules: [],
+        guardrails: { global: [], byRepo: {} },
+        jobs: res.jobs,
+        baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
+      });
+      if (!workspace && typeof window.workbenchAPI.getPatrolWorkspace === 'function') {
+        try {
+          const latest = await window.workbenchAPI.getPatrolWorkspace();
+          if (requestId !== patrolRequest.current) return;
+          if (latest) {
+            setWorkspace({
+              ...latest,
+              jobs: res.jobs,
+              baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
+            });
+          }
+        } catch {
+          // Keep the generated jobs snapshot if the workspace reload fails.
+        }
+      }
+      const managedCount = res.deltaSummary?.managedRepoCount ?? 0;
+      const candidateCount = res.deltaSummary?.candidateCount ?? 0;
+      const archivedSkipped = res.deltaSummary?.archivedSkippedCount ?? 0;
       if (res.aiError) {
         setAiNotice(res.aiError);
         onNotify(res.aiError, 'error');
       } else if (res.aiUsed) {
         onNotify(`已用 ${res.providerName || '默认模型'} 生成 AI 维护工单`);
+      } else if (managedCount === 0) {
+        onNotify(archivedSkipped > 0
+          ? '没有可生成工单的托管仓库（已归档仓库已跳过）'
+          : '尚无已开启托管契约的仓库，未生成维护工单', 'info');
+      } else if (candidateCount === 0) {
+        onNotify('本次扫描未发现需要新建或更新的维护工单', 'info');
       } else {
         onNotify('已按规则完成扫描并生成维护工单');
       }
@@ -205,7 +237,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         setAiLoading(false);
       }
     }
-  }, [hasActiveModel, onNotify, onOpenAccess, runPatrol]);
+  }, [hasActiveModel, loadWorkspace, onNotify, onOpenAccess, runPatrol, workspace]);
 
   useEffect(() => {
     void loadWorkspace();
@@ -216,18 +248,31 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     };
   }, [loadWorkspace, runPatrol]);
 
-  const savePolicyPatch = useCallback(async (repoKey: string, patch: Partial<PatrolPolicy>) => {
-    if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return false;
-    try {
-      const policies = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
-      setWorkspace((prev) => prev ? { ...prev, policies } : prev);
-      onNotify('维护契约已保存');
-      return true;
-    } catch (err) {
-      onNotify(friendlyError(err, '维护契约保存失败'), 'error');
-      return false;
-    }
-  }, [onNotify]);
+  const savePolicyPatch = useCallback((repoKey: string, patch: Partial<PatrolPolicy>) => {
+    if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return Promise.resolve(false);
+    const currentPolicy = policiesRef.current[repoKey] || defaultPolicy();
+    const optimisticPolicy: PatrolPolicy = { ...currentPolicy, ...patch };
+    policiesRef.current = { ...policiesRef.current, [repoKey]: optimisticPolicy };
+    setWorkspace((prev) => prev
+      ? { ...prev, policies: { ...prev.policies, [repoKey]: optimisticPolicy } }
+      : prev);
+    const run = async () => {
+      try {
+        const policies = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
+        policiesRef.current = policies;
+        setWorkspace((prev) => prev ? { ...prev, policies } : prev);
+        onNotify('维护契约已保存');
+        return true;
+      } catch (err) {
+        onNotify(friendlyError(err, '维护契约保存失败'), 'error');
+        void loadWorkspace();
+        return false;
+      }
+    };
+    const next = policyQueue.current.then(run, run);
+    policyQueue.current = next.catch(() => {});
+    return next;
+  }, [loadWorkspace, onNotify]);
 
   const submitJobUpdate = useCallback(async (
     jobId: string,
@@ -315,6 +360,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             until: null,
             reason: '忽略此类',
           });
+      setWorkspace((prev) => prev ? { ...prev, rules } : prev);
       const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dismissed' });
       setWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, guardrails: res.guardrails } : prev);
       setRejectOpenId(null);
@@ -370,6 +416,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   };
 
   const policies = workspace?.policies || {};
+  useEffect(() => {
+    policiesRef.current = workspace?.policies || {};
+  }, [workspace?.policies]);
   const rules = workspace?.rules || [];
   const guardrails: GuardrailMap = workspace?.guardrails || { global: [], byRepo: {} };
   const activeJobs = (workspace?.jobs || [])
@@ -379,11 +428,18 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     const key = `repo:${repo.id}`;
     return Boolean(policies[key]?.enabled) && repoMeta[key]?.status !== 'archived';
   }).length;
-  const activeRuleCount = rules.filter((rule) =>
-    rule.action === 'ignore' || (rule.action === 'snooze' && Boolean(rule.until) && Date.parse(rule.until || '') > Date.now()),
-  ).length;
-  const suppressedCount = activeRuleCount || deltaSummary?.suppressedCount || 0;
+  const suppressedCount = deltaSummary?.suppressedCount ?? 0;
   const newCount = deltaSummary?.newCount ?? (workspace?.jobs || []).filter((job) => job.delta === 'new').length;
+  const providerLabelFor = (job: MaintenanceJob) => {
+    if (job.assignedProviderId) {
+      const known = providers.find((provider) => provider.id === job.assignedProviderId);
+      if (known) return known.name;
+      if (providers.length > 0) return '原指派引擎已删除（请重新指派）';
+      if (job.assignedProviderName) return job.assignedProviderName;
+      return '原指派引擎已删除（请重新指派）';
+    }
+    return job.assignedProviderName || '未指派';
+  };
 
   const sortedContractRepos = [...repos].sort((a, b) => {
     const aStatus = repoMeta[`repo:${a.id}`]?.status || '';
@@ -562,7 +618,22 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                   <Card padding={3} variant="default">
                     <div className="wb-repo-card-inner">
                       <div className="wb-repo-head">
-                        <span className="wb-meta">{job.repoName}</span>
+                        {(() => {
+                          const repo = repos.find((item) => `repo:${item.id}` === job.repoKey);
+                          return repo?.url ? (
+                            <button
+                              type="button"
+                              className="wb-meta"
+                              style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', textDecoration: 'underline' }}
+                              title="在右侧打开 GitHub 仓库视图"
+                              onClick={() => onOpenUrl(repo.url)}
+                            >
+                              {job.repoName} <ExternalLink size={11} />
+                            </button>
+                          ) : (
+                            <span className="wb-meta">{job.repoName}</span>
+                          );
+                        })()}
                         <div className="wb-repo-badges">
                           <Badge label={job.delta === 'new' ? '新增' : '持续'} variant={job.delta === 'new' ? 'info' : 'neutral'} />
                           <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
@@ -571,7 +642,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                       <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>{job.title}</div>
                       <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>{job.rationale}</div>
                       <div className="wb-meta">
-                        {CATEGORY_LABELS[job.category]} · 指派 Agent：{job.assignedProviderName || job.assignedProviderId || '未指派'}
+                        {CATEGORY_LABELS[job.category]} · 指派 Agent：{providerLabelFor(job)}
                         {' · '}红线 {job.brief.guardrailsApplied.length} 条
                         {job.brief.verifyCommands.length > 0 ? ` · 验收命令 ${job.brief.verifyCommands.length} 条` : ' · 未配置验收命令'}
                       </div>
@@ -753,12 +824,18 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                     <select
                       className="wb-select"
                       style={{ maxWidth: 220 }}
-                      value={policy.preferredProviderId || ''}
+                      value={policy.preferredProviderId && !providers.some((provider) => provider.id === policy.preferredProviderId)
+                        ? '__missing__'
+                        : (policy.preferredProviderId || '')}
                       onChange={(e) => {
+                        if (e.target.value === '__missing__') return;
                         void savePolicyPatch(repoKey, { preferredProviderId: e.target.value || null });
                       }}
                     >
                       <option value="">默认指派：跟随当前默认引擎</option>
+                      {policy.preferredProviderId && !providers.some((provider) => provider.id === policy.preferredProviderId) && (
+                        <option value="__missing__" disabled>原指派引擎已删除，请重新选择</option>
+                      )}
                       {providers.map((provider) => (
                         <option key={provider.id} value={provider.id}>
                           {provider.name}
@@ -870,7 +947,12 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                     <span className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
                       {rule.repoKey === '*' ? '全局' : repoNameByKey(rule.repoKey)} · {rule.category === '*' ? '全部类别' : CATEGORY_LABELS[rule.category]}
                     </span>
-                    <Badge label={rule.action === 'ignore' ? '永久忽略' : '暂缓中'} variant={rule.action === 'ignore' ? 'neutral' : 'info'} />
+                    <Badge
+                      label={rule.action === 'ignore'
+                        ? '永久忽略'
+                        : (rule.until && Date.parse(rule.until) > Date.now() ? '暂缓中' : '已到期')}
+                      variant={rule.action === 'ignore' || !(rule.until && Date.parse(rule.until) > Date.now()) ? 'neutral' : 'info'}
+                    />
                   </div>
                   <div className="wb-meta">
                     {rule.action === 'snooze' && rule.until ? `暂缓至 ${new Date(rule.until).toLocaleString('zh-CN')}` : '已忽略此类提醒'}

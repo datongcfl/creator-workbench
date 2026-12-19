@@ -10,6 +10,7 @@ const CADENCES = Object.freeze([0, 7, 14, 30]);
 const PRIORITIES = Object.freeze(['P0', 'P1', 'P2']);
 const JOB_STATUSES = Object.freeze(['ready', 'dispatched', 'accepted', 'rejected', 'dismissed']);
 const MAX_JOBS = 100;
+const MAX_BASELINE_FINGERPRINTS = 500;
 const isIso = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const isText = (value, max, min = 0) => typeof value === 'string' && value.length >= min && value.length <= max;
 const isStringArray = (value, maxItems, maxLen, minLen = 0) =>
@@ -61,6 +62,7 @@ function validBaseline(value) {
     value.version === MEMORY_VERSION &&
     (value.capturedAt === null || isIso(value.capturedAt)) &&
     isRecord(value.findingFingerprints) &&
+    Object.keys(value.findingFingerprints).length <= MAX_BASELINE_FINGERPRINTS &&
     Object.entries(value.findingFingerprints).every(([fingerprint, meta]) =>
       isText(fingerprint, 256, 1) && isRecord(meta) &&
       hasOnlyKeys(meta, ['firstSeenAt', 'lastSeenAt', 'priority']) &&
@@ -325,8 +327,12 @@ function savePatrolRule(userDataDir, accountId, ruleInput) {
       until = new Date(ruleInput.until).toISOString();
     }
   }
+  const sameScope = (rule) =>
+    rule.repoKey === repoKey && rule.category === category && rule.fingerprint === fingerprint;
   const existing = typeof ruleInput.id === 'string' ? envelope.rules.find((rule) => rule.id === ruleInput.id) : null;
-  const id = existing ? existing.id :
+  const duplicate = envelope.rules.find((rule) => sameScope(rule) && (!existing || rule.id !== existing.id));
+  const target = existing || duplicate || null;
+  const id = target ? target.id :
     isText(ruleInput.id, 100, 1) && /^[A-Za-z0-9_.:-]+$/.test(ruleInput.id)
       ? ruleInput.id
       : `rule_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -338,11 +344,13 @@ function savePatrolRule(userDataDir, accountId, ruleInput) {
     action: ruleInput.action,
     until,
     reason,
-    createdAt: existing ? existing.createdAt : new Date().toISOString(),
+    createdAt: target ? target.createdAt : new Date().toISOString(),
   };
   if (!validRule(nextRule)) throw new Error('降噪规则字段无效');
-  const nextRules = existing
-    ? envelope.rules.map((rule) => (rule.id === id ? nextRule : rule))
+  const nextRules = target
+    ? envelope.rules
+        .filter((rule) => rule.id === id || !sameScope(rule))
+        .map((rule) => (rule.id === id ? nextRule : rule))
     : [...envelope.rules, nextRule];
   if (nextRules.length > 500) throw new Error('降噪规则数量已达上限');
   writeMemoryFile(userDataDir, accountId, 'rules', { version: MEMORY_VERSION, rules: nextRules });
@@ -405,6 +413,7 @@ module.exports = {
   PRIORITIES,
   JOB_STATUSES,
   MAX_JOBS,
+  MAX_BASELINE_FINGERPRINTS,
   FILES,
   accountMemoryDir,
   memoryFilePath,

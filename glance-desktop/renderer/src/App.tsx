@@ -402,7 +402,8 @@ export const App: React.FC = () => {
     setInboxCount(count);
   }, []);
 
-  const hasActiveModel = Boolean(modelConfig?.activeId && modelConfig?.providers?.length);
+  const activeProvider = modelConfig?.providers?.find((provider) => provider.id === modelConfig.activeId);
+  const hasActiveModel = Boolean(activeProvider && activeProvider.hasKey === true);
 
   const renderActiveSection = () => {
     if (accountStopped.current && connectionNotice) return (

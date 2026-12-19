@@ -558,3 +558,264 @@ test('default and small typography retain the agreed minimums and narrow notices
   assert.match(css, /\.wb-scope-notice,[\s\S]*?white-space: normal;/);
   assert.match(css, /\.wb-connection-command \{[^}]*white-space: nowrap;[^}]*word-break: normal;/);
 });
+
+test('parts hunter states rule-only search even when a model is active', () => {
+  const view = component('PartsHunterPane', {});
+  const tree = view.render({ repos: [], onNotify: noop, onOpenUrl: noop, hasActiveModel: true });
+  const body = text(tree);
+  assert.match(body, /规则检索公开仓库/);
+  assert.equal(nodes(tree).some((node) => node.type === 'Badge' && node.props.label === 'AI 选型增强'), false);
+  assert.equal(body.includes('AI 将自动提炼英文关键词并评估适配度'), false);
+});
+
+test('patrol shows deleted provider wording, expired snooze, accurate KPI and opens repo links', async () => {
+  const now = Date.now();
+  const policy = {
+    enabled: true,
+    scopes: ['deps', 'bugfix'],
+    cadenceDays: 7,
+    preferredProviderId: 'p_deleted',
+    autonomyLevel: 'L0',
+    verifyCommands: ['npm test'],
+    notes: '',
+  };
+  const rules = [
+    { id: 'r-ignore', repoKey: 'repo:1', category: 'hygiene', fingerprint: '*', action: 'ignore', until: null, reason: '忽略规则', createdAt: new Date(now - 1000).toISOString() },
+    { id: 'r-active', repoKey: 'repo:1', category: 'bugfix', fingerprint: 'fp-active', action: 'snooze', until: new Date(now + 86400000).toISOString(), reason: '暂缓中规则', createdAt: new Date(now - 1000).toISOString() },
+    { id: 'r-expired', repoKey: 'repo:1', category: 'deps', fingerprint: 'fp-expired', action: 'snooze', until: new Date(now - 86400000).toISOString(), reason: '过期规则', createdAt: new Date(now - 1000).toISOString() },
+  ];
+  const job = {
+    id: 'job-1',
+    fingerprint: 'fp-1',
+    repoKey: 'repo:1',
+    repoName: 'alpha',
+    category: 'hygiene',
+    priority: 'P2',
+    delta: 'new',
+    title: '维护标题',
+    rationale: '维护原因',
+    assignedProviderId: 'p_deleted',
+    assignedProviderName: null,
+    status: 'ready',
+    brief: { contextSummary: '', proposedSteps: [], guardrailsApplied: [], verifyCommands: [], handoffPrompt: '' },
+    feedback: null,
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  };
+  const workspace = {
+    policies: { 'repo:1': policy },
+    rules,
+    guardrails: { global: [], byRepo: {} },
+    jobs: [job],
+    baselineCapturedAt: null,
+  };
+  const report = { checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 };
+  const opened = [];
+  const notices = [];
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => workspace,
+    runPatrol: async () => report,
+    generatePatrolJobs: async () => ({
+      report,
+      deltaSummary: { newCount: 0, recurringCount: 0, suppressedCount: 0, candidateCount: 0, managedRepoCount: 0, archivedSkippedCount: 0, baselineUpdated: true, baselineCapturedAt: '2026-12-18T00:00:00Z' },
+      jobs: [job],
+      aiUsed: false,
+      providerName: null,
+      aiError: null,
+    }),
+  });
+  const props = {
+    autoPatrolHours: 0,
+    repos: [{ id: '1', name: 'alpha', url: 'https://github.com/a/b', language: 'TS', stars: 1, starsText: '1', updatedText: '', updatedDate: '', description: '', isPrivate: false, visibilityLabel: '公开' }],
+    repoMeta: { 'repo:1': { status: 'active' } },
+    providers: [{ id: 'p_new', name: 'New Engine' }],
+    onOpenUrl: (url) => opened.push(url),
+    onNotify: (...args) => notices.push(args),
+    onUpdateAutoPatrol: noop,
+  };
+  view.render(props);
+  await view.effects();
+  let tree = view.render(props);
+  assert.match(text(tree), /原指派引擎已删除（请重新指派）/);
+  assert.equal(text(tree).includes('p_deleted'), false);
+  const kpi = nodes(tree).find((node) => node.props?.className === 'wb-kpi-btn' && text(node).includes('已降噪条数'));
+  assert.ok(kpi);
+  assert.match(text(kpi), /(^|\s)0(\s|$)/);
+  const repoButton = nodes(tree).find((node) => node.type === 'button' && text(node).includes('alpha'));
+  assert.ok(repoButton);
+  repoButton.props.onClick();
+  assert.deepEqual(opened, ['https://github.com/a/b']);
+
+  notices.length = 0;
+  await button(tree, '立即扫描（规则）').props.onClick();
+  await tick();
+  tree = view.render(props);
+  assert.ok(notices.some(([message]) => message.includes('尚无已开启托管契约')));
+  assert.equal(notices.some(([message]) => message.includes('已按规则完成扫描并生成维护工单')), false);
+
+  let seg = nodes(tree).find((node) => node.type === 'SegmentedControl' && node.props.label === '巡检视图切换');
+  seg.props.onChange('contracts');
+  tree = view.render(props);
+  assert.match(text(tree), /原指派引擎已删除，请重新选择/);
+  assert.ok(nodes(tree).some((node) => node.type === 'select' && node.props.value === '__missing__'));
+
+  seg = nodes(tree).find((node) => node.type === 'SegmentedControl' && node.props.label === '巡检视图切换');
+  seg.props.onChange('guardrails');
+  tree = view.render(props);
+  const guardrailText = text(tree);
+  assert.match(guardrailText, /已忽略此类提醒/);
+  const badgeLabels = nodes(tree).filter((node) => node.type === 'Badge').map((node) => node.props.label);
+  assert.ok(badgeLabels.includes('永久忽略'));
+  assert.ok(badgeLabels.includes('暂缓中'));
+  assert.ok(badgeLabels.includes('已到期'));
+});
+
+test('patrol keeps generated jobs and accurate toast when workspace starts null', async () => {
+  const job = {
+    id: 'job-null', fingerprint: 'fp-null', repoKey: 'repo:1', repoName: 'alpha', category: 'hygiene', priority: 'P2', delta: 'new',
+    title: '空工作区工单', rationale: '原因', assignedProviderId: null, assignedProviderName: null, status: 'ready',
+    brief: { contextSummary: '', proposedSteps: [], guardrailsApplied: [], verifyCommands: [], handoffPrompt: '' }, feedback: null,
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  };
+  const report = { checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 };
+  const notices = [];
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => null,
+    runPatrol: async () => report,
+    generatePatrolJobs: async () => ({
+      report,
+      deltaSummary: { newCount: 0, recurringCount: 0, suppressedCount: 0, candidateCount: 0, managedRepoCount: 0, archivedSkippedCount: 0, baselineUpdated: true, baselineCapturedAt: '2026-12-18T00:00:00Z' },
+      jobs: [job], aiUsed: false, providerName: null, aiError: null,
+    }),
+  });
+  const props = { autoPatrolHours: 0, repos: [], onOpenUrl: noop, onNotify: (...args) => notices.push(args), onUpdateAutoPatrol: noop };
+  view.render(props);
+  await view.effects();
+  let tree = view.render(props);
+  await button(tree, '立即扫描（规则）').props.onClick();
+  await tick();
+  tree = view.render(props);
+  assert.match(text(tree), /空工作区工单/);
+  assert.ok(notices.some(([message]) => message.includes('尚无已开启托管契约')));
+});
+
+test('patrol policy saves serialize and rapid scope chips keep both changes', async () => {
+  const workspace = {
+    policies: { 'repo:1': { enabled: true, scopes: ['deps'], cadenceDays: 7, preferredProviderId: null, autonomyLevel: 'L0', verifyCommands: [], notes: '' } },
+    rules: [], guardrails: { global: [], byRepo: {} }, jobs: [], baselineCapturedAt: null,
+  };
+  const calls = [];
+  const pending = [];
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => workspace,
+    runPatrol: async () => ({ checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 }),
+    savePatrolPolicy: (repoKey, patch) => {
+      calls.push({ repoKey, patch });
+      const d = deferred();
+      pending.push(d);
+      return d.promise;
+    },
+  });
+  const props = {
+    autoPatrolHours: 0,
+    repos: [{ id: '1', name: 'alpha', url: 'https://github.com/a/b', language: 'TS', stars: 1, starsText: '1', updatedText: '', updatedDate: '', description: '', isPrivate: false, visibilityLabel: '公开' }],
+    repoMeta: { 'repo:1': { status: 'active' } },
+    providers: [],
+    onOpenUrl: noop,
+    onNotify: noop,
+    onUpdateAutoPatrol: noop,
+  };
+  view.render(props);
+  await view.effects();
+  let tree = view.render(props);
+  const seg = nodes(tree).find((node) => node.type === 'SegmentedControl' && node.props.label === '巡检视图切换');
+  seg.props.onChange('contracts');
+  tree = view.render(props);
+  const chip = (label) => nodes(tree).find((node) => node.type === 'button' && text(node).trim() === label);
+  chip('修Bug').props.onClick();
+  await tick();
+  tree = view.render(props);
+  chip('功能').props.onClick();
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual([...calls[0].patch.scopes], ['deps', 'bugfix']);
+  pending[0].resolve({ 'repo:1': { ...workspace.policies['repo:1'], scopes: ['deps', 'bugfix'] } });
+  await tick();
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.deepEqual([...calls[1].patch.scopes], ['deps', 'bugfix', 'feature']);
+  pending[1].resolve({ 'repo:1': { ...workspace.policies['repo:1'], scopes: ['deps', 'bugfix', 'feature'] } });
+  await tick();
+  tree = view.render(props);
+  const active = nodes(tree)
+    .filter((node) => node.type === 'button' && ['修Bug', '功能'].includes(text(node).trim()))
+    .map((node) => node.props['aria-pressed']);
+  assert.deepEqual(active, [true, true]);
+});
+
+test('patrol dismiss keeps saved rules visible when the job update fails', async () => {
+  const now = Date.now();
+  const rules = [{ id: 'r1', repoKey: 'repo:1', category: 'hygiene', fingerprint: '*', action: 'snooze', until: new Date(now + 7 * 86400000).toISOString(), reason: '暂缓 7 天', createdAt: new Date(now).toISOString() }];
+  const job = {
+    id: 'job-dismiss', fingerprint: 'fp-dismiss', repoKey: 'repo:1', repoName: 'alpha', category: 'hygiene', priority: 'P2', delta: 'new',
+    title: '暂缓工单', rationale: '原因', assignedProviderId: null, assignedProviderName: null, status: 'ready',
+    brief: { contextSummary: '', proposedSteps: [], guardrailsApplied: [], verifyCommands: [], handoffPrompt: '' }, feedback: null,
+    createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(),
+  };
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => ({ policies: {}, rules: [], guardrails: { global: [], byRepo: {} }, jobs: [job], baselineCapturedAt: null }),
+    runPatrol: async () => ({ checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 }),
+    savePatrolRule: async () => rules,
+    updateMaintenanceJob: async () => { throw new Error('JOB_UPDATE_FAILED|工单更新失败'); },
+  });
+  const props = { autoPatrolHours: 0, repos: [], onOpenUrl: noop, onNotify: noop, onUpdateAutoPatrol: noop };
+  view.render(props);
+  await view.effects();
+  let tree = view.render(props);
+  button(tree, '暂缓 7 天').props.onClick();
+  await tick();
+  await tick();
+  tree = view.render(props);
+  const seg = nodes(tree).find((node) => node.type === 'SegmentedControl' && node.props.label === '巡检视图切换');
+  seg.props.onChange('guardrails');
+  tree = view.render(props);
+  assert.match(text(tree), /已忽略 \/ 暂缓提醒（\s*1\s*）/);
+  assert.match(text(tree), /暂缓 7 天/);
+});
+
+test('model settings strips Electron IPC prefix and ignores late results after unmount', async () => {
+  const notices = [];
+  const config = {
+    activeId: null,
+    providers: [],
+    presets: { deepseek: { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' } },
+    dailyLimit: 40,
+    callsToday: 0,
+    autoPatrolHours: 24,
+    storagePath: '',
+    readError: null,
+  };
+  const errorView = component('ModelSettingsPane', {
+    saveModelProvider: async () => {
+      throw new Error("Error invoking remote method 'workbench:save-model-provider': Error: MODEL_CONFIG_FAILED|Base URL 仅允许 https://");
+    },
+  });
+  let tree = errorView.render({ config, onConfigChange: noop, onNotify: (...args) => notices.push(args) });
+  await button(tree, '保存云端模型').props.onClick();
+  await tick();
+  assert.equal(notices.at(-1)[0], 'Base URL 仅允许 https://');
+  assert.equal(notices.at(-1)[1], 'error');
+
+  const d = deferred();
+  const configs = [];
+  const lateNotices = [];
+  const view = component('ModelSettingsPane', { saveModelProvider: () => d.promise });
+  tree = view.render({ config, onConfigChange: (value) => configs.push(value), onNotify: (...args) => lateNotices.push(args) });
+  await view.effects();
+  button(tree, '保存云端模型').props.onClick();
+  view.unmount();
+  d.resolve({ ...config, activeId: 'p1' });
+  await tick();
+  assert.equal(configs.length, 0);
+  assert.equal(lateNotices.length, 0);
+});

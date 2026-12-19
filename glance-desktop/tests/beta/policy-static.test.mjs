@@ -9,6 +9,7 @@ test('fixed Beta policy disables GitHub writes and MCP while enabling safe model
   assert.match(policy, /allowGitHubWrites: false/);
   assert.match(policy, /allowMcp: false/);
   assert.match(policy, /allowModels: true/);
+  assert.match(policy, /allowDualGate: false/);
   assert.doesNotMatch(policy, /process\.env/);
   assert.match(source('write-guard.js'), /beta\.allowGitHubWrites && allowWrites === true/);
   const bridge = source('../glance-github/github-bridge.mjs');

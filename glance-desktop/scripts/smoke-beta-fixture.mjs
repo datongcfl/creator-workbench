@@ -50,7 +50,7 @@ export function createFakeGh(dir) {
         if (state === 'star-only') throw new Error('Synthetic repository source unavailable');
         const name = state === 'switched' ? betaRepo : alphaRepo;
         if (state === 'slow-owned') await sleep(1500);
-        const row = (id, name) => ({ id, owner: { id: identity.id }, name, description: 'Synthetic repo',
+        const row = (id, name) => ({ id, owner: { id: identity.id }, name, description: (name === alphaRepo || name === secondaryRepo) ? '暂无简介' : 'Synthetic repo',
           private: true, html_url: `https://github.com/${identity.login}/${name}`, updated_at: '2026-01-01T00:00:00Z' });
         return JSON.stringify([row(identity.id * 10 + (state === 'recreated' ? 2 : 0), name),
           ...(state === 'switched' ? [] : [row(1011, secondaryRepo)]),

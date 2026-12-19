@@ -967,17 +967,32 @@ function registerIpc() {
   };
   handle('workbench:get-model-config', currentBetaConfig);
 
-  handle('workbench:save-model-provider', (_ev, provider) =>
-    agentEngine.saveModelProvider(provider),
-  );
+  handle('workbench:save-model-provider', (_ev, provider) => {
+    try {
+      agentEngine.saveModelProvider(provider);
+      return currentBetaConfig();
+    } catch (err) {
+      throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
+    }
+  });
 
-  handle('workbench:delete-model-provider', (_ev, id) =>
-    agentEngine.deleteModelProvider(id),
-  );
+  handle('workbench:delete-model-provider', (_ev, id) => {
+    try {
+      agentEngine.deleteModelProvider(id);
+      return currentBetaConfig();
+    } catch (err) {
+      throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
+    }
+  });
 
-  handle('workbench:set-active-model', (_ev, id) =>
-    agentEngine.setActiveModel(id),
-  );
+  handle('workbench:set-active-model', (_ev, id) => {
+    try {
+      agentEngine.setActiveModel(id);
+      return currentBetaConfig();
+    } catch (err) {
+      throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
+    }
+  });
 
   handle('workbench:test-model-provider', (_ev, id) =>
     agentEngine.testProvider(id),
@@ -1060,7 +1075,8 @@ function registerIpc() {
       if (policyRepoKey && policies[policyRepoKey]?.preferredProviderId) {
         preferredId = policies[policyRepoKey].preferredProviderId;
       } else {
-        const managed = Object.entries(policies).filter(([, policy]) => policy.enabled);
+        const managed = Object.entries(policies).filter(([repoKey, policy]) =>
+          policy.enabled && repoMeta[repoKey]?.status !== 'archived');
         if (managed.length === 1 && managed[0][1].preferredProviderId) {
           preferredId = managed[0][1].preferredProviderId;
         }
@@ -1076,11 +1092,20 @@ function registerIpc() {
         useAi,
         provider,
         getProviderById: (providerId) => agentEngine.getProviderById(providerId),
-        callProvider: (p, systemPrompt, userPrompt, maxTokens) =>
-          agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens),
-        memory,
+        callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
+          agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
+        isCancelled: () => Boolean(accountStopped || quitting),
       });
-      if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      if (accountStopped || quitting) {
+        throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
+      }
+      if (!policyRepoKey) {
+        try {
+          agentEngine.recordPatrolTime();
+        } catch (err) {
+          console.error('记录巡检时间失败:', err?.message || err);
+        }
+      }
       return {
         report: result.report,
         deltaSummary: result.deltaSummary,
@@ -1203,7 +1228,7 @@ app.whenReady().then(async () => {
     safeStorageImpl = null;
   }
   agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN, { safeStorage: safeStorageImpl });
-  dualGateEngine = beta.allowModels ? new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN) : null;
+  dualGateEngine = beta.allowDualGate ? new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN) : null;
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();

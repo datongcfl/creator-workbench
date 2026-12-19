@@ -21,12 +21,12 @@ function unsafePathError() {
 
 function readTextIfSmall(file, maxBytes = MAX_MANIFEST_BYTES) {
   try {
-    const stats = fs.statSync(file);
-    if (!stats.isFile()) return { text: null, tooLarge: false };
-    if (stats.size > maxBytes) return { text: null, tooLarge: true };
-    return { text: fs.readFileSync(file, 'utf8'), tooLarge: false };
+    const stats = fs.lstatSync(file);
+    if (stats.isSymbolicLink() || !stats.isFile()) return { text: null, tooLarge: false, symlink: stats.isSymbolicLink() };
+    if (stats.size > maxBytes) return { text: null, tooLarge: true, symlink: false };
+    return { text: fs.readFileSync(file, 'utf8'), tooLarge: false, symlink: false };
   } catch {
-    return { text: null, tooLarge: false };
+    return { text: null, tooLarge: false, symlink: false };
   }
 }
 
@@ -64,12 +64,13 @@ function parsePyproject(text, deps) {
       if (nameMatch && !name) name = nameMatch[1].trim().slice(0, 120);
     }
     if (section === 'project') {
-      if (/^dependencies\s*=\s*\[/.test(line)) inProjectDeps = !line.includes(']');
+      const structural = line.replace(/(["']).*?\1/g, '');
+      if (/^dependencies\s*=\s*\[/.test(line)) inProjectDeps = !structural.includes(']');
       if (inProjectDeps || /^dependencies\s*=\s*\[/.test(line)) {
         for (const match of line.matchAll(/["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?[^"']*)["']/g)) {
           deps.push(match[1].trim().slice(0, 120));
         }
-        if (inProjectDeps && line.includes(']')) inProjectDeps = false;
+        if (inProjectDeps && structural.includes(']')) inProjectDeps = false;
       }
     } else if (section === 'tool.poetry.dependencies') {
       const depMatch = /^([A-Za-z0-9_.-]+)\s*=/.exec(line);
@@ -132,7 +133,11 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
     ['Cargo.toml', parseCargoToml],
   ];
   for (const [filename, parser] of manifestReaders) {
-    const { text, tooLarge } = readTextIfSmall(path.join(localPath, filename));
+    const { text, tooLarge, symlink } = readTextIfSmall(path.join(localPath, filename));
+    if (symlink) {
+      notes.push(`${filename} 是符号链接，已跳过`);
+      continue;
+    }
     if (tooLarge) {
       notes.push(`${filename} 超过 64KB，已跳过`);
       truncated = true;

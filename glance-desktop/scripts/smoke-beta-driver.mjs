@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo } from './smoke-beta-fixture.mjs';
 
@@ -25,6 +26,25 @@ export async function runBetaSmoke(mainWindow, dir) {
       await sleep(100);
     }
     throw new Error(`Beta smoke: ${label} not observed`);
+  }
+
+  const memoryDir = join(dir, 'workbench-memory-accounts', '101');
+  const policiesFile = join(memoryDir, 'patrol-policies.json');
+  const rulesFile = join(memoryDir, 'patrol-rules.json');
+  const guardrailsFile = join(memoryDir, 'repo-guardrails.json');
+  const jobsFile = join(memoryDir, 'maintenance-jobs.json');
+  const readJsonFile = (file) => JSON.parse(readFileSync(file, 'utf8'));
+  async function waitForDisk(check, label) {
+    const deadline = Date.now() + 14_000;
+    while (Date.now() < deadline) {
+      try {
+        if (check()) return;
+      } catch {
+        // File may not exist yet while the IPC write is in flight.
+      }
+      await sleep(100);
+    }
+    throw new Error(`Beta smoke: ${label} not observed on disk`);
   }
 
   await waitFor(condition('unavailable', 'GitHub 数据暂不可用'), 'first-use offline status and actionable message');
@@ -96,6 +116,81 @@ export async function runBetaSmoke(mainWindow, dir) {
       && !text.includes('本次巡检失败') && !text.includes('本地维护记忆读取失败')
       && (text.includes('上次扫描：') || text.includes('缓存时间'));
   })()`, 'M2 patrol workspace loaded without errors');
+
+  // M2 real interaction chain: enable contracts -> generate rule jobs -> verify disk -> reject/snooze -> rescan without resurrection.
+  await waitFor(activate('托管契约'), 'patrol contracts tab');
+  const enableContract = name => `(() => {
+    const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(name)});
+    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === '开启维护');
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  })()`;
+  await waitFor(enableContract(alphaRepo), 'enable alpha contract');
+  await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1010']?.enabled === true, 'alpha contract');
+  await waitFor(enableContract(secondaryRepo), 'enable secondary contract');
+  await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1011']?.enabled === true, 'secondary contract');
+  await waitFor(activate('维护工单'), 'patrol jobs tab');
+  await waitFor(activate('立即扫描（规则）'), 'rule scan button');
+  const alphaTitle = `${alphaRepo} 缺少中文简介`;
+  const secondaryTitle = `${secondaryRepo} 缺少中文简介`;
+  await waitFor(`document.querySelector('.wb-patrol-card')?.textContent.includes(${JSON.stringify(alphaTitle)})`, 'rule job shown in UI');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    return jobs.some(job => job.title === alphaTitle && job.status === 'ready') &&
+      jobs.some(job => job.title === secondaryTitle && job.status === 'ready');
+  }, 'rule jobs');
+  const initialJobs = readJsonFile(jobsFile).jobs;
+  const alphaFingerprint = initialJobs.find(job => job.title === alphaTitle).fingerprint;
+  const secondaryFingerprint = initialJobs.find(job => job.title === secondaryTitle).fingerprint;
+  const cardButton = (title, label) => `(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(title)}));
+    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === ${JSON.stringify(label)});
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  })()`;
+  await waitFor(cardButton(alphaTitle, '打回 / 记红线'), 'open reject form');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(alphaTitle)}));
+    const input = card?.querySelector('input[placeholder="写下你否决的原因或必须遵守的约束..."]');
+    if (!input) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, '不要删除兼容层');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const checkbox = card.querySelector('input[type="checkbox"]');
+    if (checkbox && !checkbox.checked) checkbox.click();
+    return true;
+  })()`, 'fill reject reason and guardrail');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(alphaTitle)}));
+    const input = card?.querySelector('input[placeholder="写下你否决的原因或必须遵守的约束..."]');
+    const checkbox = card?.querySelector('input[type="checkbox"]');
+    return Boolean(input?.value === '不要删除兼容层' && checkbox?.checked);
+  })()`, 'reject form state');
+  await waitFor(cardButton(alphaTitle, '确认打回'), 'submit reject');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    const guardrails = readJsonFile(guardrailsFile);
+    const job = jobs.find(item => item.fingerprint === alphaFingerprint);
+    return job?.status === 'rejected' && (guardrails.byRepo?.['repo:1010'] || []).some(entry => entry.rule === '不要删除兼容层');
+  }, 'reject status and guardrail');
+  await waitFor(cardButton(secondaryTitle, '暂缓 7 天'), 'snooze secondary job');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    const rules = readJsonFile(rulesFile).rules || [];
+    const job = jobs.find(item => item.fingerprint === secondaryFingerprint);
+    return job?.status === 'dismissed' && rules.some(rule => rule.repoKey === 'repo:1011' && rule.category === 'hygiene' && rule.fingerprint === secondaryFingerprint && rule.action === 'snooze');
+  }, 'snooze rule and dismissed status');
+  await waitFor(`!document.body.textContent.includes(${JSON.stringify(alphaTitle)}) && !document.body.textContent.includes(${JSON.stringify(secondaryTitle)})`, 'handled jobs leave active list');
+  await waitFor(activate('立即扫描（规则）'), 'rescan after reject and snooze');
+  await waitFor(`document.body.textContent.includes('本次扫描未发现需要新建或更新的维护工单')`, 'rescan reports no new work');
+  assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(alphaTitle)}) || document.body.textContent.includes(${JSON.stringify(secondaryTitle)})`), false, 'rejected or snoozed jobs must not resurrect');
+  const jobsAfterRescan = readJsonFile(jobsFile).jobs || [];
+  assert.equal(jobsAfterRescan.some(job => job.status === 'ready' || job.status === 'dispatched'), false);
+  assert.equal(jobsAfterRescan.filter(job => job.fingerprint === alphaFingerprint).length, 1);
+  assert.equal(jobsAfterRescan.filter(job => job.fingerprint === secondaryFingerprint).length, 1);
+
   await waitFor(activate('仓库'), 'return to repository cards before access checks');
   await waitFor(activate('接入'), 'legacy recovery entry');
   await waitFor(activate('边界与数据'), 'boundary tab for legacy recovery');

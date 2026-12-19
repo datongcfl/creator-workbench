@@ -104,6 +104,8 @@ const KNOWN_CLI_TEMPLATES = [
   },
 ];
 
+const CLI_OUTPUT_LIMIT_BYTES = 2 * 1024 * 1024;
+
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -298,12 +300,14 @@ class AgentEngine {
     if (!beta.allowModels) return [];
     const found = [];
     for (const item of KNOWN_CLI_TEMPLATES) {
-      const resolvedPath = mcpClient.findExecutable(item.command);
-      if (resolvedPath) {
+      try {
+        const launch = resolveSafeCommand(item.command, item.args);
         found.push({
           ...item,
-          resolvedPath,
+          resolvedPath: launch.resolvedPath,
         });
+      } catch {
+        // Only report CLIs that can actually be launched through resolveSafeCommand.
       }
     }
     return found;
@@ -340,6 +344,9 @@ class AgentEngine {
   }
 
   saveModelProvider(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('模型配置参数无效');
+    }
     const cfg = this.readModelsConfig();
     const kind = input.kind === 'cli' ? 'cli' : 'api';
     const id = input.id && String(input.id).trim() ? String(input.id).trim() : `p_${Date.now()}`;
@@ -473,10 +480,22 @@ class AgentEngine {
       const isAgy = provider.preset === 'agy' || /\bagy(\.exe|\.cmd)?$/i.test(provider.command);
 
       if (isCodex) {
+        const filteredArgs = [];
+        for (let i = 0; i < spawnArgs.length; i += 1) {
+          const arg = spawnArgs[i];
+          if (arg === '-s' || arg === '--sandbox') {
+            i += 1;
+            continue;
+          }
+          if (arg.startsWith('-s=') || arg.startsWith('--sandbox=')) continue;
+          filteredArgs.push(arg);
+        }
+        spawnArgs = filteredArgs;
         tempOutFile = path.join(os.tmpdir(), `wb-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
         if (!spawnArgs.includes('exec')) spawnArgs.unshift('exec');
         if (!spawnArgs.includes('--skip-git-repo-check')) spawnArgs.push('--skip-git-repo-check');
         if (!spawnArgs.includes('--ephemeral')) spawnArgs.push('--ephemeral');
+        spawnArgs.push('-s', 'read-only');
         if (!spawnArgs.includes('-C') && !spawnArgs.includes('--cd')) {
           spawnArgs.push('-C', sandboxDir);
         }
@@ -509,7 +528,18 @@ class AgentEngine {
           }
         }
       } else if (isAgy) {
-        spawnArgs = spawnArgs.filter((arg) => arg !== '-p');
+        const filteredArgs = [];
+        for (let i = 0; i < spawnArgs.length; i += 1) {
+          const arg = spawnArgs[i];
+          if (arg === '--mode') {
+            i += 1;
+            continue;
+          }
+          if (arg.startsWith('--mode=') || arg === '-p') continue;
+          filteredArgs.push(arg);
+        }
+        spawnArgs = filteredArgs;
+        spawnArgs.push('--mode', 'plan');
         if (!spawnArgs.includes('--output-format')) {
           spawnArgs.push('--output-format', 'text');
         }
@@ -534,6 +564,8 @@ class AgentEngine {
 
       let stdout = '';
       let stderr = '';
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
       let settled = false;
 
       const onAbort = () => {
@@ -573,6 +605,15 @@ class AgentEngine {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
+      const failOutputLimit = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        killProcessTree(child);
+        cleanup();
+        reject(new Error('本机 CLI 输出超过 2MB 上限，已终止'));
+      };
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -582,9 +623,21 @@ class AgentEngine {
       }, 90000);
 
       child.stdout.on('data', (d) => {
+        const size = Buffer.isBuffer(d) ? d.length : Buffer.byteLength(String(d));
+        if (stdoutBytes + size > CLI_OUTPUT_LIMIT_BYTES) {
+          failOutputLimit();
+          return;
+        }
+        stdoutBytes += size;
         stdout += d.toString('utf8');
       });
       child.stderr.on('data', (d) => {
+        const size = Buffer.isBuffer(d) ? d.length : Buffer.byteLength(String(d));
+        if (stderrBytes + size > CLI_OUTPUT_LIMIT_BYTES) {
+          failOutputLimit();
+          return;
+        }
+        stderrBytes += size;
         stderr += d.toString('utf8');
       });
 
@@ -624,8 +677,13 @@ class AgentEngine {
         resolve(reply);
       });
 
-      child.stdin.write(fullPrompt);
-      child.stdin.end();
+      child.stdin.on('error', () => {});
+      try {
+        child.stdin.write(fullPrompt);
+        child.stdin.end();
+      } catch {
+        // The child may exit before stdin is ready; close/error handlers report the result.
+      }
     });
   }
 
@@ -673,6 +731,7 @@ class AgentEngine {
           max_tokens: maxTokens,
         }),
         signal: controller.signal,
+        redirect: 'error',
       });
 
       if (!res.ok) {

@@ -4,6 +4,7 @@ const {
   SCOPES,
   PRIORITIES,
   MAX_JOBS,
+  MAX_BASELINE_FINGERPRINTS,
   REPO_KEY_RE,
   readAccountMemory,
   readMemoryFile,
@@ -19,6 +20,8 @@ const CATEGORY_LABELS = Object.freeze({
 });
 const ACTIVE_STATUSES = new Set(['ready', 'dispatched']);
 const TERMINAL_STATUSES = new Set(['accepted', 'rejected', 'dismissed']);
+const DEFAULT_TERMINAL_COOLDOWN_DAYS = 7;
+const PRIORITY_RANK = Object.freeze({ P0: 0, P1: 1, P2: 2 });
 const AI_MAX_JOBS = 8;
 const AI_PROMPT_MAX_CHARS = 6000;
 const ANTI_TOOL_GUARD =
@@ -28,6 +31,15 @@ const isRecord = (value) => Boolean(value && typeof value === 'object' && !Array
 const nowIsoOf = (value) => (value instanceof Date ? value : new Date(value)).toISOString();
 const hashText = (text) => crypto.createHash('sha1').update(String(text)).digest('hex').slice(0, 24);
 const clip = (text, max) => String(text || '').trim().slice(0, max);
+const normalizeTitle = (text) => String(text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+const aiJobFingerprint = (repoKey, category, title) =>
+  hashText(`${repoKey}|${category}|ai|${normalizeTitle(title)}`);
+
+function cancelledError() {
+  const error = new Error('GH_ACCOUNT_CHANGED|账号已变更或工作台正在退出，已取消写入维护工单与基线');
+  error.code = 'GH_ACCOUNT_CHANGED';
+  return error;
+}
 
 function fingerprintFinding(repoKey, category, finding) {
   const key = finding && (finding.id || finding.title) ? String(finding.id || finding.title) : '';
@@ -48,12 +60,52 @@ function isRuleActive(rule, repoKey, category, fingerprint, nowMs = Date.now()) 
   if (rule.repoKey !== '*' && rule.repoKey !== repoKey) return false;
   if (rule.category !== '*' && rule.category !== category) return false;
   if (rule.fingerprint !== '*' && rule.fingerprint !== fingerprint) return false;
+  return isRuleCurrentlyActive(rule, nowMs);
+}
+
+function isRuleCurrentlyActive(rule, nowMs = Date.now()) {
+  if (!isRecord(rule)) return false;
   if (rule.action === 'ignore') return true;
   if (rule.action === 'snooze') {
     const until = Date.parse(rule.until);
     return Number.isFinite(until) && until > nowMs;
   }
   return false;
+}
+
+function isTerminalSuppressed(candidate, jobs, cadenceDays, nowMs) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  if (list.some((job) => job.fingerprint === candidate.fingerprint && ACTIVE_STATUSES.has(job.status))) {
+    return false;
+  }
+  const terminal = list
+    .filter((job) => job.fingerprint === candidate.fingerprint && (job.status === 'accepted' || job.status === 'rejected'))
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+  if (!terminal) return false;
+  const updatedMs = Date.parse(terminal.updatedAt);
+  if (!Number.isFinite(updatedMs)) return false;
+  const days = Number.isFinite(cadenceDays) && cadenceDays > 0
+    ? cadenceDays
+    : DEFAULT_TERMINAL_COOLDOWN_DAYS;
+  return nowMs - updatedMs < days * 24 * 60 * 60 * 1000;
+}
+
+function buildBaselineFingerprints(previousFingerprints, sourceCandidates, nowIso) {
+  const next = {};
+  for (const candidate of sourceCandidates || []) {
+    if (!isRecord(candidate) || typeof candidate.fingerprint !== 'string' || !candidate.fingerprint) continue;
+    const previous = previousFingerprints?.[candidate.fingerprint];
+    next[candidate.fingerprint] = {
+      firstSeenAt: previous?.firstSeenAt || nowIso,
+      lastSeenAt: nowIso,
+      priority: PRIORITIES.includes(candidate.priority) ? candidate.priority : (previous?.priority || 'P2'),
+    };
+  }
+  const entries = Object.entries(next);
+  if (entries.length <= MAX_BASELINE_FINGERPRINTS) return next;
+  entries.sort((a, b) =>
+    (PRIORITY_RANK[a[1].priority] ?? 2) - (PRIORITY_RANK[b[1].priority] ?? 2) || a[0].localeCompare(b[0]));
+  return Object.fromEntries(entries.slice(0, MAX_BASELINE_FINGERPRINTS));
 }
 
 function activeGuardrailEntries(guardrails, repoKey) {
@@ -119,7 +171,7 @@ function buildAiSystemPrompt() {
   ].join('\n');
 }
 
-function buildAiUserPrompt({ nowIso, repoContexts, candidates, guardrails, recentRejected }) {
+function buildAiUserPrompt({ nowIso, nowMs = Date.parse(nowIso) || Date.now(), repoContexts, candidates, guardrails, recentRejected, rules = [] }) {
   const lines = [];
   lines.push(`生成时间：${nowIso}`);
   lines.push('任务：为以下已开启托管契约的个人仓库生成聚焦真实依赖与未完成事项的 L0 只读维护工单。');
@@ -141,6 +193,17 @@ function buildAiUserPrompt({ nowIso, repoContexts, candidates, guardrails, recen
     return `- [${job.repoName}][${job.category}] ${job.title}：${note || '（未填写原因）'}`;
   });
   lines.push(...(rejectedLines.length ? rejectedLines : ['- （暂无）']));
+
+  lines.push('', '## 生效降噪规则（必须遵守，禁止为以下范围生成工单）');
+  const activeRules = (Array.isArray(rules) ? rules : []).filter((rule) => isRuleCurrentlyActive(rule, nowMs));
+  const ruleLines = activeRules.slice(0, 30).map((rule) => {
+    const repoScope = rule.repoKey === '*' ? '全部仓库' : rule.repoKey;
+    const categoryScope = rule.category === '*' ? '全部类别' : (CATEGORY_LABELS[rule.category] || rule.category);
+    const fingerprintScope = rule.fingerprint === '*' ? '整个范围' : `指纹 ${rule.fingerprint}`;
+    const untilText = rule.action === 'snooze' ? `（暂缓至 ${rule.until}）` : '（永久忽略）';
+    return `- ${repoScope} · ${categoryScope} · ${fingerprintScope}${untilText}${rule.reason ? ` · ${clip(rule.reason, 120)}` : ''}`;
+  });
+  lines.push(...(ruleLines.length ? ruleLines : ['- （暂无）']));
 
   lines.push('', '## 托管仓库与只读扫描上下文');
   for (const ctx of repoContexts) {
@@ -173,10 +236,17 @@ function buildAiUserPrompt({ nowIso, repoContexts, candidates, guardrails, recen
   return `${text.slice(0, AI_PROMPT_MAX_CHARS - 40)}\n…（内容已截断以控制在 6000 字内）`;
 }
 
-function withTimeout(promise, timeoutMs) {
+function withTimeout(promise, timeoutMs, onTimeout = null) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('AI 维护规划超时')), timeoutMs);
+    timer = setTimeout(() => {
+      try {
+        if (typeof onTimeout === 'function') onTimeout();
+      } catch {
+        // Abort errors must not hide the timeout error.
+      }
+      reject(new Error('AI 维护规划超时'));
+    }, timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -204,14 +274,18 @@ function trimJobs(list) {
   return list.filter((_, index) => !drop.has(index));
 }
 
-function normalizeAiJobs(parsedJobs, contextsByKey, candidates) {
+function normalizeAiJobs(parsedJobs, contextsByKey, candidates, options = {}) {
+  const { hiddenByRule = () => false, hiddenCandidates = [], nowMs = Date.now() } = options;
   const usedFingerprints = new Set();
-  const candidateByRepoCategory = new Map();
+  const usedCandidateFingerprints = new Set();
+  const candidatePools = new Map();
   for (const candidate of candidates) {
     const key = `${candidate.repoKey}|${candidate.category}`;
-    if (!candidateByRepoCategory.has(key)) candidateByRepoCategory.set(key, candidate);
+    if (!candidatePools.has(key)) candidatePools.set(key, []);
+    candidatePools.get(key).push(candidate);
   }
   const accepted = [];
+  let suppressedCount = 0;
   for (const raw of parsedJobs.slice(0, 24)) {
     if (accepted.length >= AI_MAX_JOBS) break;
     if (!isRecord(raw)) continue;
@@ -223,9 +297,27 @@ function normalizeAiJobs(parsedJobs, contextsByKey, candidates) {
     const title = clip(raw.title, 200);
     const rationale = clip(raw.rationale, 2000);
     if (!title || !rationale) continue;
-    const matched = candidateByRepoCategory.get(`${repoKey}|${category}`) || null;
-    const fingerprint = matched ? matched.fingerprint : hashText(`${repoKey}|${category}|maintenance`);
+    const key = `${repoKey}|${category}`;
+    const pool = candidatePools.get(key) || [];
+    const titleKey = normalizeTitle(title);
+    const titleMatch = pool.find((candidate) =>
+      !usedCandidateFingerprints.has(candidate.fingerprint) && normalizeTitle(candidate.title) === titleKey,
+    ) || null;
+    const hiddenMatch = titleMatch ? null : (Array.isArray(hiddenCandidates) ? hiddenCandidates : []).find((candidate) =>
+      candidate.repoKey === repoKey && candidate.category === category &&
+      normalizeTitle(candidate.title) === titleKey,
+    );
+    const matched = titleMatch || (hiddenMatch ? null : (pool.find((candidate) =>
+      !usedCandidateFingerprints.has(candidate.fingerprint),
+    ) || null));
+    const fingerprint = matched ? matched.fingerprint :
+      (hiddenMatch ? hiddenMatch.fingerprint : aiJobFingerprint(repoKey, category, title));
+    if (hiddenByRule(repoKey, category, fingerprint, nowMs)) {
+      suppressedCount += 1;
+      continue;
+    }
     if (usedFingerprints.has(fingerprint)) continue;
+    if (matched) usedCandidateFingerprints.add(matched.fingerprint);
     usedFingerprints.add(fingerprint);
     const priority = PRIORITIES.includes(raw.priority) ? raw.priority : (matched?.priority || 'P2');
     const proposedSteps = Array.isArray(raw.proposedSteps)
@@ -252,7 +344,7 @@ function normalizeAiJobs(parsedJobs, contextsByKey, candidates) {
       matched: Boolean(matched),
     });
   }
-  return accepted;
+  return { jobs: accepted, suppressedCount };
 }
 
 async function generatePatrolJobs(options = {}) {
@@ -271,10 +363,14 @@ async function generatePatrolJobs(options = {}) {
     scanRepository = scanLocalRepository,
     now = () => new Date(),
     aiTimeoutMs = 45000,
-    memory: suppliedMemory = null,
+    isCancelled = () => false,
   } = options;
+  const checkCancelled = () => {
+    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+  };
+  checkCancelled();
   if (!isRecord(report)) throw new Error('巡检报告无效，无法生成维护工单');
-  const memory = suppliedMemory || readAccountMemory(userDataDir, accountId);
+  const memory = readAccountMemory(userDataDir, accountId);
   const nowDate = now();
   const nowMs = nowDate.getTime();
   const nowIso = nowIsoOf(nowDate);
@@ -325,21 +421,24 @@ async function generatePatrolJobs(options = {}) {
       ctx.scanError = err?.message || '本地仓库只读扫描失败';
     }
   }
+  checkCancelled();
 
   let suppressedCount = 0;
-  const candidates = [];
+  const observedCandidates = [];
+  const hiddenCandidates = [];
   const seenFingerprints = new Set();
-  const hiddenByRule = (repoKey, category, fingerprint) =>
-    rules.some((rule) => isRuleActive(rule, repoKey, category, fingerprint, nowMs));
+  const hiddenByRule = (repoKey, category, fingerprint, atMs = nowMs) =>
+    rules.some((rule) => isRuleActive(rule, repoKey, category, fingerprint, atMs));
 
   const addCandidate = (candidate) => {
     if (seenFingerprints.has(candidate.fingerprint)) return;
     if (hiddenByRule(candidate.repoKey, candidate.category, candidate.fingerprint)) {
       suppressedCount += 1;
+      hiddenCandidates.push(candidate);
       return;
     }
     seenFingerprints.add(candidate.fingerprint);
-    candidates.push(candidate);
+    observedCandidates.push(candidate);
   };
 
   for (const finding of Array.isArray(report.findings) ? report.findings : []) {
@@ -400,7 +499,7 @@ async function generatePatrolJobs(options = {}) {
     }
     if (ctx.policy.scopes.includes('hygiene') && scan.git?.dirtyCount > 0) {
       const statusLines = Array.isArray(scan.git.statusLines) ? scan.git.statusLines : [];
-      const fingerprint = hashText(`${ctx.repoKey}|hygiene|dirty|${statusLines.join('|')}`);
+      const fingerprint = hashText(`${ctx.repoKey}|hygiene|dirty`);
       addCandidate({
         fingerprint,
         repoKey: ctx.repoKey,
@@ -417,11 +516,10 @@ async function generatePatrolJobs(options = {}) {
     }
   }
 
-  for (const candidate of candidates) {
-    candidate.delta = Object.hasOwn(oldFingerprints, candidate.fingerprint) ? 'recurring' : 'new';
-  }
+  const eligibleCandidates = observedCandidates.filter((candidate) =>
+    !isTerminalSuppressed(candidate, jobStore.jobs || [], policies[candidate.repoKey]?.cadenceDays, nowMs));
 
-  let finalCandidates = candidates;
+  let finalCandidates = eligibleCandidates;
   let aiUsed = false;
   let aiError = null;
   let lastAiPrompt = null;
@@ -434,6 +532,8 @@ async function generatePatrolJobs(options = {}) {
     } else if (typeof callProvider !== 'function') {
       aiError = '模型调用通道不可用，已回退规则工单';
     } else {
+      const controller = new AbortController();
+      let cancelPoll = null;
       try {
         const recentRejected = [...(jobStore.jobs || [])]
           .filter((job) => job.status === 'rejected')
@@ -442,26 +542,39 @@ async function generatePatrolJobs(options = {}) {
           .map((job) => ({ job }));
         lastAiPrompt = buildAiUserPrompt({
           nowIso,
+          nowMs,
           repoContexts: contexts,
-          candidates,
+          candidates: eligibleCandidates,
           guardrails,
           recentRejected,
+          rules,
         });
+        if (typeof isCancelled === 'function') {
+          cancelPoll = setInterval(() => {
+            if (isCancelled()) controller.abort();
+          }, 200);
+        }
         const raw = await withTimeout(
-          Promise.resolve().then(() => callProvider(provider, buildAiSystemPrompt(), lastAiPrompt, 1400)),
+          Promise.resolve().then(() =>
+            callProvider(provider, buildAiSystemPrompt(), lastAiPrompt, 1400, controller.signal)),
           aiTimeoutMs,
+          () => controller.abort(),
         );
         const parsed = typeof raw === 'string' ? extractJsonSafe(raw) : null;
         if (!isRecord(parsed) || !Array.isArray(parsed.jobs)) {
           throw new Error('AI 返回不是约定的 JSON 工单结构');
         }
-        const aiJobs = normalizeAiJobs(parsed.jobs, contextsByKey, candidates);
+        const normalizedAi = normalizeAiJobs(parsed.jobs, contextsByKey, eligibleCandidates, {
+          hiddenByRule,
+          hiddenCandidates,
+          nowMs,
+        });
+        suppressedCount += normalizedAi.suppressedCount;
+        const aiJobs = normalizedAi.jobs;
         if (!aiJobs.length) throw new Error('AI 未返回可用的维护工单');
-        const covered = new Set(aiJobs.map((job) => `${job.repoKey}|${job.category}`));
         const merged = [...aiJobs];
         const mergeSeen = new Set(merged.map((job) => job.fingerprint));
-        for (const candidate of candidates) {
-          if (covered.has(`${candidate.repoKey}|${candidate.category}`)) continue;
+        for (const candidate of eligibleCandidates) {
           if (mergeSeen.has(candidate.fingerprint)) continue;
           merged.push(candidate);
           mergeSeen.add(candidate.fingerprint);
@@ -470,14 +583,49 @@ async function generatePatrolJobs(options = {}) {
         aiUsed = true;
       } catch (err) {
         aiError = `AI 维护规划失败，已回退规则工单：${err?.message || '未知错误'}`;
+      } finally {
+        if (cancelPoll) clearInterval(cancelPoll);
       }
     }
   }
 
+  checkCancelled();
+  const latestMemory = readAccountMemory(userDataDir, accountId);
+  const latestPolicies = latestMemory.policies?.byRepo || {};
+  const latestRules = latestMemory.rules?.rules || [];
+  const latestGuardrails = latestMemory.guardrails || { global: [], byRepo: {} };
+  const latestBaseline = latestMemory.baseline || {
+    version: 1,
+    capturedAt: null,
+    findingFingerprints: {},
+    openInboxIds: [],
+  };
+  const latestJobStore = latestMemory.jobs || { version: 1, jobs: [] };
+  const latestOldFingerprints = latestBaseline.findingFingerprints || {};
+  const latestHiddenByRule = (repoKey, category, fingerprint) =>
+    latestRules.some((rule) => isRuleActive(rule, repoKey, category, fingerprint, nowMs));
+  const latestPolicyFor = (candidate) => {
+    const policy = latestPolicies[candidate.repoKey];
+    if (!policy || !policy.enabled) return null;
+    if (!Array.isArray(policy.scopes) || !policy.scopes.includes(candidate.category)) return null;
+    return policy;
+  };
+
+  const visibleFinalCandidates = [];
   for (const candidate of finalCandidates) {
-    candidate.delta = Object.hasOwn(oldFingerprints, candidate.fingerprint) ? 'recurring' : 'new';
+    if (!latestPolicyFor(candidate)) continue;
+    if (latestHiddenByRule(candidate.repoKey, candidate.category, candidate.fingerprint)) {
+      suppressedCount += 1;
+      continue;
+    }
     candidate.verifyCommands = [...(candidate.verifyCommands || [])].slice(0, 6);
+    candidate.delta = Object.hasOwn(latestOldFingerprints, candidate.fingerprint) ? 'recurring' : 'new';
+    visibleFinalCandidates.push(candidate);
   }
+  const jobCandidates = visibleFinalCandidates.filter((candidate) => {
+    const policy = latestPolicyFor(candidate);
+    return policy && !isTerminalSuppressed(candidate, latestJobStore.jobs || [], policy.cadenceDays, nowMs);
+  });
 
   const providerById = (id) => {
     if (!id) return null;
@@ -486,8 +634,8 @@ async function generatePatrolJobs(options = {}) {
     }
     return (providers || []).find((item) => item && item.id === id) || null;
   };
-  const assignedFor = (ctx) => {
-    const preferredId = ctx.policy.preferredProviderId;
+  const assignedFor = (policy) => {
+    const preferredId = policy?.preferredProviderId;
     if (preferredId) {
       const preferred = providerById(preferredId) || (provider?.id === preferredId ? provider : null);
       return { id: preferredId, name: preferred?.name || null };
@@ -496,18 +644,19 @@ async function generatePatrolJobs(options = {}) {
     return { id: null, name: null };
   };
 
-  const jobs = [...(jobStore.jobs || [])];
+  const jobs = [...(latestJobStore.jobs || [])];
   const activeByFingerprint = new Map(
     jobs.filter((job) => ACTIVE_STATUSES.has(job.status)).map((job) => [job.fingerprint, job]),
   );
   let jobsChanged = false;
-  for (const candidate of finalCandidates) {
+  for (const candidate of jobCandidates) {
     const ctx = contextsByKey.get(candidate.repoKey);
-    if (!ctx) continue;
-    const assigned = assignedFor(ctx);
-    const appliedRules = activeGuardrailEntries(guardrails, candidate.repoKey).map((entry) => entry.rule);
+    const policy = latestPolicyFor(candidate);
+    if (!ctx || !policy) continue;
+    const assigned = assignedFor(policy);
+    const appliedRules = activeGuardrailEntries(latestGuardrails, candidate.repoKey).map((entry) => entry.rule);
     const guardrailsApplied = [...new Set(appliedRules)].slice(0, 20);
-    const verifyCommands = [...ctx.policy.verifyCommands].slice(0, 6);
+    const verifyCommands = [...(policy.verifyCommands || [])].slice(0, 6);
     const existing = activeByFingerprint.get(candidate.fingerprint);
     if (existing) {
       const brief = {
@@ -567,48 +716,55 @@ async function generatePatrolJobs(options = {}) {
   }
   const trimmedJobs = trimJobs(jobs);
   if (trimmedJobs.length !== jobs.length) jobsChanged = true;
-  if (jobsChanged) {
-    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmedJobs });
-  }
 
   let baselineUpdated = false;
-  let baselineCapturedAt = baseline.capturedAt || null;
+  let baselineCapturedAt = latestBaseline.capturedAt || null;
+  let nextBaseline = null;
   if (!report.stale && !report.sourceTruncated) {
-    const nextFingerprints = { ...oldFingerprints };
-    for (const candidate of finalCandidates) {
-      const previous = nextFingerprints[candidate.fingerprint];
-      nextFingerprints[candidate.fingerprint] = {
-        firstSeenAt: previous?.firstSeenAt || nowIso,
-        lastSeenAt: nowIso,
-        priority: candidate.priority,
-      };
+    const baselineSource = new Map();
+    for (const candidate of [...observedCandidates, ...visibleFinalCandidates]) {
+      if (!latestPolicyFor(candidate)) continue;
+      if (latestHiddenByRule(candidate.repoKey, candidate.category, candidate.fingerprint)) continue;
+      baselineSource.set(candidate.fingerprint, candidate);
     }
+    const nextFingerprints = buildBaselineFingerprints(
+      latestOldFingerprints,
+      [...baselineSource.values()],
+      nowIso,
+    );
     const openInboxIds = (Array.isArray(report.findings) ? report.findings : [])
       .filter((finding) => finding && typeof finding.id === 'string')
       .filter((finding) => !finding.id.startsWith('p1-desc-') && !finding.id.startsWith('p2-stale-'))
       .map((finding) => clip(finding.id, 160))
       .filter(Boolean)
       .slice(0, 500);
-    const nextBaseline = {
+    nextBaseline = {
       version: 1,
       capturedAt: nowIso,
       findingFingerprints: nextFingerprints,
       openInboxIds,
     };
-    writeMemoryFile(userDataDir, accountId, 'baseline', nextBaseline);
     baselineUpdated = true;
     baselineCapturedAt = nowIso;
+  }
+
+  checkCancelled();
+  if (jobsChanged) {
+    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmedJobs });
+  }
+  if (baselineUpdated && nextBaseline) {
+    writeMemoryFile(userDataDir, accountId, 'baseline', nextBaseline);
   }
 
   const finalJobs = jobsChanged ? trimmedJobs : jobs;
   return {
     report,
     deltaSummary: {
-      newCount: finalCandidates.filter((candidate) => candidate.delta === 'new').length,
-      recurringCount: finalCandidates.filter((candidate) => candidate.delta === 'recurring').length,
+      newCount: jobCandidates.filter((candidate) => candidate.delta === 'new').length,
+      recurringCount: jobCandidates.filter((candidate) => candidate.delta === 'recurring').length,
       suppressedCount,
-      candidateCount: finalCandidates.length,
-      managedRepoCount: contexts.length,
+      candidateCount: jobCandidates.length,
+      managedRepoCount: contexts.filter((ctx) => latestPolicies[ctx.repoKey]?.enabled).length,
       archivedSkippedCount,
       baselineUpdated,
       baselineCapturedAt,
@@ -699,6 +855,7 @@ module.exports = {
   CATEGORY_LABELS,
   buildAiSystemPrompt,
   buildAiUserPrompt,
+  buildBaselineFingerprints,
   buildHandoffPrompt,
   categorizeFinding,
   fingerprintFinding,

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -27,6 +27,13 @@ const DEFAULT_FORM = {
   model: 'deepseek-chat',
 };
 
+function friendlyModelError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
+  const stripped = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
+  const codeMatch = stripped.match(/^[A-Z][A-Z0-9_]+\|/);
+  return codeMatch ? stripped.slice(codeMatch[0].length) : stripped;
+}
+
 export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   config,
   onConfigChange,
@@ -42,6 +49,8 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   const [apiKey, setApiKey] = useState('');
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   const [cliCandidates, setCliCandidates] = useState<LocalCliCandidate[]>([]);
   const [cliScanning, setCliScanning] = useState(false);
@@ -59,11 +68,13 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
     setCliError(null);
     try {
       const list = await window.workbenchAPI.detectLocalClis();
+      if (!mountedRef.current) return;
       setCliCandidates(list || []);
     } catch (err) {
-      setCliError(err instanceof Error ? err.message : '本机 CLI 探测失败');
+      if (!mountedRef.current) return;
+      setCliError(friendlyModelError(err, '本机 CLI 探测失败'));
     } finally {
-      setCliScanning(false);
+      if (mountedRef.current) setCliScanning(false);
     }
   }, []);
 
@@ -92,13 +103,15 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
         model,
         apiKey,
       });
+      if (!mountedRef.current) return;
       onConfigChange(next);
       setApiKey('');
       onNotify(`已保存云端模型「${name}」（仅存本机）`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '保存模型失败', 'error');
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, '保存模型失败'), 'error');
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -114,11 +127,13 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
         model: cand.model,
         setAsActive: true,
       });
+      if (!mountedRef.current) return null;
       onConfigChange(next);
       onNotify(`已接入并默认启用本机 ${cand.name}`);
       return next;
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '接入本机 CLI 失败', 'error');
+      if (!mountedRef.current) return null;
+      onNotify(friendlyModelError(err, '接入本机 CLI 失败'), 'error');
       return null;
     }
   };
@@ -135,15 +150,17 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
         model: cliCmd,
         setAsActive: true,
       });
+      if (!mountedRef.current) return;
       onConfigChange(next);
       setCliName('');
       setCliCmd('');
       setCliArgs('');
       onNotify('已保存自定义本机 CLI 并设为默认');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '保存 CLI 失败', 'error');
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, '保存 CLI 失败'), 'error');
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -151,17 +168,20 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
     setTestingId(id);
     try {
       const res = await window.workbenchAPI.testModelProvider(id);
+      if (!mountedRef.current) return;
       if (res.ok) {
         onNotify(`${label} 连通正常（${res.latencyMs}ms）`);
       } else {
         onNotify(`${label} 连通失败：${res.error || '请检查配置'}`, 'error');
       }
       const latest = await window.workbenchAPI.getModelConfig();
+      if (!mountedRef.current) return;
       onConfigChange(latest);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : `${label} 测通失败`, 'error');
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, `${label} 测通失败`), 'error');
     } finally {
-      setTestingId(null);
+      if (mountedRef.current) setTestingId(null);
     }
   };
 
@@ -177,20 +197,24 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   const handleDelete = async (id: string, label: string) => {
     try {
       const next = await window.workbenchAPI.deleteModelProvider(id);
+      if (!mountedRef.current) return;
       onConfigChange(next);
       onNotify(`已移除「${label}」`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '移除模型失败', 'error');
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, '移除模型失败'), 'error');
     }
   };
 
   const handleSetActive = async (id: string, label: string) => {
     try {
       const next = await window.workbenchAPI.setActiveModel(id);
+      if (!mountedRef.current) return;
       onConfigChange(next);
       onNotify(`已将「${label}」设为默认 AI 引擎`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '设置默认引擎失败', 'error');
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, '设置默认引擎失败'), 'error');
     }
   };
 
@@ -199,10 +223,12 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       const next = await window.workbenchAPI.updateAgentSettings({
         dailyLimit: Number(limitStr),
       });
+      if (!mountedRef.current) return;
       onConfigChange(next);
       onNotify(`每日调用熔断上限已设为 ${limitStr} 次`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '每日上限保存失败', 'error');
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, '每日上限保存失败'), 'error');
     }
   };
 

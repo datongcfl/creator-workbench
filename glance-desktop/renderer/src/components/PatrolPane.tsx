@@ -50,6 +50,7 @@ interface PatrolPaneProps {
   onOpenAccess?: () => void;
   onUpdateAutoPatrol: (hours: number) => void;
   refreshToken?: number;
+  backgroundError?: string | null;
   dashboardSource?: { batch: DashboardDataResponse | null; report: PatrolReport | null; error: string | null; pending: boolean };
   onGenerate?: WorkbenchAPI['generatePatrolJobs'];
   latestAiResult?: GeneratePatrolJobsResult | null;
@@ -72,6 +73,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   onOpenAccess,
   onUpdateAutoPatrol,
   refreshToken = 0,
+  backgroundError,
   dashboardSource,
   onGenerate,
   latestAiResult,
@@ -246,9 +248,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       const managedCount = res.deltaSummary?.managedRepoCount ?? 0;
       const candidateCount = res.deltaSummary?.candidateCount ?? 0;
       const archivedSkipped = res.deltaSummary?.archivedSkippedCount ?? 0;
-      if (res.aiError) {
+      if (res.report.stale) {
+        // The report carries the single final stale-data outcome below.
+        if (res.aiError) setAiNotice(res.aiError);
+      } else if (res.aiError) {
         setAiNotice(res.aiError);
-        onNotify(res.aiError, 'error');
       } else if (res.aiUsed) {
         onNotify(`已用 ${res.providerName || '默认模型'} 生成 AI 维护工单`);
       } else if (managedCount === 0) {
@@ -260,16 +264,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       } else {
         onNotify('已按规则完成扫描并生成维护工单');
       }
-      if (res.report.stale) {
-        onNotify('GitHub 回源失败，当前展示为历史缓存', 'error');
-      }
     } catch (err) {
       if (requestId !== patrolRequest.current) return;
       const message = friendlyError(err, '仓库巡检失败');
       const title = useAi ? 'AI 生成维护工单失败' : '手动规则扫描未完成';
       if (batch === currentBatch.current) setOperationError({ batch, title, message });
-      // This is the explicit work-order action, not a status for any newer dashboard batch.
-      onNotify(`${title}：${message}`, 'error');
     } finally {
       if (requestId === patrolRequest.current) {
         setLoading(false);
@@ -593,6 +592,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       {workspaceError && (
         <Banner status="error" title={workspace ? '本地维护记忆读取失败，显示上次结果' : '本地维护记忆读取失败，原文件未改动'} description={workspaceError} />
       )}
+      {backgroundError && !dashboardSource?.error && !report?.stale && !report?.truncated && (
+        <Banner status="warning" title="定时巡检未完成" description={backgroundError} collapsible={false} />
+      )}
       <div className="wb-pane-head">
         <div>
           <Heading level={5} className="wb-section-heading">巡检与维护工单</Heading>
@@ -682,7 +684,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
       {view === 'jobs' && (
         <>
-          <div data-testid="patrol-findings" className="wb-panel-section">
+          <div data-testid="patrol-findings" className="wb-panel-section wb-patrol-findings">
             <Heading level={5} className="wb-section-heading">规则巡检发现</Heading>
             {!report ? (
               <div className="wb-meta">{presentation.description}</div>
@@ -695,15 +697,18 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
                 {report.findings.length === 0 ? (
                   <div className="wb-meta">{presentation.title}</div>
                 ) : (
-                  <div className="wb-scroll-list">
+                  <div className="wb-scroll-list wb-patrol-findings-list">
                     {report.findings.slice(0, findingLimit).map(finding => (
                       <div key={finding.id} className="wb-panel-section" data-testid="patrol-raw-finding">
                         <div className="wb-repo-head">
                           <span className="wb-repo-title">{finding.title}</span>
-                          <Badge label={finding.priority} variant={finding.priority === 'P0' ? 'error' : finding.priority === 'P1' ? 'warning' : 'neutral'} />
+                          {finding.priority === 'P0' ? <Badge label="P0" variant="error" />
+                            : <span className="wb-meta">{finding.priority}</span>}
                         </div>
-                        <div className="wb-meta-wrap">{finding.repo} · {finding.reason}</div>
-                        <Button label="查看来源" variant="ghost" size="sm" onClick={() => onOpenUrl(finding.targetUrl || finding.repoUrl)} />
+                        <div className="wb-patrol-finding-footer">
+                          <span className="wb-meta-wrap">{finding.repo} · {finding.reason}</span>
+                          <Button label="查看来源" variant="ghost" size="sm" onClick={() => onOpenUrl(finding.targetUrl || finding.repoUrl)} />
+                        </div>
                       </div>
                     ))}
                     {findingLimit < report.findings.length && (
@@ -718,12 +723,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
 
           {repoInputsKnown && workspace && !workspaceError && managedRepoCount === 0 && (
             <div className="wb-ai-managed-empty" data-testid="patrol-no-managed-banner">
-              <Banner
-                status="warning"
-                title="尚未开启任何仓库的托管契约"
-                description="尚未开启任何仓库的托管契约，AI 维护规划只会针对已开启契约的非归档仓库生成工单"
-                collapsible={false}
-              />
+              <p className="wb-meta-wrap">尚未开启托管。规则发现仍可查看；AI 工单只针对已托管、未归档的仓库。</p>
               <Button
                 label="前往开启托管契约"
                 variant="primary"

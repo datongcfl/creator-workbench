@@ -150,7 +150,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         ? err.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
         : '读取审片详情失败';
       setReviewError(message);
-      onNotify(message, 'error');
     } finally {
       if (reviewIsCurrent(requestId, boundSource)) setReviewLoading(false);
     }
@@ -307,12 +306,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                   <div className="wb-repo-card-inner">
                     <div className="wb-repo-head">
                       <span className="wb-meta">
-                        {item.repo} · #{item.number}
+                        {item.repo} · {item.kind === 'pr' ? 'PR' : 'Issue'} #{item.number}
                       </span>
-                      <Badge
-                        label={item.kind === 'pr' ? 'PR' : 'Issue'}
-                        variant={item.kind === 'pr' ? 'info' : 'warning'}
-                      />
                     </div>
 
                     <button
@@ -351,14 +346,9 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                   label={VERDICT_LABEL[review.verdict]}
                                   variant={VERDICT_VARIANT[review.verdict]}
                                 />
-                                <Badge
-                                  label={
-                                    review.mode === 'ai'
-                                      ? `AI 审片 · ${review.providerName || '默认模型'}`
-                                      : '规则预审'
-                                  }
-                                  variant="neutral"
-                                />
+                                <span className="wb-meta">
+                                  {review.mode === 'ai' ? `AI 审片 · ${review.providerName || '默认模型'}` : '规则预审'}
+                                </span>
                                 {review.mode === 'ai' && (review.providerKind || typeof review.durationMs === 'number') && (
                                   <span className="wb-meta">
                                     {review.providerKind === 'cli' ? '本机 CLI' : review.providerKind === 'api' ? '云端 API' : ''}

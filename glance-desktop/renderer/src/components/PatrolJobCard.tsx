@@ -156,9 +156,10 @@ export function renderPatrolJobCard({
               {terminal ? (
                 <Badge label={terminal.label} variant={terminal.variant} />
               ) : mode === 'active' && job.delta === 'new' ? (
-                <Badge label="新增" variant="info" />
+                <span className="wb-meta">新增</span>
               ) : null}
-              <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
+              {job.priority === 'P0' ? <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
+                : <span className="wb-meta">{job.priority}</span>}
             </div>
           </div>
 

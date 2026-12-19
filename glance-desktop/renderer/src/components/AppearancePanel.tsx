@@ -1,5 +1,6 @@
 import React from 'react';
 import { Button } from '@astryxdesign/core/Button';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Divider } from '@astryxdesign/core/Divider';
 import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
@@ -26,6 +27,7 @@ import type {
 
 interface AppearancePanelProps {
   prefs: UiPrefs;
+  readError?: string | null;
   onUpdatePrefs: (patch: Partial<UiPrefs>) => void;
   onResetPrefs: () => void;
   onClose: () => void;
@@ -33,6 +35,7 @@ interface AppearancePanelProps {
 
 export const AppearancePanel: React.FC<AppearancePanelProps> = ({
   prefs,
+  readError,
   onUpdatePrefs,
   onResetPrefs,
   onClose,
@@ -55,6 +58,7 @@ export const AppearancePanel: React.FC<AppearancePanelProps> = ({
         />
       </div>
 
+      {readError && <Banner status="error" title="外观设置读取失败" description={readError} collapsible={false} />}
       <Divider variant="subtle" />
 
       <div className="wb-panel-section">

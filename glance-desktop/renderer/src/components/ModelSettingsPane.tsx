@@ -41,6 +41,8 @@ interface ModelSettingsPaneProps {
   onNotify: (msg: string, type?: 'info' | 'error') => void;
   boundaryContent?: React.ReactNode;
   mcpSaving?: boolean;
+  mcpActionError?: string | null;
+  accessReadError?: string | null;
   onMcpAuthorization?: (enabled: boolean) => Promise<void>;
 }
 
@@ -66,6 +68,8 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   onNotify,
   boundaryContent,
   mcpSaving = false,
+  mcpActionError,
+  accessReadError,
   onMcpAuthorization,
 }) => {
   const [subTab, setSubTab] = useState<AccessTab>('api');
@@ -397,6 +401,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
         </div>
       </div>
 
+      {accessReadError && !config?.readError && <Banner status="error" title={accessReadError} collapsible={false} />}
       {config?.readError && (
         <Banner
           status="error"
@@ -422,7 +427,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
           <Card padding={3} variant="default">
             <div className="wb-repo-card-inner">
               <div className="wb-repo-head">
-                <span className="wb-panel-label">防刷爆熔断开关</span>
+                <span className="wb-panel-label">每日调用额度</span>
                 <Badge
                   label={`今日已调用 ${config?.callsToday ?? 0} / ${config?.dailyLimit ?? 40} 次`}
                   variant="neutral"
@@ -677,10 +682,10 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
             <div className="wb-repo-card-inner" style={{ gap: 8 }}>
               <div className="wb-repo-head">
                 <span className="wb-panel-label">对外诊断与受控本地协作 MCP</span>
-                <Badge
-                  label={authorizationPending ? '正在确认' : authorizationUnknown ? '授权状态未确认' : mcpLocalActionsEnabled ? '本地动作已授权 · 12 工具' : '纯只读 · 12 工具'}
-                  variant={mcpLocalActionsEnabled ? 'warning' : 'success'}
-                />
+                <span className="wb-meta">
+                  {authorizationPending ? '正在确认' : authorizationUnknown ? '授权状态未确认'
+                    : mcpLocalActionsEnabled ? '本地动作已授权 · 12 工具' : '纯只读 · 12 工具'}
+                </span>
               </div>
               <div className="wb-repo-card-inner" style={{ gap: 6 }} data-testid="mcp-local-actions-panel">
                 <label className="wb-checkbox-label">
@@ -699,6 +704,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                 <div className="wb-meta-wrap">
                   当前模式：{authorizationPending ? '正在确认' : authorizationUnknown ? '授权未确认，本地动作不可用' : mcpLocalActionsEnabled ? '已授权受控本地动作（可一键撤销）' : '纯只读'}
                 </div>
+                {mcpActionError && <Banner status="error" title="授权未更新" description={mcpActionError} collapsible={false} />}
                 {mcpLocalActionsEnabled && (
                   <Banner
                     status="warning"
@@ -716,12 +722,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
               {outboundError && (
                 <Banner status="error" title="对外只读 MCP 配置读取失败" description={outboundError} collapsible={false} />
               )}
-              <div className="wb-panel-label">mcpServers 配置（直接复制到外部 Agent）</div>
-              <pre className="wb-ai-pre wb-ai-mcp-config" data-testid="outbound-mcp-config">
-                {outboundLoading && !outboundInfo
-                  ? '正在读取 MCP 配置…'
-                  : (outboundInfo?.configSnippet || '（尚未读取到 MCP 配置）')}
-              </pre>
               <div className="wb-card-actions">
                 <Button
                   label="复制 MCP 配置"
@@ -740,11 +740,17 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                   onClick={() => { void handleProbeMcp(); }}
                 />
               </div>
-              <details className="wb-mcp-details">
+              <details className="wb-mcp-details" data-testid="outbound-mcp-details">
                 <summary className="wb-mcp-details-summary">
-                  查看已暴露的 {OUTBOUND_MCP_TOOLS.length} 个 MCP 工具与路径
+                  查看 MCP 配置、{OUTBOUND_MCP_TOOLS.length} 个工具与路径
                 </summary>
                 <div className="wb-mcp-details-body">
+                  <div className="wb-panel-label">mcpServers 配置（直接复制到外部 Agent）</div>
+                  <pre className="wb-ai-pre wb-ai-mcp-config" data-testid="outbound-mcp-config">
+                    {outboundLoading && !outboundInfo
+                      ? '正在读取 MCP 配置…'
+                      : (outboundInfo?.configSnippet || '（尚未读取到 MCP 配置）')}
+                  </pre>
                   <div className="wb-ai-mcp-tool-list">
                     {OUTBOUND_MCP_TOOLS.map((tool) => (
                       <div key={tool.name} className="wb-ai-mcp-tool-row">

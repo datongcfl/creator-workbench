@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -67,6 +68,9 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const [statusDraft, setStatusDraft] = useState<RepoStatus | 'none'>(meta?.status || 'none');
   const [localPathDraft, setLocalPathDraft] = useState(meta?.localPath || '');
   const [saving, setSaving] = useState(false);
+  const [cardError, setCardError] = useState<string | null>(null);
+  const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
+    .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').replace(/^[A-Z][A-Z0-9_]+\|/, '');
   const baseline = useRef({ note: '', localPath: '', status: 'none' });
 
   useEffect(() => {
@@ -76,6 +80,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const openEditor = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!metaReady || saving) return;
+    setCardError(null);
     baseline.current = { note: meta?.note || '', localPath: meta?.localPath || '', status: meta?.status || 'none' };
     setNoteDraft(baseline.current.note);
     setStatusDraft(meta?.status || 'none');
@@ -87,23 +92,25 @@ export const RepoCard: React.FC<RepoCardProps> = ({
     e.stopPropagation();
     if (!metaReady || saving) return;
     const nextPinned = !meta?.pinned;
+    setCardError(null);
     setSaving(true);
     try {
       await onSaveMeta(item.key, { pinned: nextPinned });
       onNotify(nextPinned ? `已置顶 ${item.title}` : `已取消置顶 ${item.title}`);
-    } catch {
-      // App surfaces persistence failures and disables editing until metadata is reread.
+    } catch (err) {
+      setCardError(errorText(err, '未能保存置顶状态'));
     } finally { setSaving(false); }
   };
 
   const handlePickFolder = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!metaReady) return;
+    setCardError(null);
     try {
       const picked = await window.workbenchAPI.pickFolder(localPathDraft || undefined);
       if (picked) setLocalPathDraft(picked);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '无法选取目录', 'error');
+      setCardError(errorText(err, '无法选取目录'));
     }
   };
 
@@ -117,13 +124,14 @@ export const RepoCard: React.FC<RepoCardProps> = ({
     if (localPath !== baseline.current.localPath.trim()) patch.localPath = localPath || null;
     if (statusDraft !== baseline.current.status) patch.status = statusDraft === 'none' ? null : statusDraft;
     if (!Object.keys(patch).length) { setEditing(false); return; }
+    setCardError(null);
     setSaving(true);
     try {
       await onSaveMeta(item.key, patch);
       setEditing(false);
       onNotify(`已保存 ${item.title} 的本地资料`);
-    } catch {
-      // The App displays the save error; leave the draft open.
+    } catch (err) {
+      setCardError(errorText(err, '未能保存本地资料'));
     } finally {
       setSaving(false);
     }
@@ -160,6 +168,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
   const isPinned = Boolean(meta?.pinned);
   const cardPadding = density === 'compact' ? 2 : density === 'comfortable' ? 4 : 3;
 
+  const cardMessage = cardError && metaReady ? <Banner status="error" title={cardError} collapsible={false} /> : null;
   const editorNode = editing && metaReady ? (
     <div className="wb-inline-editor" onClick={(e) => e.stopPropagation()}>
       <TextInput
@@ -286,6 +295,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
             />
           </div>
         </div>
+        {cardMessage}
         {editorNode}
       </div>
     );
@@ -329,7 +339,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
       )}
 
       <div className="wb-repo-foot">
-        <div className="wb-meta-row" title={`${item.language} · ${item.metaText}`}>
+        <div className="wb-meta-row" title={[item.language, item.metaText, item.updatedDate].filter(Boolean).join(' · ')}>
           <span>{item.language}</span>
           <span>·</span>
           <span>{item.metaText}</span>
@@ -380,6 +390,7 @@ export const RepoCard: React.FC<RepoCardProps> = ({
         </div>
       </div>
 
+      {cardMessage}
       {editorNode}
     </div>
   );

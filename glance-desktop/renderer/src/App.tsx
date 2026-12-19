@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Theme } from '@astryxdesign/core/theme';
-import { Toast } from '@astryxdesign/core/Toast';
+import { Button } from '@astryxdesign/core/Button';
 import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
 import { InboxPane } from './components/InboxPane';
@@ -35,8 +35,9 @@ import type {
   WorkbenchState,
 } from './types';
 
-interface ToastItem {
+interface PageFeedback {
   id: number;
+  scope: number;
   body: string;
   type: 'info' | 'error';
 }
@@ -91,7 +92,9 @@ export const App: React.FC = () => {
 
   const [leftSection, setLeftSection] = useState<LeftSection>('repos');
   const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [feedback, setFeedback] = useState<PageFeedback | null>(null);
+  const [accessReadError, setAccessReadError] = useState<string | null>(null);
+  const [mcpActionError, setMcpActionError] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<DashboardView>(initialDashboard);
   const { snapshot, pending } = dashboard;
@@ -150,25 +153,38 @@ export const App: React.FC = () => {
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const splitterRef = useRef<HTMLDivElement | null>(null);
-  const toastSeq = useRef(1);
+  const feedbackSeq = useRef(1);
+  const feedbackScope = useRef({ section: 'repos' as LeftSection, revision: 0 });
   const dashboardSeq = useRef(0);
   const latestDashboardBatch = useRef(0);
   const accountStopped = useRef(false);
   const repoMetaPhaseRef = useRef<RepoMetaPhase>('idle');
   const repoMetaLoadSeq = useRef(0);
   const repoMetaSaveQueue = useRef<Promise<void>>(Promise.resolve());
-  const warnedPrefs = useRef<string | null>(null);
-  const warnedBackground = useRef<string | null>(null);
+  const clearFeedback = useCallback(() => { setFeedback(null); }, []);
 
-  const showToast = useCallback((body: string, type: 'info' | 'error' = 'info') => {
-    if (accountStopped.current) return;
-    const id = toastSeq.current++;
-    setToasts((prev) => [...prev.slice(-1), { id, body, type }]);
-  }, []);
+  const openSection = useCallback((section: LeftSection) => {
+    if (section !== feedbackScope.current.section) {
+      feedbackScope.current = { section, revision: feedbackScope.current.revision + 1 };
+      clearFeedback();
+    }
+    setLeftSection(section);
+  }, [clearFeedback]);
 
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const bindFeedback = useCallback(() => {
+    const scope = feedbackScope.current.revision;
+    return (body: string, type: PageFeedback['type'] = 'info') => {
+      if (accountStopped.current || scope !== feedbackScope.current.revision) return;
+      setFeedback({ id: feedbackSeq.current++, scope, body, type });
+    };
   }, []);
+  const notifyPage = useMemo(bindFeedback, [bindFeedback, leftSection, feedbackScope.current.revision]);
+
+  useEffect(() => {
+    if (feedback?.type !== 'info') return;
+    const timer = window.setTimeout(() => setFeedback(old => old?.id === feedback.id ? null : old), 2600);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
 
   const setModelConfig = useCallback((next: ModelConfigPublic) => {
     if (accountStopped.current) return;
@@ -178,29 +194,32 @@ export const App: React.FC = () => {
   const refreshModelConfig = useCallback(async () => {
     const next = await window.workbenchAPI.getModelConfig();
     setModelConfig(next);
+    setAccessReadError(null);
   }, [setModelConfig]);
 
   const handleMcpAuthorization = useCallback(async (enabled: boolean) => {
     if (accountStopped.current || mcpSaveInFlight.current) return;
+    const notify = bindFeedback();
     mcpSaveInFlight.current = true;
+    setMcpActionError(null);
     setMcpSaving(true);
     try {
       const next = await window.workbenchAPI.updateAgentSettings({ mcpLocalActionsEnabled: enabled });
       setModelConfig(next);
       if (next.mcpAuthorizationStatus === (enabled ? 'authorized' : 'off')) {
-        showToast(enabled ? '已开启 MCP 受控本地动作' : '已关闭 MCP 受控本地动作，当前恢复纯只读模式');
+        notify(enabled ? '已开启 MCP 受控本地动作' : '已关闭 MCP 受控本地动作，当前恢复纯只读模式');
       } else {
-        showToast('未能确认 MCP 授权状态，请核对账号与本地设置。', 'error');
+        setMcpActionError('未能确认 MCP 授权状态，请核对账号与本地设置。');
       }
     } catch (err) {
       void refreshModelConfig().catch(() => {});
       const raw = err instanceof Error ? err.message : 'MCP 本地动作授权保存失败';
-      showToast(raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').replace(/^[A-Z][A-Z0-9_]+\|/, ''), 'error');
+      if (!accountStopped.current) setMcpActionError(raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').replace(/^[A-Z][A-Z0-9_]+\|/, ''));
     } finally {
       mcpSaveInFlight.current = false;
       setMcpSaving(false);
     }
-  }, [refreshModelConfig, setModelConfig, showToast]);
+  }, [bindFeedback, refreshModelConfig, setModelConfig]);
 
   const stopForAccountChange = useCallback((notice: FirstRunNotice) => {
     if (accountStopped.current) return;
@@ -208,14 +227,15 @@ export const App: React.FC = () => {
     dashboardSeq.current++;
     setDashboard({ snapshot: unavailableDashboard(notice), pending: null, earlyRepos: null });
     repoMetaPhaseRef.current = 'idle';
-    setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setSearchQuery(''); setToasts([]);
-    setLeftSection('repos'); setAppearanceOpen(false);
+    setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setSearchQuery(''); clearFeedback();
+    setMcpActionError(null); setAccessReadError(null);
+    openSection('repos'); setAppearanceOpen(false);
     setAiActivity({ activeRun: null, activeRuns: [], latestTrace: null });
     setPatrolAiResult(null);
     patrolPolicies.stop();
     applyModelConfig(null);
     setPartsPaneState({ targetRepoKey: '', query: '', result: null });
-  }, [patrolPolicies]);
+  }, [clearFeedback, openSection, patrolPolicies]);
 
   const beginDashboard = useCallback(() => {
     const requestId = ++dashboardSeq.current;
@@ -238,13 +258,15 @@ export const App: React.FC = () => {
   }, [stopForAccountChange]);
   const fetchBridgeData = useCallback(async (forceRefresh = false) => {
     if (accountStopped.current) return;
+    const notify = bindFeedback();
+    if (forceRefresh) clearFeedback();
     const requestId = beginDashboard();
     const acceptedAtStart = latestDashboardBatch.current;
     try {
       const data = await window.workbenchAPI.loadDashboardData(forceRefresh, requestId);
       if (!commitDashboard(requestId, data) || !forceRefresh) return;
-      if (data.state === 'complete' && !data.refreshFailed && !data.inboxError) showToast('已同步最新 GitHub 仓库、审片与星标');
-      else showToast(`刷新未完全成功：${data.dataError || data.refreshError || '部分数据源未能核对'}`, 'error');
+      if (data.state === 'complete' && !data.refreshFailed && !data.inboxError) notify('GitHub 数据已同步');
+      else notify(`刷新未完全成功：${data.dataError || data.refreshError || '部分数据源未能核对'}`, 'error');
     } catch {
       if (acceptedAtStart !== latestDashboardBatch.current) {
         // This rejected IPC has no batch number; never discard a later verified batch for it.
@@ -253,9 +275,9 @@ export const App: React.FC = () => {
       }
       const msg = '无法连接本地工作台服务';
       const data = unavailableDashboard({ code: 'BRIDGE_UNAVAILABLE', title: msg, message: '请重试同步；若仍失败，退出工作台后重开。' });
-      if (commitDashboard(requestId, data) && forceRefresh) showToast(msg, 'error');
+      if (commitDashboard(requestId, data) && forceRefresh) notify(msg, 'error');
     }
-  }, [beginDashboard, commitDashboard, showToast]);
+  }, [beginDashboard, bindFeedback, clearFeedback, commitDashboard]);
 
   const generateFromDashboard = useCallback(async (params: Parameters<WorkbenchAPI['generatePatrolJobs']>[0]) => {
     if (accountStopped.current) throw new Error('账号已变更，请重开工作台');
@@ -286,7 +308,7 @@ export const App: React.FC = () => {
     });
     fetchBridgeData(false);
     refreshModelConfig().catch(() => {
-      showToast('本地巡检设置无法读取；原文件未改动。', 'error');
+      if (!accountStopped.current) setAccessReadError('本地巡检设置无法读取；原文件未改动。');
     });
 
     const unsubAiActivity = typeof window.workbenchAPI.onAiActivity === 'function'
@@ -315,14 +337,10 @@ export const App: React.FC = () => {
         accessStateKey.current = key;
         void refreshModelConfig().catch(() => {});
       }
-      if (next.prefsReadError && next.prefsReadError !== warnedPrefs.current) showToast(next.prefsReadError, 'error');
-      warnedPrefs.current = next.prefsReadError || null;
-      if (next.backgroundError && next.backgroundError !== warnedBackground.current) showToast(next.backgroundError, 'error');
-      warnedBackground.current = next.backgroundError || null;
     });
     const unsubSearch = window.workbenchAPI.onFocusSearch(() => {
       setAppearanceOpen(false);
-      setLeftSection('repos');
+      openSection('repos');
       setTimeout(() => {
         const input = searchContainerRef.current?.querySelector('input');
         input?.focus();
@@ -330,6 +348,7 @@ export const App: React.FC = () => {
       }, 40);
     });
     const unsubAppearance = window.workbenchAPI.onToggleAppearance(() => {
+      clearFeedback();
       setAppearanceOpen((prev) => !prev);
     });
     const handleWindowFocus = () => {
@@ -348,7 +367,7 @@ export const App: React.FC = () => {
       unsubSearch();
       unsubAppearance();
     };
-  }, [commitDashboard, fetchBridgeData, refreshModelConfig, setModelConfig, showToast, stopForAccountChange]);
+  }, [clearFeedback, commitDashboard, fetchBridgeData, openSection, refreshModelConfig, setModelConfig, stopForAccountChange]);
 
   const loadRepoMeta = useCallback(async (retry = false) => {
     const phase = repoMetaPhaseRef.current;
@@ -394,14 +413,13 @@ export const App: React.FC = () => {
             setRepoMetaPhase('failed');
           }
           setRepoMetaError(message);
-          showToast(message, 'error');
         }
         throw err;
       }
     });
     repoMetaSaveQueue.current = task.catch(() => {});
     return task;
-  }, [showToast]);
+  }, []);
 
   const handleConfirmLegacy = useCallback((revision: string, claim: LegacyRepoClaim) => {
     const task = repoMetaSaveQueue.current.then(async () => {
@@ -425,23 +443,25 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleAppearance = useCallback(() => {
+    clearFeedback();
     if (wbState.mode === 'github') {
       window.workbenchAPI.setMode('split');
       setAppearanceOpen(true);
     } else {
       setAppearanceOpen((prev) => !prev);
     }
-  }, [wbState.mode]);
+  }, [clearFeedback, wbState.mode]);
 
   const handleUpdateAutoPatrol = useCallback(async (hours: number) => {
+    const notify = bindFeedback();
     try {
       const next = await window.workbenchAPI.updateAgentSettings({ autoPatrolHours: hours });
       setModelConfig(next);
-      showToast(hours === 0 ? '已关闭定时巡检；打开巡检页时仍会扫描' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
+      notify(hours === 0 ? '已关闭定时巡检；打开巡检页时仍会扫描' : `已开启每 ${hours === 24 ? '天' : '周'} 自动巡检`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '配置保存失败，原文件未改动', 'error');
+      notify(err instanceof Error ? err.message : '配置保存失败，原文件未改动', 'error');
     }
-  }, [showToast, setModelConfig]);
+  }, [bindFeedback, setModelConfig]);
 
   const handleSplitterDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setIsDragging(true);
@@ -493,11 +513,20 @@ export const App: React.FC = () => {
     overviewCols: wbState.overviewCols,
   };
 
+  const renderFeedback = () => feedback && feedback.scope === feedbackScope.current.revision && (
+    <div className="wb-feedback" data-testid="page-feedback" data-kind={feedback.type}>
+      {feedback.type === 'error' ? (
+        <Banner status="error" title={feedback.body} collapsible={false} />
+      ) : <div className="wb-meta" role="status">{feedback.body}</div>}
+      <Button label="关闭消息" variant="ghost" size="sm" onClick={clearFeedback} />
+    </div>
+  );
+
   const renderSectionNav = (extraClass = '', navStyle?: React.CSSProperties) => (
     <div className={`wb-section-nav ${extraClass}`.trim()} style={navStyle}>
       <SegmentedControl
         value={leftSection}
-        onChange={(v) => setLeftSection(v as LeftSection)}
+        onChange={(v) => openSection(v as LeftSection)}
         label="工作台功能区"
         size="sm"
         layout="fill"
@@ -528,8 +557,10 @@ export const App: React.FC = () => {
       <ModelSettingsPane
         config={modelConfig}
         onConfigChange={setModelConfig}
-        onNotify={showToast}
+        onNotify={notifyPage}
         mcpSaving={mcpSaving}
+        mcpActionError={mcpActionError}
+        accessReadError={accessReadError}
         onMcpAuthorization={handleMcpAuthorization}
         boundaryContent={<LegacyRepoRecovery onConfirm={handleConfirmLegacy} />}
       />
@@ -541,14 +572,14 @@ export const App: React.FC = () => {
           hasActiveModel={hasActiveModel}
           modelConfig={modelConfig}
           onConfigChange={setModelConfig}
-          onOpenAccess={() => setLeftSection('models')}
+          onOpenAccess={() => openSection('models')}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           source={inboxSource}
           sourceStatus={inboxStatus}
           sourceError={snapshot?.inboxError ?? null}
           syncing={pending !== null}
           onRefresh={() => fetchBridgeData(true)}
-          onNotify={showToast}
+          onNotify={notifyPage}
         />
       );
     }
@@ -564,14 +595,15 @@ export const App: React.FC = () => {
           repoMeta={repoMeta}
           providers={modelConfig?.providers || []}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-          onOpenAccess={() => setLeftSection('models')}
+          onOpenAccess={() => openSection('models')}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           refreshToken={focusToken}
           dashboardSource={{ batch: snapshot, report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
           onGenerate={generateFromDashboard}
           latestAiResult={patrolAiResult}
           policyQueue={patrolPolicies}
-          onNotify={showToast}
+          backgroundError={wbState.backgroundError}
+          onNotify={notifyPage}
         />
       );
     }
@@ -588,9 +620,9 @@ export const App: React.FC = () => {
           refreshToken={focusToken}
           onConfigChange={setModelConfig}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
-          onOpenAccess={() => setLeftSection('models')}
-          onOpenPatrolJobs={() => setLeftSection('patrol')}
-          onNotify={showToast}
+          onOpenAccess={() => openSection('models')}
+          onOpenPatrolJobs={() => openSection('patrol')}
+          onNotify={notifyPage}
         />
       );
     }
@@ -625,7 +657,7 @@ export const App: React.FC = () => {
         onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
         onSaveMeta={handleSaveMeta}
         onUpdatePrefs={handleUpdatePrefs}
-        onNotify={showToast}
+        onNotify={notifyPage}
         onRetry={() => fetchBridgeData(true)}
       />
     );
@@ -677,6 +709,7 @@ export const App: React.FC = () => {
             <AppearancePanel
               prefs={uiPrefs}
               onUpdatePrefs={handleUpdatePrefs}
+              readError={wbState.prefsReadError}
               onResetPrefs={handleResetPrefs}
               onClose={() => setAppearanceOpen(false)}
             />
@@ -684,28 +717,17 @@ export const App: React.FC = () => {
             <div className="wb-overview-shell">
               {renderSectionNav('wb-overview-nav')}
               <div className="wb-section-body">{renderActiveSection()}</div>
+              {renderFeedback()}
             </div>
           ) : (
             <div className="wb-section-shell">
               {renderSectionNav('')}
               <div className="wb-section-body">{renderActiveSection()}</div>
+              {renderFeedback()}
             </div>
           )}
 
-          {toasts.length > 0 && (
-            <div className="wb-toast-host">
-              {toasts.map((t) => (
-                <Toast
-                  key={t.id}
-                  body={t.body}
-                  type={t.type}
-                  isAutoHide
-                  autoHideDuration={2600}
-                  onDismiss={() => dismissToast(t.id)}
-                />
-              ))}
-            </div>
-          )}
+
         </main>
 
         <div

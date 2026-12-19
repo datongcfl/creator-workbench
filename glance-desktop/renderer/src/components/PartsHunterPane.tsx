@@ -8,7 +8,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { ExternalLink, Search, Sparkles, Star, Trash2 } from 'lucide-react';
+import { ExternalLink, Search, Sparkles, Trash2 } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
 import type {
   AiActivityPayload,
@@ -291,7 +291,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         const message = friendlyError(err, ai ? 'AI 选型推荐失败' : '搜索开源配件失败');
         if (ai && base) setAiFailure(message);
         else setSearchError(message);
-        onNotify(message, 'error');
         return null;
       }
     };
@@ -732,7 +731,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 const stance = liveEntry?.stance;
                 const stanceMeta = stance ? STANCE_META[stance] : null;
                 const hasFitScore = typeof item.fitScore === 'number';
-                const starInTags = hasFitScore && Boolean(stanceMeta);
                 const defaultAvoidCaution = '你此前已将该配件标为淘汰/避坑';
                 const oldAvoid = item.catalogEntry?.stance === 'avoid';
                 const staleAvoidCaution = oldAvoid && stance !== 'avoid'
@@ -755,20 +753,13 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                             {hasFitScore && (
                               <Badge label={`匹配 ${item.fitScore}`} variant="info" />
                             )}
-                            {!starInTags && (
-                              <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
-                            )}
                           </div>
                         </div>
-                        {(item.safeLicense || item.alreadyInDeps || starInTags) && (
-                          <div className="wb-part-tags">
-                            {starInTags && (
-                              <span className="wb-part-tag">★ {item.starsText}</span>
-                            )}
-                            {item.safeLicense && <span className="wb-part-tag">许可初筛</span>}
-                            {item.alreadyInDeps && <span className="wb-part-tag">已在依赖中</span>}
-                          </div>
-                        )}
+                        <div className="wb-meta wb-part-meta">
+                          {item.starsText ? `★ ${item.starsText}` : '星标数未返回'}
+                          {item.safeLicense ? ' · 许可初筛' : ''}
+                          {item.alreadyInDeps ? ' · 已在依赖中' : ''}
+                        </div>
                         {item.starState === 'unknown' || item.alreadyStarred == null ? (
                           <div className="wb-meta wb-source-status">收藏状态未完整核验</div>
                         ) : null}

@@ -170,6 +170,8 @@ const NATIVE_CLI_RESOLVERS = {
     for (const root of candidates) {
       for (const triple of codexNativeTriples()) {
         const exeCandidates = [
+          path.join(root, 'vendor', triple, 'bin', 'codex.exe'),
+          path.join(root, 'vendor', triple, 'codex', 'bin', 'codex.exe'),
           path.join(root, 'vendor', triple, 'codex', 'codex.exe'),
           path.join(root, 'vendor', triple, 'codex.exe'),
         ];
@@ -183,6 +185,8 @@ const NATIVE_CLI_RESOLVERS = {
           }
           if (!isWithinAllowedRoots(realExe, allowedRoots)) continue;
           const vendorPathDirs = [
+            path.join(root, 'vendor', triple, 'codex-path'),
+            path.join(root, 'vendor', triple, 'bin'),
             path.join(root, 'vendor', triple, 'path'),
             path.join(root, 'vendor', triple, 'codex'),
           ].filter((dir) => {
@@ -190,7 +194,7 @@ const NATIVE_CLI_RESOLVERS = {
           });
           const env = {};
           if (vendorPathDirs.length) {
-            env.PATH = [vendorPathDirs[0], process.env.PATH || ''].filter(Boolean).join(path.delimiter);
+            env.PATH = [...vendorPathDirs, process.env.PATH || ''].filter(Boolean).join(path.delimiter);
           }
           return { nativeExe: realExe, env };
         }

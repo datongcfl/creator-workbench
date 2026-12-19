@@ -54,6 +54,10 @@ let legacyRecoveryPreview = null;
 let githubHome = 'https://github.com';
 let activeAiRun = null;
 const activeAiControllers = new Map();
+const partsSearchCache = new Map();
+const PARTS_SEARCH_CACHE_TTL_MS = 3 * 60 * 1000;
+const PARTS_SEARCH_CACHE_MAX = 30;
+let cachedRepos = { accountId: null, byKey: new Map() };
 let runtimeRecentErrors = [];
 
 const TOP_BAR_HEIGHT = 48;
@@ -255,6 +259,8 @@ function stopForAccountChange() {
   legacyRecoveryPreview = null;
   currentOwner = '';
   currentAccountId = null;
+  partsSearchCache.clear();
+  cachedRepos = { accountId: null, byKey: new Map() };
   githubHome = 'https://github.com';
   writeGateway = null;
   runtimeRecentErrors = [];
@@ -469,6 +475,52 @@ function refreshReposIndex(accountId, repos) {
   }
 }
 
+function cacheAccountRepos(accountId, repos) {
+  if (!accountId || !Array.isArray(repos)) return;
+  const byKey = new Map();
+  for (const repo of repos) {
+    if (!repo || typeof repo !== 'object') continue;
+    const id = repo.id;
+    const idOk = (Number.isSafeInteger(id) && id > 0) || (typeof id === 'string' && /^[1-9][0-9]*$/.test(id));
+    if (!idOk) continue;
+    byKey.set(`repo:${id}`, repo);
+  }
+  cachedRepos = { accountId, byKey };
+}
+
+function getCachedAccountRepo(accountId, repoKey) {
+  if (!accountId || !repoKey || cachedRepos.accountId !== accountId) return null;
+  return cachedRepos.byKey.get(repoKey) || null;
+}
+
+function partsSearchCacheKey(accountId, query, searchTerms, language) {
+  if (!accountId) return null;
+  const terms = String(searchTerms || '').trim() || String(query || '').trim();
+  return `${accountId}|${terms.toLowerCase()}|${String(language || '').trim().toLowerCase()}`;
+}
+
+function getCachedPartsSearch(key) {
+  if (!key) return null;
+  const hit = partsSearchCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= PARTS_SEARCH_CACHE_TTL_MS) {
+    partsSearchCache.delete(key);
+    return null;
+  }
+  partsSearchCache.delete(key);
+  partsSearchCache.set(key, hit);
+  return hit.data;
+}
+
+function setCachedPartsSearch(key, data) {
+  if (!key) return;
+  if (partsSearchCache.size >= PARTS_SEARCH_CACHE_MAX) {
+    const oldestKey = partsSearchCache.keys().next().value;
+    if (oldestKey !== undefined) partsSearchCache.delete(oldestKey);
+  }
+  partsSearchCache.set(key, { at: Date.now(), data });
+}
+
 function makeTraceRecorder(defaults) {
   let latest = null;
   const record = async (payload = {}) => {
@@ -559,6 +611,10 @@ async function checkedAccountId() {
   updateBridgeOwner(session.owner);
   const changed = currentAccountId !== id;
   currentAccountId = id;
+  if (changed) {
+    partsSearchCache.clear();
+    if (cachedRepos.accountId !== id) cachedRepos = { accountId: null, byKey: new Map() };
+  }
   if (changed || !accountStopped) refreshRuntimeDiagnostics();
   return id;
 }
@@ -825,8 +881,13 @@ function registerIpc() {
   const trusted = (event) => isTrustedRenderer(event, mainWindow, RENDERER_INDEX);
   const requireAccountRepo = async (repoKey) => {
     if (!isValidRepoKey(repoKey)) throw new Error('目标仓库 ID 无效');
+    const accountId = currentAccountId || await checkedAccountId();
+    const cached = getCachedAccountRepo(accountId, repoKey);
+    if (cached) return cached;
     const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all'));
     if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
+    cacheAccountRepos(accountId, reposPayload.items);
+    refreshReposIndex(accountId, reposPayload.items);
     const repo = reposPayload.items.find((item) => `repo:${item.id}` === repoKey);
     if (!repo) throw new Error('目标仓库不属于当前账号');
     return repo;
@@ -1019,8 +1080,16 @@ function registerIpc() {
       },
     });
     if (!accountStopped && data.summary) updateBridgeOwner(data.summary.owner);
-    if (!accountStopped && Array.isArray(data.repos) && currentAccountId) {
-      refreshReposIndex(currentAccountId, data.repos);
+    if (!accountStopped && Array.isArray(data.repos)) {
+      try {
+        const accountId = currentAccountId || await checkedAccountId();
+        if (!accountStopped && accountId) {
+          cacheAccountRepos(accountId, data.repos);
+          refreshReposIndex(accountId, data.repos);
+        }
+      } catch {
+        // Identity verification failures surface through the regular bridge error path.
+      }
     }
     return accountStopped ? { ...data, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
       connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null, activity: null, inbox: null } : data;
@@ -1352,7 +1421,7 @@ function registerIpc() {
           description: (repoContext?.description || repo.description || '').slice(0, 300),
         };
       }
-      const accountId = await checkedAccountId();
+      const accountId = currentAccountId || await checkedAccountId();
       const userDataDir = app.getPath('userData');
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
       const provider = useAi ? resolveAiProvider(params.providerId) : null;
@@ -1389,15 +1458,20 @@ function registerIpc() {
           onTrace: traceRec ? traceRec.record : null,
           signal: aiRun ? aiRun.controller.signal : null,
           searchBridge: async ({ query, searchTerms, language }) => {
+            const cacheKey = partsSearchCacheKey(accountId, query, searchTerms, language);
+            const cached = getCachedPartsSearch(cacheKey);
+            if (cached) return cached;
             const raw = await bridgeJson('/api/parts/search', 'POST', {
               query,
               searchTerms,
               ...(language ? { language } : {}),
             });
             if (accountStopped || quitting) throw accountChangedError();
-            return validateBridgePayload('parts', raw);
+            const validated = validateBridgePayload('parts', raw);
+            setCachedPartsSearch(cacheKey, validated);
+            return validated;
           },
-          isCancelled: () => Boolean(accountStopped || quitting),
+          isCancelled: () => Boolean(accountStopped || quitting || aiRun?.controller.signal.aborted),
         });
         if (accountStopped || quitting) throw accountChangedError();
         if (useAi) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
@@ -1559,6 +1633,7 @@ function registerIpc() {
   });
 
   handle('workbench:toggle-star-part', (_ev, params) => {
+    partsSearchCache.clear();
     const action = params?.star ? 'repo_star' : 'repo_unstar';
     return executeMainBridgeWrite(
       {
@@ -1751,6 +1826,7 @@ function registerIpc() {
       const report = validateBridgePayload('patrol', rawPatrol);
       const reposPayload = validateBridgePayload('repos', rawRepos);
       if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      cacheAccountRepos(accountId, reposPayload.items);
       refreshReposIndex(accountId, reposPayload.items);
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
       const memory = readAccountMemory(userDataDir, accountId);

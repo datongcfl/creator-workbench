@@ -22,15 +22,20 @@ function writeCodexLayout(root) {
   fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@openai/codex', version: '0.0.0-test' }));
   fs.writeFileSync(path.join(pkgDir, 'bin', 'codex.js'), '// codex entry\n');
-  const vendorPathDir = path.join(pkgDir, 'vendor', triple, 'path');
-  const vendorCodexDir = path.join(pkgDir, 'vendor', triple, 'codex');
+  // Current npm layout: the native binary lives in the sibling platform package
+  // under vendor/<triple>/bin/codex.exe (plus codex-path for bundled tools).
+  const nativePkgDir = path.join(root, 'node_modules', '@openai', 'codex-win32-x64');
+  fs.mkdirSync(nativePkgDir, { recursive: true });
+  fs.writeFileSync(path.join(nativePkgDir, 'package.json'), JSON.stringify({ name: '@openai/codex-win32-x64', version: '0.0.0-test' }));
+  const vendorPathDir = path.join(nativePkgDir, 'vendor', triple, 'codex-path');
+  const vendorBinDir = path.join(nativePkgDir, 'vendor', triple, 'bin');
   fs.mkdirSync(vendorPathDir, { recursive: true });
-  fs.mkdirSync(vendorCodexDir, { recursive: true });
-  const exePath = path.join(vendorCodexDir, 'codex.exe');
+  fs.mkdirSync(vendorBinDir, { recursive: true });
+  const exePath = path.join(vendorBinDir, 'codex.exe');
   fs.writeFileSync(exePath, 'MZ synthetic codex binary');
   const shimPath = path.join(root, 'codex.cmd');
   fs.writeFileSync(shimPath, '@ECHO off\r\nnode "%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
-  return { pkgDir, vendorPathDir, exePath, shimPath };
+  return { pkgDir, nativePkgDir, vendorPathDir, exePath, shimPath };
 }
 
 test('M3.6 Windows codex shim resolves to native codex.exe inside allowedRoots and falls back when escaping', (t) => {
@@ -53,13 +58,13 @@ test('M3.6 Windows codex shim resolves to native codex.exe inside allowedRoots a
   assert.ok(resolved.env.PATH.toLowerCase().includes(layout.vendorPathDir.toLowerCase()));
   assert.equal(resolved.resolvedPath.toLowerCase(), realExe.toLowerCase());
 
-  // Replace the vendor directory with a junction pointing outside node_modules.
+  // Replace the platform package's vendor directory with a junction pointing outside node_modules.
   const outsideRoot = scratch(t, 'wb-codex-outside-');
   const outsideVendor = path.join(outsideRoot, 'vendor');
-  const outsideExeDir = path.join(outsideVendor, triple, 'codex');
+  const outsideExeDir = path.join(outsideVendor, triple, 'bin');
   fs.mkdirSync(outsideExeDir, { recursive: true });
   fs.writeFileSync(path.join(outsideExeDir, 'codex.exe'), 'MZ outside binary');
-  const vendorLink = path.join(layout.pkgDir, 'vendor');
+  const vendorLink = path.join(layout.nativePkgDir, 'vendor');
   fs.rmSync(vendorLink, { recursive: true, force: true });
   fs.symlinkSync(outsideVendor, vendorLink, 'junction');
   try {

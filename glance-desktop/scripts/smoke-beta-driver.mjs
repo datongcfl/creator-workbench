@@ -209,8 +209,9 @@ export async function runBetaSmoke(mainWindow, dir) {
     const btn = drawer && [...drawer.querySelectorAll('button')].find(el => el.textContent.trim() === '关闭');
     if (!btn) return false;
     btn.click();
-    return !document.querySelector('[data-testid="ai-trace-drawer"]');
-  })()`, 'M4 split-mode trace drawer closes');
+    return true;
+  })()`, 'M4 split-mode trace drawer close clicked');
+  await waitFor(`(() => !document.querySelector('[data-testid="ai-trace-drawer"]'))()`, 'M4 split-mode trace drawer closes');
 
   // M2 real interaction chain: enable contracts -> generate rule jobs -> verify disk -> reject/snooze -> rescan without resurrection.
   await waitFor(activate('前往开启托管契约'), 'M4 zero-managed banner opens contracts tab');

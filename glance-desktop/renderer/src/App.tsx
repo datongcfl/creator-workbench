@@ -9,6 +9,7 @@ import { InboxPane } from './components/InboxPane';
 import { LegacyRepoRecovery } from './components/LegacyRepoRecovery';
 import { ModelSettingsPane } from './components/ModelSettingsPane';
 import { PartsHunterPane } from './components/PartsHunterPane';
+import type { PartsPaneState } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
 import { TopBar } from './components/TopBar';
 import { WorkspacePane } from './components/WorkspacePane';
@@ -87,6 +88,8 @@ export const App: React.FC = () => {
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfigPublic | null>(null);
   const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, latestTrace: null });
+  const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
+  const [focusToken, setFocusToken] = useState(0);
 
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -126,6 +129,7 @@ export const App: React.FC = () => {
     setRepoMeta({}); setRepoMetaPhase('idle'); setRepoMetaError(null); setInboxCount(null); setInboxError(null); setSearchQuery(''); setToasts([]);
     setLeftSection('repos'); setAppearanceOpen(false); setSourceStates(unavailableSources);
     setAiActivity({ activeRun: null, latestTrace: null });
+    setPartsPaneState({ targetRepoKey: '', query: '', result: null });
     setDataError(notice.title); setConnectionNotice(notice); setRefreshingData(false);
   }, []);
 
@@ -244,9 +248,12 @@ export const App: React.FC = () => {
     const unsubAppearance = window.workbenchAPI.onToggleAppearance(() => {
       setAppearanceOpen((prev) => !prev);
     });
+    const handleWindowFocus = () => setFocusToken((prev) => prev + 1);
+    window.addEventListener('focus', handleWindowFocus);
     window.workbenchAPI.requestState();
 
     return () => {
+      window.removeEventListener('focus', handleWindowFocus);
       unsubRepos();
       unsubAiActivity();
       unsubState();
@@ -470,6 +477,7 @@ export const App: React.FC = () => {
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onOpenAccess={() => setLeftSection('models')}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
+          refreshToken={focusToken}
           onNotify={showToast}
         />
       );
@@ -482,6 +490,9 @@ export const App: React.FC = () => {
           repoMeta={repoMeta}
           hasActiveModel={hasActiveModel}
           modelConfig={modelConfig}
+          paneState={partsPaneState}
+          onPaneStateChange={(patch) => setPartsPaneState((prev) => ({ ...prev, ...patch }))}
+          refreshToken={focusToken}
           onConfigChange={setModelConfig}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onOpenAccess={() => setLeftSection('models')}

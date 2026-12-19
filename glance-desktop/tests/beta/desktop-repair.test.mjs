@@ -59,7 +59,10 @@ test('damaged active patrol usage is surfaced and never replaced by a zero/defau
 test('Beta patrol settings never rewrite or back up legacy model credentials', async (t) => {
   const {readBetaSettings,saveBetaSettings}=await import('../../beta-settings.js');const dir=scratch(t),legacy=path.join(dir,'ai-models.json');
   const original='{"providers":[{"apiKey":"SYNTHETIC_ONLY"}],"autoPatrolHours":24}';fs.writeFileSync(legacy,original);
-  assert.deepEqual(readBetaSettings(dir,24),{autoPatrolHours:24});saveBetaSettings(dir,{autoPatrolHours:168});
-  assert.deepEqual(readBetaSettings(dir,24),{autoPatrolHours:168});assert.equal(fs.readFileSync(legacy,'utf8'),original);assert.equal(fs.existsSync(legacy+'.bak'),false);
+  assert.deepEqual(readBetaSettings(dir,24),{autoPatrolHours:24,mcpLocalActionsEnabled:false});saveBetaSettings(dir,{autoPatrolHours:168});
+  assert.deepEqual(readBetaSettings(dir,24),{autoPatrolHours:168,mcpLocalActionsEnabled:false});assert.equal(fs.readFileSync(legacy,'utf8'),original);assert.equal(fs.existsSync(legacy+'.bak'),false);
   assert.throws(()=>saveBetaSettings(dir,{autoPatrolHours:0,providers:[]}),/无效配置/);
+  saveBetaSettings(dir,{mcpLocalActionsEnabled:true});
+  assert.deepEqual(readBetaSettings(dir,24),{autoPatrolHours:168,mcpLocalActionsEnabled:true});
+  assert.equal(fs.readFileSync(legacy,'utf8'),original);
 });

@@ -12,7 +12,7 @@ const { canonicalId, pickFolderForAccount } = require('./account-session');
 const { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta } = require('./account-repo-meta');
 const {
   readAccountMemory, publicWorkspaceSnapshot, savePatrolPolicy, savePatrolRule, saveRepoGuardrail,
-  readMemoryFile, savePartCatalogItem, isValidRepoKey, GATE_LEVELS, StorageReadError,
+  readMemoryFile, savePartCatalogItem, writeReposIndex, isValidRepoKey, GATE_LEVELS, StorageReadError,
 } = require('./account-memory');
 const {
   generatePatrolJobs, updateMaintenanceJob, createPartIntegrationJob, createManualWorkOrder,
@@ -53,6 +53,7 @@ let repoMetaReadyAccountId = null;
 let legacyRecoveryPreview = null;
 let githubHome = 'https://github.com';
 let activeAiRun = null;
+const activeAiControllers = new Map();
 let runtimeRecentErrors = [];
 
 const TOP_BAR_HEIGHT = 48;
@@ -257,6 +258,7 @@ function stopForAccountChange() {
   githubHome = 'https://github.com';
   writeGateway = null;
   runtimeRecentErrors = [];
+  abortAllAiRuns();
   activeAiRun = null;
   emitAiActivity({ activeRun: null, latestTrace: null });
   patrolScheduler?.stop();
@@ -373,10 +375,22 @@ function buildRuntimeDiagnostics(overrides = {}) {
     }
   }
 
+  let mcpLocalActionsEnabled = false;
+  try {
+    mcpLocalActionsEnabled = readBetaSettings(userDataDir).mcpLocalActionsEnabled === true;
+  } catch (err) {
+    errors.push({
+      at: new Date().toISOString(),
+      source: 'betaSettings',
+      message: redactSensitiveText(err?.message || '本地巡检设置读取失败', 500),
+    });
+  }
+
   return {
     appVersion: APP_VERSION,
     appRunning: overrides.appRunning !== undefined ? overrides.appRunning : !quitting,
     policy: { ...emptyPolicy(), ...beta },
+    mcpLocalActionsEnabled: stopped ? false : mcpLocalActionsEnabled,
     account: stopped
       ? { bound: false, accountId: null, owner: '', stopped: true }
       : { bound, accountId: accountId || null, owner: bound ? currentOwner : '', stopped: false },
@@ -419,9 +433,11 @@ function beginAiRun({ taskType, taskLabel, provider = null, accountId = null, re
     repoName: repoName || '',
     startedAt: new Date().toISOString(),
   };
+  const controller = new AbortController();
+  activeAiControllers.set(run.id, controller);
   activeAiRun = run;
   emitAiActivity({ activeRun: run, latestTrace: null });
-  return run;
+  return { ...run, controller };
 }
 
 function updateAiRunStep(runId, stepLabel) {
@@ -431,9 +447,26 @@ function updateAiRunStep(runId, stepLabel) {
 }
 
 function finishAiRun(runId, latestTrace = null) {
+  activeAiControllers.delete(runId);
   if (activeAiRun && activeAiRun.id === runId) activeAiRun = null;
   const trace = (!accountStopped && !quitting && latestTrace) ? toTraceSummary(latestTrace) : null;
   emitAiActivity({ activeRun: accountStopped ? null : activeAiRun, latestTrace: trace });
+}
+
+function abortAllAiRuns() {
+  for (const controller of activeAiControllers.values()) {
+    try { controller.abort(); } catch { /* ignore abort errors */ }
+  }
+  activeAiControllers.clear();
+}
+
+function refreshReposIndex(accountId, repos) {
+  if (!accountId || accountStopped || quitting) return;
+  try {
+    writeReposIndex(app.getPath('userData'), accountId, repos);
+  } catch (err) {
+    addRecentRuntimeError('reposIndex', err?.message || '仓库索引写入失败');
+  }
 }
 
 function makeTraceRecorder(defaults) {
@@ -986,6 +1019,9 @@ function registerIpc() {
       },
     });
     if (!accountStopped && data.summary) updateBridgeOwner(data.summary.owner);
+    if (!accountStopped && Array.isArray(data.repos) && currentAccountId) {
+      refreshReposIndex(currentAccountId, data.repos);
+    }
     return accountStopped ? { ...data, state: 'failed', dataError: firstRunNotice('GH_ACCOUNT_CHANGED').title,
       connectionNotice: firstRunNotice('GH_ACCOUNT_CHANGED'), summary: null, repos: null, stars: null, activity: null, inbox: null } : data;
   });
@@ -1033,7 +1069,7 @@ function registerIpc() {
           accountId,
           repoName,
           onTrace: traceRec.record,
-          isCancelled: () => Boolean(accountStopped || quitting),
+          isCancelled: () => Boolean(accountStopped || quitting || aiRun.controller.signal.aborted),
         });
         if (accountStopped || quitting) throw accountChangedError();
         finishAiRun(aiRun.id, traceRec.getLatest());
@@ -1231,7 +1267,7 @@ function registerIpc() {
         const result = await agentEngine.runDeepPatrol(patrolData, true, {
           accountId,
           provider,
-          isCancelled: () => Boolean(accountStopped || quitting),
+          isCancelled: () => Boolean(accountStopped || quitting || aiRun.controller.signal.aborted),
         });
         if (accountStopped || quitting) throw accountChangedError();
         let latest = null;
@@ -1351,6 +1387,7 @@ function registerIpc() {
             : null,
           onStep: useAi ? (label) => updateAiRunStep(aiRun.id, label) : null,
           onTrace: traceRec ? traceRec.record : null,
+          signal: aiRun ? aiRun.controller.signal : null,
           searchBridge: async ({ query, searchTerms, language }) => {
             const raw = await bridgeJson('/api/parts/search', 'POST', {
               query,
@@ -1547,6 +1584,7 @@ function registerIpc() {
     return {
       ...config,
       autoPatrolHours: betaSettings ? betaSettings.autoPatrolHours : config.autoPatrolHours,
+      mcpLocalActionsEnabled: betaSettings ? betaSettings.mcpLocalActionsEnabled === true : false,
       ...(beta.allowModels ? {} : { providers: [], activeId: null }),
       readError: [config.readError, betaError].filter(Boolean).join('；') || null,
     };
@@ -1591,7 +1629,7 @@ function registerIpc() {
       provider,
     });
     try {
-      const result = await agentEngine.testProvider(id);
+      const result = await agentEngine.testProvider(id, { signal: aiRun.controller.signal });
       let latest = null;
       if (result.traceId) {
         try {
@@ -1616,14 +1654,30 @@ function registerIpc() {
 
   handle('workbench:update-agent-settings', (_ev, patch) => {
     const next = betaSchedulePatch(patch);
-    if (Object.hasOwn(next, 'autoPatrolHours')) {
-      saveBetaSettings(app.getPath('userData'), { autoPatrolHours: next.autoPatrolHours });
+    const betaPatch = {};
+    if (Object.hasOwn(next, 'autoPatrolHours')) betaPatch.autoPatrolHours = next.autoPatrolHours;
+    if (Object.hasOwn(next, 'mcpLocalActionsEnabled')) betaPatch.mcpLocalActionsEnabled = next.mcpLocalActionsEnabled;
+    if (Object.keys(betaPatch).length) {
+      saveBetaSettings(app.getPath('userData'), betaPatch);
     }
     if (Object.hasOwn(next, 'dailyLimit')) {
       agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
     }
     refreshRuntimeDiagnostics();
     return currentBetaConfig();
+  });
+
+  handle('workbench:cancel-ai-run', (_ev, runId) => {
+    if (runId !== undefined && runId !== null && runId !== '') {
+      if (typeof runId !== 'string' || runId.length > 100) throw new Error('AI 运行 ID 无效');
+      const controller = activeAiControllers.get(runId);
+      if (!controller) return { cancelled: false, count: 0 };
+      try { controller.abort(); } catch { /* ignore abort errors */ }
+      return { cancelled: true, count: 1 };
+    }
+    const count = activeAiControllers.size;
+    abortAllAiRuns();
+    return { cancelled: count > 0, count };
   });
 
   handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
@@ -1697,6 +1751,7 @@ function registerIpc() {
       const report = validateBridgePayload('patrol', rawPatrol);
       const reposPayload = validateBridgePayload('repos', rawRepos);
       if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      refreshReposIndex(accountId, reposPayload.items);
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
       const memory = readAccountMemory(userDataDir, accountId);
       const policies = memory.policies.byRepo;
@@ -1743,7 +1798,7 @@ function registerIpc() {
         callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
           agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
         onTrace: traceRec ? traceRec.record : null,
-        isCancelled: () => Boolean(accountStopped || quitting),
+        isCancelled: () => Boolean(accountStopped || quitting || aiRun?.controller.signal.aborted),
       });
       if (accountStopped || quitting) {
         throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
@@ -1997,6 +2052,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   quitting = true;
+  abortAllAiRuns();
   patrolScheduler?.stop();
   patrolScheduler = null;
   savePrefsSoon.flush();

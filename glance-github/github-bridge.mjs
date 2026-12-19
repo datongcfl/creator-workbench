@@ -15,6 +15,7 @@ const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/wri
 const { DualGateEngine } = require('../glance-desktop/dual-gate-engine.js');
 const { AuditLog } = require('../glance-desktop/audit-log.js');
 const { timingSafeMatch } = require('../glance-desktop/crypto-utils.js');
+const partsSearchCore = require('../glance-desktop/parts-search-core.js');
 
 const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 3 * 60 * 1000;
@@ -175,12 +176,13 @@ function readJsonBody(req, { maxBytes = 64 * 1024, timeoutMs = 5000 } = {}) {
   });
 }
 
-async function defaultRunGhRaw(args) {
+async function defaultRunGhRaw(args, options = {}) {
+  const timeoutMs = Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 7000;
   const { stdout } = await execFileAsync('gh', args, {
     encoding: 'utf8',
     windowsHide: true,
     env: { ...process.env, GH_HOST: 'github.com' },
-    timeout: 7000,
+    timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
   });
   return stdout;
@@ -188,14 +190,14 @@ async function defaultRunGhRaw(args) {
 
 export function createBridge(options = {}) {
   const execGh = options.runGhRaw || defaultRunGhRaw;
-  const runGhRaw = async (args) => {
-    try { return await execGh(args); }
+  const runGhRaw = async (args, options = {}) => {
+    try { return await execGh(args, options); }
     catch (err) { throw classifyGhFailure(err); }
   };
   const runGhJson =
     options.runGhJson ||
-    (async (args) => {
-      const stdout = await runGhRaw(args);
+    (async (args, options = {}) => {
+      const stdout = await runGhRaw(args, options);
       try { return JSON.parse(stdout); }
       catch { throw new GhReadError('GH_UNAVAILABLE'); }
     });
@@ -350,6 +352,7 @@ export function createBridge(options = {}) {
         fetchedAt: hit.fetchedAt,
         stale: Boolean(hit.lastError),
         staleError: hit.lastError || null,
+        fresh: false,
       };
     }
     if (!forceRefresh && inflight.has(key)) {
@@ -395,6 +398,7 @@ export function createBridge(options = {}) {
           fetchedAt,
           stale: false,
           staleError: null,
+          fresh: true,
         };
       })
       .catch((err) => {
@@ -509,7 +513,7 @@ export function createBridge(options = {}) {
 
   async function loadStarsMeta({ forceRefresh = false } = {}) {
     const owner = await resolveOwner();
-    return getCachedWithMeta(
+    const meta = await getCachedWithMeta(
       'stars',
       async () => {
         // One look-ahead row distinguishes a complete 60-row response from a capped list.
@@ -530,6 +534,12 @@ export function createBridge(options = {}) {
       },
       { forceRefresh },
     );
+    if (meta.fresh) {
+      for (const key of [...cache.keys()]) {
+        if (typeof key === 'string' && key.startsWith('parts_search:')) cache.delete(key);
+      }
+    }
+    return meta;
   }
 
   async function loadStars(opts) {
@@ -1157,68 +1167,78 @@ export function createBridge(options = {}) {
   }
 
   async function searchParts({ query, searchTerms, language, minStars }) {
-    const effectiveQuery = String(searchTerms || '').trim() || fallbackSearchTerms(query);
-    const starFloor = Number(minStars) > 0 ? Number(minStars) : 100;
-
-    const runSearch = async (starsMin) => {
-      const args = [
-        'search',
-        'repos',
-        '--visibility',
-        'public',
-        '--sort',
-        'stars',
-        '--limit',
-        '12',
-        '--json',
-        'fullName,description,language,stargazersCount,updatedAt,license,url,visibility,isPrivate',
-      ];
-      if (starsMin > 0) args.push('--stars', `>=${starsMin}`);
-      if (language && String(language).trim()) args.push('--language', String(language).trim());
-      args.push('--', effectiveQuery);
-      const response = await runGhJson(args);
-      if (!Array.isArray(response) || !response.every((r) => typeof r?.fullName === 'string' && r.fullName && typeof r.url === 'string' && r.url)) {
-        throw new Error('GitHub 配件列表格式错误');
-      }
-      // The remote qualifier is not enough: do not expose rows without explicit, consistent public metadata.
-      return response.filter((r) => r.isPrivate === false && typeof r.visibility === 'string' && r.visibility.toLowerCase() === 'public');
-    };
-
-    let raw = await runSearch(starFloor);
-    if (raw.length < 3) {
-      raw = await runSearch(0);
-    }
-    if (raw.length === 0) return { query, effectiveQuery, items: [] };
-
-    const starredMeta = await loadStarsMeta().catch(() => null);
-    const starredSet = new Set((starredMeta?.data.items || []).map((s) => s.fullName.toLowerCase()));
-    const starsIncomplete = !starredMeta || Boolean(starredMeta.stale || starredMeta.data.truncated);
-    const searchTruncated = raw.length >= 12;
-
-    const items = raw.map((r) => {
-      const licenseKey = (r.license?.key || '').toLowerCase();
-      const ageDays = daysSince(r.updatedAt);
-      const alreadyStarred = starredMeta?.stale ? null : starredSet.has(String(r.fullName || '').toLowerCase()) ? true : starsIncomplete ? null : false;
-      return {
-        fullName: r.fullName,
-        description: r.description || '暂无简介',
-        language: r.language || '通用',
-        stars: Number(r.stargazersCount) || 0,
-        starsText: formatCount(r.stargazersCount),
-        updatedText: formatRelativeZh(r.updatedAt),
-        activeRecently: ageDays <= 365,
-        licenseName: r.license?.name || '未标明协议',
-        safeLicense: SAFE_LICENSES.has(licenseKey),
-        alreadyStarred,
-        starState: alreadyStarred === true ? 'starred' : alreadyStarred === false ? 'not-starred' : 'unknown',
-        url: r.url,
-      };
+    const fallbackTerms = fallbackSearchTerms(query);
+    const requestedFloor = Number(minStars) > 0 ? Math.floor(Number(minStars)) : 100;
+    const initial = partsSearchCore.buildPartsSearchQuery({
+      query,
+      searchTerms: fallbackTerms,
+      language,
+      starsMin: requestedFloor,
     });
+    const cacheKey = `parts_search:${initial.tokens.join(' ').toLowerCase()}|${initial.language.toLowerCase()}|${requestedFloor}`;
+    const cached = cache.get(cacheKey);
+    if (cached && now() - cached.at < cacheTtlMs) {
+      cache.delete(cacheKey);
+      cache.set(cacheKey, cached);
+      return cached.data;
+    }
 
-    return { query, effectiveQuery, items,
-      truncated: Boolean(searchTruncated || starsIncomplete),
-      truncationWarning: [searchTruncated ? '配件检索仅显示前 12 项' : null,
-        starsIncomplete ? '收藏状态未完整核验；未匹配项目的收藏状态未知' : null].filter(Boolean).join('；') || null };
+    const ladder = await partsSearchCore.searchPartsWithLadder({
+      runGhJson: (args, options) => runGhJson(args, options),
+      query,
+      searchTerms: fallbackTerms,
+      language,
+      minStars: requestedFloor,
+      timeoutMs: 10000,
+      now,
+    });
+    const effectiveQuery = ladder.effectiveQuery || fallbackTerms || String(query || '').trim() || 'react';
+    const raw = ladder.items;
+
+    let data;
+    if (raw.length === 0) {
+      data = { query, effectiveQuery, items: [], truncated: false, truncationWarning: null };
+    } else {
+      const starredMeta = await loadStarsMeta().catch(() => null);
+      const starredSet = new Set((starredMeta?.data.items || []).map((s) => s.fullName.toLowerCase()));
+      const starsIncomplete = !starredMeta || Boolean(starredMeta.stale || starredMeta.data.truncated);
+      const searchTruncated = raw.length >= 12;
+      const items = raw.map((item) => {
+        const alreadyStarred = starredMeta?.stale
+          ? null
+          : starredSet.has(item.fullName.toLowerCase())
+            ? true
+            : starsIncomplete ? null : false;
+        return {
+          fullName: item.fullName,
+          description: item.description,
+          language: item.language,
+          stars: item.stars,
+          starsText: item.starsText,
+          updatedText: item.updatedText,
+          activeRecently: item.activeRecently,
+          licenseName: item.licenseName,
+          safeLicense: item.safeLicense,
+          alreadyStarred,
+          starState: alreadyStarred === true ? 'starred' : alreadyStarred === false ? 'not-starred' : 'unknown',
+          url: item.url,
+        };
+      });
+      data = {
+        query,
+        effectiveQuery,
+        items,
+        truncated: Boolean(searchTruncated || starsIncomplete),
+        truncationWarning: [searchTruncated ? '配件检索仅显示前 12 项' : null,
+          starsIncomplete ? '收藏状态未完整核验；未匹配项目的收藏状态未知' : null].filter(Boolean).join('；') || null,
+      };
+    }
+    if (cache.size >= 30) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(cacheKey, { at: now(), fetchedAt: new Date().toISOString(), data });
+    return data;
   }
 
   async function refreshAll() {

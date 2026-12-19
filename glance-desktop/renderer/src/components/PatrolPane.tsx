@@ -47,6 +47,7 @@ interface PatrolPaneProps {
   onOpenUrl: (url: string) => void;
   onOpenAccess?: () => void;
   onUpdateAutoPatrol: (hours: number) => void;
+  refreshToken?: number;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -88,6 +89,22 @@ const JOB_ORIGIN_FILTERS: { value: 'all' | JobOrigin; label: string }[] = [
   { value: 'parts', label: '配件' },
   { value: 'manual', label: '开发' },
 ];
+const TERMINAL_STATUS_META: Record<'accepted' | 'rejected' | 'dismissed', { label: string; variant: 'success' | 'error' | 'neutral' }> = {
+  accepted: { label: '已完成', variant: 'success' },
+  rejected: { label: '已打回', variant: 'error' },
+  dismissed: { label: '已忽略/暂缓', variant: 'neutral' },
+};
+
+function generatedByMeta(job: MaintenanceJob): { label: string; variant: 'neutral' | 'info' } {
+  const generatedBy = job.generatedBy;
+  if (generatedBy?.mode === 'mcp') {
+    return { label: `MCP · ${generatedBy.providerName || '外部 Agent'}`, variant: 'info' };
+  }
+  if (generatedBy?.mode === 'ai') {
+    return { label: `AI · ${generatedBy.providerName || '模型'}`, variant: 'info' };
+  }
+  return { label: '规则生成', variant: 'neutral' };
+}
 
 function friendlyError(err: unknown, fallback = '操作失败'): string {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
@@ -119,9 +136,11 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   onOpenUrl,
   onOpenAccess,
   onUpdateAutoPatrol,
+  refreshToken = 0,
   onNotify,
 }) => {
   const [view, setView] = useState<PatrolView>('jobs');
+  const [jobListMode, setJobListMode] = useState<'active' | 'history'>('active');
   const [report, setReport] = useState<PatrolReport | null>(null);
   const [workspace, setWorkspace] = useState<PatrolWorkspace | null>(null);
   const [deltaSummary, setDeltaSummary] = useState<PatrolDeltaSummary | null>(null);
@@ -295,6 +314,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     };
   }, [loadWorkspace, runPatrol]);
 
+  useEffect(() => {
+    if (refreshToken > 0) void loadWorkspace();
+  }, [refreshToken, loadWorkspace]);
+
   const savePolicyPatch = useCallback((repoKey: string, patch: Partial<PatrolPolicy>) => {
     if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return Promise.resolve(false);
     const currentPolicy = policiesRef.current[repoKey] || defaultPolicy();
@@ -354,8 +377,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       if (typeof window.workbenchAPI.updateMaintenanceJob === 'function' && job.status === 'ready') {
         const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dispatched' });
         setWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+        onNotify('已复制交接单，并将工单标记为已派发');
+      } else {
+        onNotify('已复制交接单');
       }
-      onNotify('已复制交接单，并将工单标记为已派发');
     } catch (err) {
       onNotify(friendlyError(err, '复制交接单失败'), 'error');
     } finally {
@@ -535,7 +560,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const activeJobs = (workspace?.jobs || [])
     .filter((job) => job.status === 'ready' || job.status === 'dispatched')
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-  const visibleJobs = activeJobs.filter((job) =>
+  const historyJobs = (workspace?.jobs || [])
+    .filter((job) => job.status === 'accepted' || job.status === 'rejected' || job.status === 'dismissed')
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt));
+  const visibleJobs = (jobListMode === 'active' ? activeJobs : historyJobs).filter((job) =>
     jobOriginFilter === 'all' || (job.origin ?? 'patrol') === jobOriginFilter,
   );
   const newJobRepoOptions = repos.filter((repo) => repoMeta[`repo:${repo.id}`]?.status !== 'archived');
@@ -597,6 +625,55 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   ]));
 
   const presentation = patrolPresentation(report, loading, error);
+
+  const renderJobDetail = (job: MaintenanceJob) => (
+    <div className="wb-ai-job-detail" data-testid={`job-brief-${job.id}`}>
+      <div className="wb-ai-job-detail-section">
+        <div className="wb-panel-label">上下文分析</div>
+        <div className="wb-ai-trace-text">{job.brief.contextSummary || '（无上下文分析）'}</div>
+      </div>
+      <div className="wb-ai-job-detail-section">
+        <div className="wb-panel-label">建议步骤</div>
+        {job.brief.proposedSteps.length > 0 ? (
+          <ol className="wb-ai-job-steps">
+            {job.brief.proposedSteps.map((step, index) => (
+              <li key={index}>{step}</li>
+            ))}
+          </ol>
+        ) : (
+          <span className="wb-meta">（无建议步骤）</span>
+        )}
+      </div>
+      <div className="wb-ai-job-detail-section">
+        <div className="wb-panel-label">已应用红线</div>
+        {job.brief.guardrailsApplied.length > 0 ? (
+          <ul className="wb-ai-job-list">
+            {job.brief.guardrailsApplied.map((rule, index) => (
+              <li key={index}>{rule}</li>
+            ))}
+          </ul>
+        ) : (
+          <span className="wb-meta">（未应用红线）</span>
+        )}
+      </div>
+      <div className="wb-ai-job-detail-section">
+        <div className="wb-panel-label">验收命令</div>
+        {job.brief.verifyCommands.length > 0 ? (
+          <ul className="wb-ai-job-commands">
+            {job.brief.verifyCommands.map((command, index) => (
+              <li key={index}><code>{command}</code></li>
+            ))}
+          </ul>
+        ) : (
+          <span className="wb-meta">（未配置验收命令）</span>
+        )}
+      </div>
+      <div className="wb-ai-job-detail-section">
+        <div className="wb-panel-label">完整交接单原文</div>
+        <pre className="wb-ai-pre wb-ai-handoff-pre">{job.brief.handoffPrompt}</pre>
+      </div>
+    </div>
+  );
 
   const renderGuardrailGroup = (scopeKey: string, entries: GuardrailMap['global']) => (
     <div key={scopeKey} className="wb-panel-section" style={{ gap: 6 }}>
@@ -794,6 +871,17 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             </div>
           </div>
 
+          <SegmentedControl
+            value={jobListMode}
+            onChange={(value) => setJobListMode(value as 'active' | 'history')}
+            label="维护工单列表状态"
+            size="sm"
+            layout="fill"
+          >
+            <SegmentedControlItem value="active" label={`待处理 (${activeJobs.length})`} data-testid="patrol-jobs-active-tab" />
+            <SegmentedControlItem value="history" label={`历史记录 (${historyJobs.length})`} data-testid="patrol-jobs-history-tab" />
+          </SegmentedControl>
+
           <div className="wb-chip-row">
             {JOB_ORIGIN_FILTERS.map((filter) => (
               <button
@@ -911,13 +999,19 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             </Card>
           )}
 
-          {loading && !report && activeJobs.length === 0 ? (
+          {loading && !report && jobListMode === 'active' && activeJobs.length === 0 ? (
             <div className="wb-scroll-list">
               <Skeleton height={86} radius={3} />
               <Skeleton height={86} radius={3} />
               <Skeleton height={86} radius={3} />
             </div>
-          ) : activeJobs.length === 0 ? (
+          ) : jobListMode === 'history' && historyJobs.length === 0 ? (
+            <EmptyState
+              title="暂无历史维护工单"
+              description="已完成、已打回或已忽略的工单会保留在这里，可回看处理记录与交接单。"
+              isCompact
+            />
+          ) : jobListMode === 'active' && activeJobs.length === 0 ? (
             <EmptyState
               title="暂无待处理维护工单"
               description={workspace
@@ -927,235 +1021,261 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             />
           ) : visibleJobs.length === 0 ? (
             <EmptyState
-              title="当前来源下暂无待处理工单"
-              description="切换上方来源筛选，或查看全部待派发工单。"
+              title={jobListMode === 'history' ? '当前来源下暂无历史工单' : '当前来源下暂无待处理工单'}
+              description={jobListMode === 'history' ? '切换上方来源筛选查看其他历史记录。' : '切换上方来源筛选，或查看全部待派发工单。'}
               isCompact
             />
           ) : (
             <div className="wb-scroll-list">
-              {visibleJobs.map((job) => (
-                <div key={job.id} className="wb-patrol-card">
-                  <Card padding={3} variant="default">
-                    <div className="wb-repo-card-inner">
-                      <div className="wb-repo-head">
-                        {(() => {
-                          const repo = repos.find((item) => `repo:${item.id}` === job.repoKey);
-                          return repo?.url ? (
+              {visibleJobs.map((job) => {
+                const generatedBy = generatedByMeta(job);
+                if (jobListMode === 'history') {
+                  const terminal = (job.status === 'accepted' || job.status === 'rejected' || job.status === 'dismissed')
+                    ? TERMINAL_STATUS_META[job.status]
+                    : null;
+                  return (
+                    <div key={job.id} className="wb-patrol-card" data-testid="patrol-history-job-card">
+                      <Card padding={3} variant="default">
+                        <div className="wb-repo-card-inner">
+                          <div className="wb-repo-head">
+                            <span className="wb-meta">{job.repoName}</span>
+                            <div className="wb-repo-badges">
+                              {terminal && <Badge label={terminal.label} variant={terminal.variant} />}
+                              <Badge label={generatedBy.label} variant={generatedBy.variant} />
+                              <Badge
+                                label={ORIGIN_META[job.origin ?? 'patrol'].label}
+                                variant={ORIGIN_META[job.origin ?? 'patrol'].variant}
+                              />
+                              <Badge
+                                label={GATE_META[job.gateLevel ?? 'standard'].label}
+                                variant={GATE_META[job.gateLevel ?? 'standard'].variant}
+                              />
+                              <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
+                            </div>
+                          </div>
+                          <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>{job.title}</div>
+                          <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>{job.rationale}</div>
+                          {job.partRef && (
+                            <div className="wb-meta">
+                              选定配件：
+                              <button
+                                type="button"
+                                style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', textDecoration: 'underline', color: 'inherit', font: 'inherit' }}
+                                title="打开配件源码仓库"
+                                onClick={() => onOpenUrl(job.partRef?.url || '')}
+                              >
+                                {job.partRef.fullName} <ExternalLink size={11} />
+                              </button>
+                              （{job.partRef.licenseName || '许可未核验'}）
+                            </div>
+                          )}
+                          <div className="wb-meta">
+                            更新时间：{job.updatedAt ? new Date(job.updatedAt).toLocaleString('zh-CN') : '—'}
+                            {' · '}指派 Agent：{providerLabelFor(job)}
+                          </div>
+                          {job.feedback?.note && (
+                            <div className="wb-repo-memo" data-testid="patrol-job-feedback-note">
+                              处理/打回记录：{job.feedback.note}
+                              {job.feedback.at ? `（${new Date(job.feedback.at).toLocaleString('zh-CN')}）` : ''}
+                            </div>
+                          )}
+                          <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
+                            <Button
+                              label={expandedJobIds[job.id] ? '收起详情' : '展开详情 / 预览交接单'}
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => toggleJobExpanded(job.id)}
+                            />
+                            <Button
+                              label="复制交接单"
+                              variant="secondary"
+                              size="sm"
+                              icon={<Copy size={13} />}
+                              isLoading={jobActionId === job.id}
+                              onClick={() => { void handleCopyHandoff(job); }}
+                            />
+                          </div>
+                          {expandedJobIds[job.id] && renderJobDetail(job)}
+                        </div>
+                      </Card>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={job.id} className="wb-patrol-card" data-testid="patrol-job-card">
+                    <Card padding={3} variant="default">
+                      <div className="wb-repo-card-inner">
+                        <div className="wb-repo-head">
+                          {(() => {
+                            const repo = repos.find((item) => `repo:${item.id}` === job.repoKey);
+                            return repo?.url ? (
+                              <button
+                                type="button"
+                                className="wb-meta"
+                                style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', textDecoration: 'underline' }}
+                                title="在右侧打开 GitHub 仓库视图"
+                                onClick={() => onOpenUrl(repo.url)}
+                              >
+                                {job.repoName} <ExternalLink size={11} />
+                              </button>
+                            ) : (
+                              <span className="wb-meta">{job.repoName}</span>
+                            );
+                          })()}
+                          <div className="wb-repo-badges">
+                            <Badge label={generatedBy.label} variant={generatedBy.variant} />
+                            <Badge label={job.delta === 'new' ? '新增' : '持续'} variant={job.delta === 'new' ? 'info' : 'neutral'} />
+                            <Badge
+                              label={ORIGIN_META[job.origin ?? 'patrol'].label}
+                              variant={ORIGIN_META[job.origin ?? 'patrol'].variant}
+                            />
+                            <Badge
+                              label={GATE_META[job.gateLevel ?? 'standard'].label}
+                              variant={GATE_META[job.gateLevel ?? 'standard'].variant}
+                            />
+                            <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
+                          </div>
+                        </div>
+                        <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>{job.title}</div>
+                        <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>{job.rationale}</div>
+                        {job.partRef && (
+                          <div className="wb-meta">
+                            选定配件：
                             <button
                               type="button"
-                              className="wb-meta"
-                              style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', textDecoration: 'underline' }}
-                              title="在右侧打开 GitHub 仓库视图"
-                              onClick={() => onOpenUrl(repo.url)}
+                              style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', textDecoration: 'underline', color: 'inherit', font: 'inherit' }}
+                              title="打开配件源码仓库"
+                              onClick={() => onOpenUrl(job.partRef?.url || '')}
                             >
-                              {job.repoName} <ExternalLink size={11} />
+                              {job.partRef.fullName} <ExternalLink size={11} />
                             </button>
-                          ) : (
-                            <span className="wb-meta">{job.repoName}</span>
-                          );
-                        })()}
-                        <div className="wb-repo-badges">
-                          <Badge
-                            label={job.generatedBy?.mode === 'ai'
-                              ? `AI · ${job.generatedBy.providerName || '模型'}`
-                              : '规则生成'}
-                            variant={job.generatedBy?.mode === 'ai' ? 'info' : 'neutral'}
-                          />
-                          <Badge label={job.delta === 'new' ? '新增' : '持续'} variant={job.delta === 'new' ? 'info' : 'neutral'} />
-                          <Badge
-                            label={ORIGIN_META[job.origin ?? 'patrol'].label}
-                            variant={ORIGIN_META[job.origin ?? 'patrol'].variant}
-                          />
-                          <Badge
-                            label={GATE_META[job.gateLevel ?? 'standard'].label}
-                            variant={GATE_META[job.gateLevel ?? 'standard'].variant}
-                          />
-                          <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
-                        </div>
-                      </div>
-                      <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>{job.title}</div>
-                      <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>{job.rationale}</div>
-                      {job.partRef && (
+                            （{job.partRef.licenseName || '许可未核验'}）
+                          </div>
+                        )}
                         <div className="wb-meta">
-                          选定配件：
-                          <button
-                            type="button"
-                            style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', textDecoration: 'underline', color: 'inherit', font: 'inherit' }}
-                            title="打开配件源码仓库"
-                            onClick={() => onOpenUrl(job.partRef?.url || '')}
-                          >
-                            {job.partRef.fullName} <ExternalLink size={11} />
-                          </button>
-                          （{job.partRef.licenseName || '许可未核验'}）
+                          {CATEGORY_LABELS[job.category]} · 指派 Agent：{providerLabelFor(job)}
+                          {' · '}红线 {job.brief.guardrailsApplied.length} 条
+                          {job.brief.verifyCommands.length > 0 ? ` · 验收命令 ${job.brief.verifyCommands.length} 条` : ' · 未配置验收命令'}
                         </div>
-                      )}
-                      <div className="wb-meta">
-                        {CATEGORY_LABELS[job.category]} · 指派 Agent：{providerLabelFor(job)}
-                        {' · '}红线 {job.brief.guardrailsApplied.length} 条
-                        {job.brief.verifyCommands.length > 0 ? ` · 验收命令 ${job.brief.verifyCommands.length} 条` : ' · 未配置验收命令'}
-                      </div>
-                      {job.status === 'dispatched' && (
-                        <div className="wb-meta">已复制交接单，等待外部 Agent 执行。</div>
-                      )}
-                      <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
-                        <Button
-                          label={expandedJobIds[job.id] ? '收起详情' : '展开详情 / 预览交接单'}
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => toggleJobExpanded(job.id)}
-                        />
-                        <Button
-                          label="复制交接单"
-                          variant="primary"
-                          size="sm"
-                          icon={<Copy size={13} />}
-                          isLoading={jobActionId === job.id}
-                          onClick={() => { void handleCopyHandoff(job); }}
-                        />
-                        <Button
-                          label="标记完成"
-                          variant="secondary"
-                          size="sm"
-                          icon={<Check size={13} />}
-                          isDisabled={jobActionId === job.id}
-                          onClick={() => {
-                            const partsJob = (job.origin ?? 'patrol') === 'parts';
-                            void submitJobUpdate(
-                              job.id,
-                              { status: 'accepted' },
-                              partsJob ? '已标记完成，并已将该配件沉淀至个人配件库' : '已标记维护工单完成',
-                            );
-                          }}
-                        />
-                        <Button
-                          label="打回 / 记红线"
-                          variant="ghost"
-                          size="sm"
-                          icon={<X size={13} />}
-                          isDisabled={jobActionId === job.id}
-                          onClick={() => {
-                            setRejectOpenId(rejectOpenId === job.id ? null : job.id);
-                            setRejectNote('');
-                            setRejectPromote(false);
-                            setRejectMarkAvoid(false);
-                          }}
-                        />
-                        <Button
-                          label="暂缓 7 天"
-                          variant="ghost"
-                          size="sm"
-                          icon={<Clock size={13} />}
-                          isDisabled={jobActionId === job.id}
-                          onClick={() => { void handleRuleDismiss(job, 'snooze'); }}
-                        />
-                        <Button
-                          label="忽略此类"
-                          variant="ghost"
-                          size="sm"
-                          icon={<EyeOff size={13} />}
-                          isDisabled={jobActionId === job.id}
-                          onClick={() => { void handleRuleDismiss(job, 'ignore'); }}
-                        />
-                      </div>
-                      {expandedJobIds[job.id] && (
-                        <div className="wb-ai-job-detail" data-testid={`job-brief-${job.id}`}>
-                          <div className="wb-ai-job-detail-section">
-                            <div className="wb-panel-label">上下文分析</div>
-                            <div className="wb-ai-trace-text">{job.brief.contextSummary || '（无上下文分析）'}</div>
-                          </div>
-                          <div className="wb-ai-job-detail-section">
-                            <div className="wb-panel-label">建议步骤</div>
-                            {job.brief.proposedSteps.length > 0 ? (
-                              <ol className="wb-ai-job-steps">
-                                {job.brief.proposedSteps.map((step, index) => (
-                                  <li key={index}>{step}</li>
-                                ))}
-                              </ol>
-                            ) : (
-                              <span className="wb-meta">（无建议步骤）</span>
-                            )}
-                          </div>
-                          <div className="wb-ai-job-detail-section">
-                            <div className="wb-panel-label">已应用红线</div>
-                            {job.brief.guardrailsApplied.length > 0 ? (
-                              <ul className="wb-ai-job-list">
-                                {job.brief.guardrailsApplied.map((rule, index) => (
-                                  <li key={index}>{rule}</li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <span className="wb-meta">（未应用红线）</span>
-                            )}
-                          </div>
-                          <div className="wb-ai-job-detail-section">
-                            <div className="wb-panel-label">验收命令</div>
-                            {job.brief.verifyCommands.length > 0 ? (
-                              <ul className="wb-ai-job-commands">
-                                {job.brief.verifyCommands.map((command, index) => (
-                                  <li key={index}><code>{command}</code></li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <span className="wb-meta">（未配置验收命令）</span>
-                            )}
-                          </div>
-                          <div className="wb-ai-job-detail-section">
-                            <div className="wb-panel-label">完整交接单原文</div>
-                            <pre className="wb-ai-pre wb-ai-handoff-pre">{job.brief.handoffPrompt}</pre>
-                          </div>
-                        </div>
-                      )}
-                      {rejectOpenId === job.id && (
-                        <div className="wb-panel-section" style={{ gap: 6 }}>
-                          <TextInput
-                            label="打回原因 / 新红线"
-                            value={rejectNote}
-                            onChange={setRejectNote}
-                            placeholder="写下你否决的原因或必须遵守的约束..."
+                        {job.status === 'dispatched' && (
+                          <div className="wb-meta">已复制交接单，等待外部 Agent 执行。</div>
+                        )}
+                        <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
+                          <Button
+                            label={expandedJobIds[job.id] ? '收起详情' : '展开详情 / 预览交接单'}
+                            variant="secondary"
                             size="sm"
+                            onClick={() => toggleJobExpanded(job.id)}
                           />
-                          <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
-                            <input
-                              type="checkbox"
-                              checked={rejectPromote}
-                              onChange={(e) => setRejectPromote(e.target.checked)}
+                          <Button
+                            label="复制交接单"
+                            variant="primary"
+                            size="sm"
+                            icon={<Copy size={13} />}
+                            isLoading={jobActionId === job.id}
+                            onClick={() => { void handleCopyHandoff(job); }}
+                          />
+                          <Button
+                            label="标记完成"
+                            variant="secondary"
+                            size="sm"
+                            icon={<Check size={13} />}
+                            isDisabled={jobActionId === job.id}
+                            onClick={() => {
+                              const partsJob = (job.origin ?? 'patrol') === 'parts';
+                              void submitJobUpdate(
+                                job.id,
+                                { status: 'accepted' },
+                                partsJob ? '已标记完成，并已将该配件沉淀至个人配件库' : '已标记维护工单完成',
+                              );
+                            }}
+                          />
+                          <Button
+                            label="打回 / 记红线"
+                            variant="ghost"
+                            size="sm"
+                            icon={<X size={13} />}
+                            isDisabled={jobActionId === job.id}
+                            onClick={() => {
+                              setRejectOpenId(rejectOpenId === job.id ? null : job.id);
+                              setRejectNote('');
+                              setRejectPromote(false);
+                              setRejectMarkAvoid(false);
+                            }}
+                          />
+                          <Button
+                            label="暂缓 7 天"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Clock size={13} />}
+                            isDisabled={jobActionId === job.id}
+                            onClick={() => { void handleRuleDismiss(job, 'snooze'); }}
+                          />
+                          <Button
+                            label="忽略此类"
+                            variant="ghost"
+                            size="sm"
+                            icon={<EyeOff size={13} />}
+                            isDisabled={jobActionId === job.id}
+                            onClick={() => { void handleRuleDismiss(job, 'ignore'); }}
+                          />
+                        </div>
+                        {expandedJobIds[job.id] && renderJobDetail(job)}
+                        {rejectOpenId === job.id && (
+                          <div className="wb-panel-section" style={{ gap: 6 }}>
+                            <TextInput
+                              label="打回原因 / 新红线"
+                              value={rejectNote}
+                              onChange={setRejectNote}
+                              placeholder="写下你否决的原因或必须遵守的约束..."
+                              size="sm"
+                              data-testid="patrol-reject-note"
                             />
-                            同步写入本仓库维护红线
-                          </label>
-                          {(job.origin ?? 'patrol') === 'parts' && job.partRef && (
                             <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
                               <input
                                 type="checkbox"
-                                checked={rejectMarkAvoid}
-                                onChange={(e) => setRejectMarkAvoid(e.target.checked)}
+                                data-testid="patrol-reject-promote"
+                                checked={rejectPromote}
+                                onChange={(e) => setRejectPromote(e.target.checked)}
                               />
-                              同步将该配件标为淘汰（避坑）
+                              同步写入本仓库维护红线
                             </label>
-                          )}
-                          <div className="wb-card-actions">
-                            <Button
-                              label="取消打回"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => {
-                                setRejectOpenId(null);
-                                setRejectMarkAvoid(false);
-                              }}
-                            />
-                            <Button
-                              label="确认打回"
-                              variant="destructive"
-                              size="sm"
-                              isLoading={jobActionId === job.id}
-                              onClick={() => { void handleReject(job); }}
-                            />
+                            {(job.origin ?? 'patrol') === 'parts' && job.partRef && (
+                              <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
+                                <input
+                                  type="checkbox"
+                                  data-testid="patrol-reject-avoid"
+                                  checked={rejectMarkAvoid}
+                                  onChange={(e) => setRejectMarkAvoid(e.target.checked)}
+                                />
+                                同步将该配件标为淘汰（保留原备注并追加打回原因，同时移出本仓库采用记录）
+                              </label>
+                            )}
+                            <div className="wb-card-actions">
+                              <Button
+                                label="取消打回"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  setRejectOpenId(null);
+                                  setRejectMarkAvoid(false);
+                                }}
+                              />
+                              <Button
+                                label="确认打回"
+                                variant="destructive"
+                                size="sm"
+                                isLoading={jobActionId === job.id}
+                                onClick={() => { void handleReject(job); }}
+                              />
+                            </div>
                           </div>
-                        </div>
-                      )}
-                    </div>
-                  </Card>
-                </div>
-              ))}
+                        )}
+                      </div>
+                    </Card>
+                  </div>
+                );
+              })}
             </div>
           )}
         </>

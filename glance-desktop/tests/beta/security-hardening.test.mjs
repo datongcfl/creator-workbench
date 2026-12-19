@@ -95,7 +95,11 @@ test('bridge rejects unauthenticated bodies without parsing, limits body size an
     sessionToken: token,
     initialOwner: 'sample',
     runGhRaw: async () => JSON.stringify({ id: 101, login: 'sample' }),
-    runGhJson: async () => { ghCalls += 1; return []; },
+    runGhJson: async (args) => {
+      ghCalls += 1;
+      if (String(args?.[1] || '').startsWith('search/repositories?')) return { items: [] };
+      return [];
+    },
   });
   bridge.recordWriteAudit = (entry) => { audits.push(entry); return null; };
   const server = startBridgeServer(bridge, { host: '127.0.0.1', port: 0, sessionToken: token, autoWarmup: false });
@@ -168,7 +172,7 @@ test('bridge rejects unauthenticated bodies without parsing, limits body size an
     body: JSON.stringify({ query: 'component' }),
   });
   assert.equal(ok.status, 200);
-  assert.deepEqual(await ok.json(), { query: 'component', effectiveQuery: 'component', items: [] });
+  assert.deepEqual(await ok.json(), { query: 'component', effectiveQuery: 'component', items: [], truncated: false, truncationWarning: null });
 
   const chunkedStatus = await new Promise((resolve, reject) => {
     const req = http.request(`${base}/api/parts/search`, {

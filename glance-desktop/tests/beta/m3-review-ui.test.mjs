@@ -168,7 +168,8 @@ test('M3 parts hunter derives live catalog badges/caution and lets catalog edits
   tree = view.render(props);
   const tagSave = saved.find(item => Array.isArray(item.tags));
   assert.deepEqual(Array.from(tagSave.tags), ['react', 'markdown']);
-  assert.match(text(tree), /标签：react、markdown/);
+  assert.match(text(tree), /react\s+markdown/);
+  assert.equal(text(tree).includes('暂无标签'), false);
 });
 
 test('M3 parts hunter shows AI score once and renders AI difficulty', async () => {
@@ -218,7 +219,7 @@ test('M3 review nits keep tab label clean, omit disabled star button and guard P
   const patrol = readFileSync(fileURLToPath(new URL('../../renderer/src/components/PatrolPane.tsx', import.meta.url)), 'utf8');
   assert.equal(parts.includes('label="找配件 "'), false);
   assert.equal(parts.includes('只读 Beta：收藏未启用'), false);
-  assert.match(parts, /<PartsViewTab value="find">找配件<\/PartsViewTab>/);
+  assert.match(parts, /<PartsViewTab value="find" testId="parts-tab-find">找配件<\/PartsViewTab>/);
   assert.match(patrol, /rejectMarkAvoid && rejectPromote/);
   assert.match(patrol, /const mountedRef = useRef\(true\)/);
   assert.match(patrol, /if \(!mountedRef\.current\) return;/);

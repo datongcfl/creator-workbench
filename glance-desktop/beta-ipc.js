@@ -7,7 +7,7 @@ const invokeChannels = new Set([
   'approve-inbox-item', 'reject-inbox-item', 'run-patrol', 'create-github-issue',
   'hunt-parts', 'toggle-star-part', 'get-model-config', 'update-agent-settings', 'get-audit-log',
   'save-model-provider', 'delete-model-provider', 'set-active-model', 'test-model-provider',
-  'detect-local-clis',
+  'detect-local-clis', 'cancel-ai-run',
   'get-patrol-workspace', 'save-patrol-policy', 'save-patrol-rule', 'save-repo-guardrail',
   'generate-patrol-jobs', 'update-maintenance-job',
   'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order',
@@ -16,11 +16,12 @@ const invokeChannels = new Set([
 function isBetaInvokeAllowed(channel) { return invokeChannels.has(channel); }
 function betaSchedulePatch(patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new Error('仅允许修改巡检频率或每日调用上限');
+    throw new Error('仅允许修改巡检频率、每日调用上限或 MCP 本地动作授权');
   }
+  const allowed = ['autoPatrolHours', 'dailyLimit', 'mcpLocalActionsEnabled'];
   const keys = Object.keys(patch);
-  if (!keys.length || keys.some((key) => key !== 'autoPatrolHours' && key !== 'dailyLimit')) {
-    throw new Error('仅允许修改巡检频率或每日调用上限');
+  if (!keys.length || keys.some((key) => !allowed.includes(key))) {
+    throw new Error('仅允许修改巡检频率、每日调用上限或 MCP 本地动作授权');
   }
   const out = {};
   for (const key of keys) {
@@ -29,11 +30,16 @@ function betaSchedulePatch(patch) {
         throw new Error('巡检频率仅支持 0、24 或 168 小时');
       }
       out.autoPatrolHours = patch.autoPatrolHours;
-    } else {
+    } else if (key === 'dailyLimit') {
       if (!Number.isSafeInteger(patch.dailyLimit) || patch.dailyLimit < 5 || patch.dailyLimit > 500) {
         throw new Error('每日调用上限须为 5 到 500 的整数');
       }
       out.dailyLimit = patch.dailyLimit;
+    } else {
+      if (typeof patch.mcpLocalActionsEnabled !== 'boolean') {
+        throw new Error('MCP 本地动作授权必须为布尔值');
+      }
+      out.mcpLocalActionsEnabled = patch.mcpLocalActionsEnabled;
     }
   }
   return out;

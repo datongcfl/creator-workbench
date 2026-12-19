@@ -291,7 +291,7 @@ export interface PartCatalogInput {
 }
 
 export interface JobGeneratedBy {
-  mode: 'rule' | 'ai';
+  mode: 'rule' | 'ai' | 'mcp';
   providerName: string | null;
   providerKind: 'api' | 'cli' | null;
   traceId: string | null;
@@ -396,6 +396,7 @@ export interface PartsHuntResult {
   localScanError?: string;
   truncated?: boolean;
   truncationWarning?: string | null;
+  evaluatedCount?: number;
   items: PartCandidate[];
 }
 
@@ -523,6 +524,7 @@ export interface ModelConfigPublic {
   activeId: string | null;
   dailyLimit: number;
   autoPatrolHours: number;
+  mcpLocalActionsEnabled?: boolean;
   callsToday: number;
   lastPatrolAt: string | null;
   storagePath: string;
@@ -847,7 +849,8 @@ export interface WorkbenchAPI {
     traceId?: string | null;
   }>;
   detectLocalClis: () => Promise<LocalCliCandidate[]>;
-  updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number }) => Promise<ModelConfigPublic>;
+  updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number; mcpLocalActionsEnabled?: boolean }) => Promise<ModelConfigPublic>;
+  cancelAiRun: (runId?: string) => Promise<{ cancelled: boolean; count: number }>;
   getPatrolWorkspace: () => Promise<PatrolWorkspace>;
   savePatrolPolicy: (repoKey: string, patch: Partial<PatrolPolicy>) => Promise<PatrolPoliciesMap>;
   savePatrolRule: (ruleInput: Partial<PatrolRule> & { deleteId?: string }) => Promise<PatrolRule[]>;

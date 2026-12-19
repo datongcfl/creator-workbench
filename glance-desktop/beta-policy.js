@@ -7,4 +7,5 @@ module.exports = Object.freeze({
   allowDualGate: false,
   allowMcp: false,
   allowOutboundReadOnlyMcp: true,
+  allowOutboundLocalMcpActions: true,
 });

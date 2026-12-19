@@ -287,6 +287,7 @@ const POLICY_KEYS = Object.freeze([
   'allowDualGate',
   'allowMcp',
   'allowOutboundReadOnlyMcp',
+  'allowOutboundLocalMcpActions',
 ]);
 
 function isIsoOrNull(value) {
@@ -306,14 +307,18 @@ function validDiagnostics(value) {
   if (!isRecord(value)) return false;
   if (!hasOnlyKeys(value, [
     'version', 'updatedAt', 'appVersion', 'appRunning', 'policy', 'account',
-    'models', 'memorySummary', 'recentErrors',
+    'models', 'memorySummary', 'recentErrors', 'mcpLocalActionsEnabled',
   ])) return false;
+  if (Object.hasOwn(value, 'mcpLocalActionsEnabled') && typeof value.mcpLocalActionsEnabled !== 'boolean') return false;
   if (value.version !== DIAGNOSTICS_VERSION) return false;
   if (typeof value.updatedAt !== 'string' || Number.isNaN(Date.parse(value.updatedAt))) return false;
   if (typeof value.appVersion !== 'string' || !value.appVersion || value.appVersion.length > 80) return false;
   if (typeof value.appRunning !== 'boolean') return false;
   if (!isRecord(value.policy) || !hasOnlyKeys(value.policy, POLICY_KEYS)) return false;
-  if (!POLICY_KEYS.every((key) => typeof value.policy[key] === 'boolean')) return false;
+  if (!POLICY_KEYS.every((key) =>
+    key === 'allowOutboundLocalMcpActions' && !Object.hasOwn(value.policy, key)
+      ? true
+      : typeof value.policy[key] === 'boolean')) return false;
   const account = value.account;
   if (!isRecord(account) || !hasOnlyKeys(account, ['bound', 'accountId', 'owner', 'stopped'])) return false;
   if (typeof account.bound !== 'boolean' || typeof account.stopped !== 'boolean') return false;
@@ -379,6 +384,7 @@ function emptyPolicy() {
     allowDualGate: false,
     allowMcp: false,
     allowOutboundReadOnlyMcp: true,
+    allowOutboundLocalMcpActions: true,
   };
 }
 
@@ -400,6 +406,7 @@ function emptyRuntimeDiagnostics(appVersion = '') {
     appVersion: String(appVersion || 'unknown').slice(0, 80),
     appRunning: false,
     policy: emptyPolicy(),
+    mcpLocalActionsEnabled: false,
     account: { bound: false, accountId: null, owner: '', stopped: false },
     models: {
       activeId: null,
@@ -510,6 +517,7 @@ function writeRuntimeDiagnostics(userDataDir, diagnostics) {
     appVersion: clip(input.appVersion, 80, 'unknown'),
     appRunning: input.appRunning === true,
     policy,
+    mcpLocalActionsEnabled: input.mcpLocalActionsEnabled === true,
     account,
     models,
     memorySummary,

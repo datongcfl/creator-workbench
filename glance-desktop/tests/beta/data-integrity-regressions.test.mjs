@@ -9,8 +9,9 @@ import { AgentEngine } from '../../agent-engine.js';
 
 const star = (n, stars = 12000) => ({ id: n, full_name: `sample/component-${n}`, description: 'sample',
   language: 'JavaScript', stargazers_count: stars, html_url: `https://example.invalid/component-${n}` });
-const part = (n) => ({ fullName: `sample/component-${n}`, stargazersCount: 1000, updatedAt: '2026-01-01T00:00:00Z',
-  license: { key: 'mit', name: 'MIT' }, url: `https://example.invalid/component-${n}`, isPrivate: false, visibility: 'public' });
+const part = (n) => ({ full_name: `sample/component-${n}`, description: 'sample', language: 'JavaScript',
+  stargazers_count: 1000, pushed_at: '2026-01-01T00:00:00Z', license: { key: 'mit', name: 'MIT' },
+  html_url: `https://github.com/sample/component-${n}`, private: false, visibility: 'public' });
 
 for (const oldFails of [false, true]) {
   test(`a superseded ${oldFails ? 'failed' : 'successful'} stars read retains the newer failed refresh status`, async () => {
@@ -40,7 +41,7 @@ for (const oldFails of [false, true]) {
 test('star cap uses one lookahead row, retains numeric stars and never declares the 61st item unstarred', async () => {
   let starsCount = 61;
   const bridge = createBridge({ initialOwner: 'sample', runGhJson: async (args) => {
-    if (args[0] === 'search') return [part(61), part(1), part(90)];
+    if (String(args[1] || '').startsWith('search/repositories?')) return { items: [part(61), part(1), part(90)] };
     if (args.join(' ').includes('/starred')) {
       assert.match(args[1], /per_page=61$/);
       return Array.from({ length: starsCount }, (_, i) => star(i + 1));
@@ -71,7 +72,7 @@ test('star cap uses one lookahead row, retains numeric stars and never declares 
 
 test('unavailable star membership does not turn a valid public parts search into a failed search or false negative', async () => {
   const bridge = createBridge({ initialOwner: 'sample', runGhJson: async (args) => {
-    if (args[0] === 'search') return [part(1), part(2), part(3)];
+    if (String(args[1] || '').startsWith('search/repositories?')) return { items: [part(1), part(2), part(3)] };
     throw new Error('stars temporarily unavailable');
   } });
   const results = await bridge.searchParts({ query: 'component' });
@@ -84,7 +85,7 @@ test('unavailable star membership does not turn a valid public parts search into
 test('a stale star cache does not assert either positive or negative current membership', async () => {
   let offline = false;
   const bridge = createBridge({ initialOwner: 'sample', runGhJson: async (args) => {
-    if (args[0] === 'search') return [part(1), part(2), part(3)];
+    if (String(args[1] || '').startsWith('search/repositories?')) return { items: [part(1), part(2), part(3)] };
     if (offline) throw new Error('stars offline');
     return [star(1)];
   } });

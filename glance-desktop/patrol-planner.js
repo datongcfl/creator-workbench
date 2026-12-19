@@ -1377,12 +1377,31 @@ function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackN
     writeMemoryFile(userDataDir, accountId, 'guardrails', nextGuardrails);
   }
   if (markPartAvoid) {
+    const existing = partsCatalog.find((item) => item.fullName.toLowerCase() === current.partRef.fullName.toLowerCase());
+    const oldNote = existing?.note?.trim() || '';
+    let mergedNote = note;
+    if (oldNote) {
+      if (oldNote.includes(note)) {
+        mergedNote = oldNote;
+      } else {
+        const tag = `[打回淘汰 ${nowIso.slice(0, 10)}] ${note}`.slice(0, 1000);
+        const combined = `${oldNote}\n${tag}`;
+        if (combined.length <= 1000) {
+          mergedNote = combined;
+        } else {
+          const maxOld = Math.max(0, 1000 - tag.length - 1);
+          const keptOld = maxOld > 0 ? oldNote.slice(0, maxOld) : '';
+          mergedNote = keptOld ? `${keptOld}\n${tag}` : tag;
+        }
+      }
+    }
     partsCatalog = savePartCatalogItem(userDataDir, accountId, {
       fullName: current.partRef.fullName,
       url: current.partRef.url,
       licenseName: current.partRef.licenseName,
       stance: 'avoid',
-      note,
+      note: mergedNote,
+      removeAdoptedRepos: [current.repoKey],
     }, { now: () => new Date(nowIso) });
   }
   if (nextStatus === 'accepted' && origin === 'parts' && current.partRef) {

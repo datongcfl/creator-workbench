@@ -10,11 +10,38 @@ const { redactSensitiveText } = require('./ai-trace');
 
 const isRecord = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const clip = (text, max) => String(text || '').trim().slice(0, max);
+const EVAL_MAX_CANDIDATES = 8;
+const EVAL_PROMPT_MAX_CHARS = 9000;
+const CLI_AI_TIMEOUT_MS = 75000;
+const API_AI_TIMEOUT_MS = 45000;
 
 function cancelledError() {
   const error = new Error('GH_ACCOUNT_CHANGED|账号已变更或工作台正在退出，已取消配件选型');
   error.code = 'GH_ACCOUNT_CHANGED';
   return error;
+}
+
+function userCancelledError() {
+  const error = new Error('AI_RUN_CANCELLED|已取消本次 AI 选型');
+  error.code = 'AI_RUN_CANCELLED';
+  return error;
+}
+
+function isDirectAsciiTechQuery(query) {
+  const text = String(query || '').trim();
+  if (text.length < 2 || text.length > 80) return false;
+  if (!/^[A-Za-z0-9\s._+-]+$/.test(text)) return false;
+  const words = text.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 5;
+}
+
+function dedupeLanguageTerms(text, language) {
+  const clean = String(text || '').trim();
+  const lang = String(language || '').trim();
+  if (!clean || !lang || ['文档', '通用'].includes(lang)) return clean;
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const filtered = tokens.filter((token) => token.toLowerCase() !== lang.toLowerCase());
+  return filtered.join(' ');
 }
 
 function normalizeBridgeItem(raw) {
@@ -106,6 +133,7 @@ function buildSearchSystemPrompt() {
     '只输出一个 JSON 对象，不要 Markdown 代码围栏或额外说明。JSON 结构必须严格为：',
     '{"searchTerms":"..."}',
     'searchTerms 必须是 2~120 字的技术关键词，不含引号、换行或搜索操作符。',
+    '不要在 searchTerms 中重复目标仓库的编程语言名（系统会自动附加语言筛选），输出 2~4 个英文核心技术词。',
   ].join('\n');
 }
 
@@ -151,10 +179,20 @@ function buildEvalUserPrompt({ query, repoContext, repoName, deps, activeRules, 
   if (context.description) lines.push(`仓库简介：${clip(context.description, 300)}`);
   lines.push(`本地依赖摘要（最多 20 项）：${deps.slice(0, 20).join('、') || '无'}`);
   lines.push('已应用红线（必须遵守）：');
-  lines.push(...(activeRules.slice(0, 20).map((rule) => `- ${rule}`).concat(activeRules.length ? [] : ['- （暂无）'])));
-  const payload = candidates.slice(0, 10).map((item) => ({
+  let ruleBudget = 2200;
+  const ruleLines = [];
+  for (const rawRule of activeRules.slice(0, 20)) {
+    const line = `- ${clip(rawRule, 200)}`;
+    if (line.length > ruleBudget) break;
+    ruleBudget -= line.length;
+    ruleLines.push(line);
+  }
+  lines.push(...(ruleLines.length ? ruleLines : ['- （暂无）']));
+  const prefix = `${lines.join('\n')}\n候选公开仓库（仅可评估以下 fullName，禁止新增任何仓库）：\n[`;
+  const suffix = ']\n请逐一评估以上真实候选，严格返回 JSON；列表外仓库一律不得出现。';
+  const toPayload = (item, descMax = 200) => ({
     fullName: item.fullName,
-    description: clip(item.description, 200),
+    description: clip(item.description, descMax),
     language: clip(item.language, 60),
     starsText: item.starsText,
     licenseName: clip(item.licenseName, 120),
@@ -163,15 +201,33 @@ function buildEvalUserPrompt({ query, repoContext, repoName, deps, activeRules, 
     alreadyInDeps: item.alreadyInDeps,
     catalogStance: item.catalogEntry?.stance || null,
     catalogNote: clip(item.catalogEntry?.note || '', 200),
-  }));
-  lines.push('候选公开仓库（仅可评估以下 fullName，禁止新增任何仓库）：');
-  lines.push(JSON.stringify(payload));
-  lines.push('请逐一评估以上真实候选，严格返回 JSON；列表外仓库一律不得出现。');
-  return lines.join('\n').slice(0, 9000);
+  });
+  const selected = [];
+  for (const item of candidates.slice(0, EVAL_MAX_CANDIDATES)) {
+    const descCandidates = [200, 120, 60, 20, 0];
+    let added = false;
+    for (const descMax of descCandidates) {
+      const payload = toPayload(item, descMax);
+      const json = JSON.stringify(payload);
+      const body = selected.length ? `${selected.map((entry) => JSON.stringify(entry)).join(',')},${json}` : json;
+      const prompt = `${prefix}${body}${suffix}`;
+      if (prompt.length <= EVAL_PROMPT_MAX_CHARS) {
+        selected.push(payload);
+        added = true;
+        break;
+      }
+    }
+    if (!added) break;
+  }
+  const body = selected.map((entry) => JSON.stringify(entry)).join(',');
+  return {
+    userPrompt: `${prefix}${body}${suffix}`,
+    evaluatedCount: selected.length,
+  };
 }
 
-async function callAiWithTimeout(invoke, { timeoutMs, isCancelled, timeoutMessage }) {
-  if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+async function callAiWithTimeout(invoke, { timeoutMs, isCancelled, timeoutMessage, cancelError = cancelledError }) {
+  if (typeof isCancelled === 'function' && isCancelled()) throw cancelError();
   const controller = new AbortController();
   let timer = null;
   let cancelPoll = null;
@@ -180,7 +236,7 @@ async function callAiWithTimeout(invoke, { timeoutMs, isCancelled, timeoutMessag
   const triggerCancel = () => {
     if (typeof isCancelled !== 'function' || !isCancelled()) return;
     try { controller.abort(); } catch { /* ignore abort errors */ }
-    cancelReject(cancelledError());
+    cancelReject(cancelError());
   };
   if (typeof isCancelled === 'function') {
     triggerCancel();
@@ -198,10 +254,10 @@ async function callAiWithTimeout(invoke, { timeoutMs, isCancelled, timeoutMessag
       timeoutPromise,
       cancelPromise,
     ]);
-    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+    if (typeof isCancelled === 'function' && isCancelled()) throw cancelError();
     return result;
   } catch (err) {
-    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+    if (typeof isCancelled === 'function' && isCancelled()) throw cancelError();
     throw err;
   } finally {
     clearTimeout(timer);
@@ -221,14 +277,22 @@ async function huntPartsWithMemory(options = {}) {
     provider = null,
     callProvider = null,
     scanRepository = scanLocalRepository,
-    aiTimeoutMs = 30000,
+    aiTimeoutMs: optionAiTimeoutMs = null,
     isCancelled = () => false,
+    signal = null,
     onStep = null,
     onTrace = null,
   } = options;
   const searchBridge = options.searchBridge || options.bridgeSearch || options.searchParts || options.fetchParts;
+  const aiTimeoutMs = Number(optionAiTimeoutMs) > 0
+    ? Number(optionAiTimeoutMs)
+    : (provider?.kind === 'cli' ? CLI_AI_TIMEOUT_MS : API_AI_TIMEOUT_MS);
+  const accountCancelled = () => typeof isCancelled === 'function' && Boolean(isCancelled());
+  const externalAborted = () => Boolean(signal && signal.aborted);
+  const anyCancelled = () => accountCancelled() || externalAborted();
+  const cancelErrorFor = () => (accountCancelled() ? cancelledError() : userCancelledError());
   const checkCancelled = () => {
-    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+    if (anyCancelled()) throw cancelErrorFor();
   };
   checkCancelled();
   const query = typeof rawQuery === 'string' ? rawQuery.trim() : '';
@@ -277,6 +341,8 @@ async function huntPartsWithMemory(options = {}) {
   let aiRawReply = null;
   let aiDurationMs = 0;
   let aiTraceId = null;
+  let evaluatedCount = 0;
+  const directAsciiQuery = isDirectAsciiTechQuery(query);
   const providerName = provider?.name || null;
   const providerKind = provider ? (provider.kind === 'cli' ? 'cli' : 'api') : null;
   const traceBase = {
@@ -327,7 +393,7 @@ async function huntPartsWithMemory(options = {}) {
       parsedSummary: '',
       error: aiError,
     });
-  } else if (useAi) {
+  } else if (useAi && !directAsciiQuery) {
     {
       await announceStep('步骤 1/2：提炼 GitHub 检索词');
       const startedMs = Date.now();
@@ -348,8 +414,8 @@ async function huntPartsWithMemory(options = {}) {
       let parseFailure = false;
       try {
         const raw = await callAiWithTimeout(
-          (signal) => callProvider(provider, systemPrompt, userPrompt, 300, signal),
-          { timeoutMs: aiTimeoutMs, isCancelled, timeoutMessage: 'AI 配件检索词提炼超时' },
+          (callSignal) => callProvider(provider, systemPrompt, userPrompt, 300, callSignal),
+          { timeoutMs: aiTimeoutMs, isCancelled: anyCancelled, cancelError: cancelErrorFor, timeoutMessage: 'AI 配件检索词提炼超时' },
         );
         checkCancelled();
         rawText = typeof raw === 'string' ? raw : '';
@@ -358,14 +424,14 @@ async function huntPartsWithMemory(options = {}) {
           parseFailure = true;
           throw new Error('AI 返回不是约定的 JSON 检索词结构');
         }
-        searchTerms = cleanSearchTerms(parsed.searchTerms);
+        searchTerms = dedupeLanguageTerms(cleanSearchTerms(parsed.searchTerms), context.language);
         if (!searchTerms) {
           parseFailure = true;
           throw new Error('AI 未返回有效检索词');
         }
         parsedSummary = clip(`检索词: ${searchTerms}`, 500);
       } catch (err) {
-        const cancelled = (typeof isCancelled === 'function' && isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+        const cancelled = anyCancelled() || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED';
         traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
         if (!rawText && typeof err?.rawOutput === 'string') rawText = err.rawOutput;
         stderrPreview = typeof err?.stderrPreview === 'string' ? err.stderrPreview : '';
@@ -391,8 +457,10 @@ async function huntPartsWithMemory(options = {}) {
           error: traceError,
         });
       }
-      if (traceStatus === 'aborted') throw cancelledError();
+      if (traceStatus === 'aborted') throw cancelErrorFor();
     }
+  } else if (useAi) {
+    searchTerms = dedupeLanguageTerms(cleanSearchTerms(query), context.language);
   }
 
   const runSearch = async (terms) => {
@@ -429,12 +497,8 @@ async function huntPartsWithMemory(options = {}) {
   let annotated = bridgeItems.map((item) => annotateRuleItem(item, depNames, catalogMap));
 
   if (useAi && !aiError && provider && typeof callProvider === 'function' && annotated.length > 0) {
-    const stepLabel = `步骤 2/2：结合本地依赖评估 ${annotated.length} 个候选`;
-    await announceStep(stepLabel);
-    const startedMs = Date.now();
-    const startedAt = new Date(startedMs).toISOString();
     const systemPrompt = buildEvalSystemPrompt();
-    const userPrompt = buildEvalUserPrompt({
+    const evalPrompt = buildEvalUserPrompt({
       query,
       repoContext: context,
       repoName: context.name || '',
@@ -442,6 +506,15 @@ async function huntPartsWithMemory(options = {}) {
       activeRules,
       candidates: annotated,
     });
+    const userPrompt = evalPrompt.userPrompt;
+    evaluatedCount = evalPrompt.evaluatedCount;
+    const stepPrefix = directAsciiQuery ? '步骤 1/1' : '步骤 2/2';
+    const stepLabel = evaluatedCount < annotated.length
+      ? `${stepPrefix}：结合本地依赖评估前 ${evaluatedCount} 个候选（共 ${annotated.length} 个）`
+      : `${stepPrefix}：结合本地依赖评估 ${evaluatedCount} 个候选`;
+    await announceStep(stepLabel);
+    const startedMs = Date.now();
+    const startedAt = new Date(startedMs).toISOString();
     let rawText = '';
     let stderrPreview = '';
     let traceStatus = 'ok';
@@ -450,8 +523,8 @@ async function huntPartsWithMemory(options = {}) {
     let parseFailure = false;
     try {
       const raw = await callAiWithTimeout(
-        (signal) => callProvider(provider, systemPrompt, userPrompt, 900, signal),
-        { timeoutMs: aiTimeoutMs, isCancelled, timeoutMessage: 'AI 配件适配评估超时' },
+        (callSignal) => callProvider(provider, systemPrompt, userPrompt, 1500, callSignal),
+        { timeoutMs: aiTimeoutMs, isCancelled: anyCancelled, cancelError: cancelErrorFor, timeoutMessage: 'AI 配件适配评估超时' },
       );
       checkCancelled();
       rawText = typeof raw === 'string' ? raw : '';
@@ -504,7 +577,7 @@ async function huntPartsWithMemory(options = {}) {
         500,
       );
     } catch (err) {
-      const cancelled = (typeof isCancelled === 'function' && isCancelled()) || err?.code === 'GH_ACCOUNT_CHANGED';
+      const cancelled = anyCancelled() || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED';
       traceStatus = cancelled ? 'aborted' : (parseFailure ? 'fallback' : 'error');
       if (!rawText && typeof err?.rawOutput === 'string') rawText = err.rawOutput;
       stderrPreview = typeof err?.stderrPreview === 'string' ? err.stderrPreview : '';
@@ -531,7 +604,7 @@ async function huntPartsWithMemory(options = {}) {
         error: traceError,
       });
     }
-    if (traceStatus === 'aborted') throw cancelledError();
+    if (traceStatus === 'aborted') throw cancelErrorFor();
   }
 
   const tierOf = (item) => {
@@ -563,6 +636,7 @@ async function huntPartsWithMemory(options = {}) {
     aiRawReply,
     durationMs: aiDurationMs,
     traceId: aiTraceId,
+    evaluatedCount,
     aiError,
     effectiveQuery: searchResult.effectiveQuery || searchTerms || query,
     localContextSummary,
@@ -577,4 +651,13 @@ module.exports = {
   huntPartsWithMemory,
   dependencyNames,
   cleanSearchTerms,
+  buildEvalUserPrompt,
+  buildSearchSystemPrompt,
+  buildSearchUserPrompt,
+  isDirectAsciiTechQuery,
+  dedupeLanguageTerms,
+  EVAL_MAX_CANDIDATES,
+  EVAL_PROMPT_MAX_CHARS,
+  CLI_AI_TIMEOUT_MS,
+  API_AI_TIMEOUT_MS,
 };

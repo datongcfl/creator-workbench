@@ -22,12 +22,21 @@ import type {
   RepoMetaMap,
 } from '../types';
 
+export interface PartsPaneState {
+  targetRepoKey: string;
+  query: string;
+  result: PartsHuntResult | null;
+}
+
 interface PartsHunterPaneProps {
   aiActivity?: AiActivityPayload;
   repos: RepoItem[];
   repoMeta?: RepoMetaMap;
   hasActiveModel?: boolean;
   modelConfig?: ModelConfigPublic | null;
+  paneState?: PartsPaneState;
+  onPaneStateChange?: (patch: Partial<PartsPaneState>) => void;
+  refreshToken?: number;
   onConfigChange?: (next: ModelConfigPublic) => void;
   onOpenUrl: (url: string) => void;
   onOpenAccess?: () => void;
@@ -70,8 +79,8 @@ const CATALOG_FILTERS: { value: CatalogFilter; label: string }[] = [
   { value: 'avoid', label: '踩坑淘汰' },
 ];
 
-const PartsViewTab: React.FC<{ value: PartsView; children: string }> = ({ value, children }) => (
-  <SegmentedControlItem value={value} label={children} />
+const PartsViewTab: React.FC<{ value: PartsView; children: string; testId: string }> = ({ value, children, testId }) => (
+  <SegmentedControlItem value={value} label={children} data-testid={testId} />
 );
 
 function parseTagsInput(value: string): string[] {
@@ -111,6 +120,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   repoMeta = {},
   hasActiveModel = false,
   modelConfig,
+  paneState,
+  onPaneStateChange,
+  refreshToken = 0,
   onConfigChange,
   onOpenUrl,
   onOpenAccess,
@@ -118,11 +130,31 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   onNotify,
 }) => {
   const [view, setView] = useState<PartsView>('find');
-  const [targetRepoKey, setTargetRepoKey] = useState('');
-  const [query, setQuery] = useState('');
+  const [localTargetRepoKey, setLocalTargetRepoKey] = useState('');
+  const [localQuery, setLocalQuery] = useState('');
+  const [localResult, setLocalResult] = useState<PartsHuntResult | null>(null);
+  const targetRepoKey = paneState ? paneState.targetRepoKey : localTargetRepoKey;
+  const query = paneState ? paneState.query : localQuery;
+  const result = paneState ? paneState.result : localResult;
+  const updatePane = (patch: Partial<PartsPaneState>) => {
+    if (onPaneStateChange) onPaneStateChange(patch);
+    if (!paneState) {
+      if (Object.hasOwn(patch, 'targetRepoKey')) setLocalTargetRepoKey(patch.targetRepoKey ?? '');
+      if (Object.hasOwn(patch, 'query')) setLocalQuery(patch.query ?? '');
+      if (Object.hasOwn(patch, 'result')) setLocalResult(patch.result ?? null);
+    }
+  };
+  const setTargetRepoKey = (value: string) => updatePane({ targetRepoKey: value });
+  const setQuery = (value: string) => updatePane({ query: value });
   const [loadingMode, setLoadingMode] = useState<'rule' | 'ai' | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [result, setResult] = useState<PartsHuntResult | null>(null);
+  const [aiFailure, setAiFailure] = useState<string | null>(null);
+  const ruleBaseRef = useRef<{ key: string; result: PartsHuntResult } | null>(null);
+  const resultKeyRef = useRef('');
+  const initialPaneRef = useRef({ query: paneState?.query ?? '', targetRepoKey: paneState?.targetRepoKey ?? '', hasResult: Boolean(paneState?.result) });
+  if (!resultKeyRef.current && initialPaneRef.current.hasResult) {
+    resultKeyRef.current = `${initialPaneRef.current.query.trim()}|${initialPaneRef.current.targetRepoKey}`;
+  }
   const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
   const openTraceDetail = (traceId?: string | null) => {
     if (!traceId) return;
@@ -182,6 +214,12 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (refreshToken > 0) void refreshCatalog();
+    // Refresh local memory when the desktop window regains focus.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshToken]);
+
   const handleHunt = async (customQuery?: string, useAi = false) => {
     const q = (customQuery ?? query).trim();
     if (!q) return;
@@ -191,34 +229,84 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       return;
     }
     if (customQuery !== undefined) setQuery(customQuery);
-    const requestId = ++requestSeq.current;
-    setLoadingMode(useAi ? 'ai' : 'rule');
-    setSearchError(null);
+    const targetRepo = repos.find((r) => `repo:${r.id}` === targetRepoKey);
+    const repoKey = targetRepo ? `repo:${targetRepo.id}` : null;
+    const repoContext = targetRepo
+      ? {
+          name: targetRepo.name,
+          language: targetRepo.language,
+          description: targetRepo.description,
+        }
+      : null;
+    const key = `${q}|${repoKey || ''}`;
+    const existingResult = result;
     setJobCreated(false);
-    try {
-      const targetRepo = repos.find((r) => `repo:${r.id}` === targetRepoKey);
-      const res = await window.workbenchAPI.huntParts({
-        query: q,
-        repoContext: targetRepo
-          ? {
-              name: targetRepo.name,
-              language: targetRepo.language,
-              description: targetRepo.description,
-            }
-          : null,
-        useAi,
-        repoKey: targetRepo ? `repo:${targetRepo.id}` : null,
-      });
-      if (!mountedRef.current || requestId !== requestSeq.current) return;
-      setResult(res);
-    } catch (err) {
-      if (!mountedRef.current || requestId !== requestSeq.current) return;
-      const message = friendlyError(err, '搜索开源配件失败');
-      setSearchError(message);
-      onNotify(message, 'error');
-    } finally {
-      if (mountedRef.current && requestId === requestSeq.current) setLoadingMode(null);
+    setAiFailure(null);
+
+    const runOne = async (ai: boolean, preserveExisting: boolean): Promise<PartsHuntResult | null> => {
+      const requestId = ++requestSeq.current;
+      setLoadingMode(ai ? 'ai' : 'rule');
+      if (!ai) setSearchError(null);
+      try {
+        const res = await window.workbenchAPI.huntParts({
+          query: q,
+          repoContext,
+          useAi: ai,
+          repoKey,
+        });
+        if (!mountedRef.current || requestId !== requestSeq.current) return null;
+        if (!ai) {
+          ruleBaseRef.current = { key, result: res };
+          resultKeyRef.current = key;
+          updatePane({ result: res });
+          return res;
+        }
+        const base = ruleBaseRef.current?.key === key
+          ? ruleBaseRef.current.result
+          : (preserveExisting ? existingResult : null);
+        let merged: PartsHuntResult = res;
+        if (res.mode === 'ai' && base && Array.isArray(base.items) && base.items.length > 0) {
+          const aiByName = new Map(res.items.map((item) => [item.fullName.toLowerCase(), item]));
+          const baseNames = new Set(base.items.map((item) => item.fullName.toLowerCase()));
+          const mergedItems = base.items.map((item) => {
+            const scored = aiByName.get(item.fullName.toLowerCase());
+            return scored ? { ...item, ...scored } : item;
+          });
+          const extra = res.items.filter((item) => !baseNames.has(item.fullName.toLowerCase()));
+          merged = { ...res, items: [...mergedItems, ...extra] };
+        }
+        if (!ruleBaseRef.current || ruleBaseRef.current.key !== key) {
+          ruleBaseRef.current = { key, result: merged };
+        }
+        resultKeyRef.current = key;
+        updatePane({ result: merged });
+        return merged;
+      } catch (err) {
+        if (!mountedRef.current || requestId !== requestSeq.current) return null;
+        const message = friendlyError(err, ai ? 'AI 选型推荐失败' : '搜索开源配件失败');
+        if (ai && (ruleBaseRef.current?.key === key || preserveExisting)) {
+          setAiFailure(message);
+        } else {
+          setSearchError(message);
+        }
+        onNotify(message, 'error');
+        return null;
+      } finally {
+        if (mountedRef.current && requestId === requestSeq.current) setLoadingMode(null);
+      }
+    };
+
+    if (!useAi) {
+      await runOne(false, false);
+      return;
     }
+
+    const hasCurrentResult = resultKeyRef.current === key && Boolean(existingResult);
+    if (!hasCurrentResult) {
+      const ruleRes = await runOne(false, false);
+      if (!ruleRes) return;
+    }
+    await runOne(true, true);
   };
 
   const saveStanceForItem = async (item: PartCandidate, stance: PartStance) => {
@@ -450,8 +538,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         size="sm"
         layout="fill"
       >
-        <PartsViewTab value="find">找配件</PartsViewTab>
-        <PartsViewTab value="catalog">我的配件库</PartsViewTab>
+        <PartsViewTab value="find" testId="parts-tab-find">找配件</PartsViewTab>
+        <PartsViewTab value="catalog" testId="parts-tab-catalog">我的配件库</PartsViewTab>
       </SegmentedControl>
 
       {jobCreated && (
@@ -472,6 +560,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         <>
           <select
             className="wb-select"
+            data-testid="parts-repo-select"
             aria-label="选择需要找配件的目标仓库"
             value={targetRepoKey}
             onChange={(e) => setTargetRepoKey(e.target.value)}
@@ -502,11 +591,13 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               startIcon={<Search size={15} />}
               hasClear
               size="sm"
+              data-testid="parts-query-input"
             />
             <Button
               label="找配件"
               variant="primary"
               size="sm"
+              data-testid="parts-search-rule-btn"
               isLoading={loadingMode === 'rule'}
               onClick={() => handleHunt(undefined, false)}
             />
@@ -515,6 +606,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               variant="secondary"
               size="sm"
               icon={<Sparkles size={13} />}
+              data-testid="parts-search-ai-btn"
               isLoading={loadingMode === 'ai'}
               onClick={() => handleHunt(undefined, true)}
             />
@@ -533,7 +625,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             ))}
           </div>
 
-          {!loading && !searchError && result && showAiConclusion && (
+          {!searchError && result && showAiConclusion && loadingMode !== 'rule' && (
             <Card padding={3} variant="default">
               <div className="wb-ai-conclusion-card" data-testid="parts-ai-conclusion">
                 <div className="wb-ai-conclusion-head">
@@ -548,6 +640,11 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                     {typeof result.durationMs === 'number' ? ` · 耗时 ${(result.durationMs / 1000).toFixed(1)}s` : ''}
                   </span>
                 </div>
+                {typeof result.evaluatedCount === 'number' && result.items.length > result.evaluatedCount && (
+                  <div className="wb-meta" data-testid="parts-ai-evaluated-note">
+                    本次 AI 评估了前 {result.evaluatedCount} 个候选（共 {result.items.length} 个）；其余候选保留规则排序，未纳入评分。
+                  </div>
+                )}
                 {result.aiSummary ? (
                   <div className="wb-ai-conclusion-text">{result.aiSummary}</div>
                 ) : result.aiRawReply ? (
@@ -569,16 +666,25 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             </Card>
           )}
 
-          {!loading && !searchError && result?.aiError && (
+          {!loadingMode && !searchError && (aiFailure || result?.aiError) && (
             <Banner
               status="warning"
-              title="AI 选型已回退规则检索"
-              description={result.aiError}
-              collapsible={false}
+              title="AI 选型已回退规则检索，已保留规则候选"
+              description={aiFailure || result?.aiError || '请稍后重试或切换更快的 AI 引擎'}
+              endContent={(
+                <Button
+                  label="重试 AI 选型"
+                  variant="secondary"
+                  size="sm"
+                  icon={<Sparkles size={13} />}
+                  data-testid="parts-retry-ai-btn"
+                  onClick={() => { void handleHunt(undefined, true); }}
+                />
+              )}
             />
           )}
 
-          {loading ? (
+          {loadingMode && !result ? (
             <div className="wb-scroll-list">
               <Skeleton height={96} radius={3} />
               <Skeleton height={96} radius={3} />
@@ -602,6 +708,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             <div className="wb-scroll-list">
               <div className="wb-meta wb-source-status">
                 检索词：{result.effectiveQuery} · 已返回 {result.items.length} 个候选
+                {typeof result.evaluatedCount === 'number' ? ` · AI 已评估 ${result.evaluatedCount} 个` : ''}
                 {result.mode === 'ai' ? ` · AI 选型推荐${result.providerName ? `（${result.providerName}）` : ''}` : ' · 规则检索'}
               </div>
               {result.truncated && (
@@ -614,7 +721,10 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               {result.localContextSummary && (
                 <div className="wb-meta">本地只读上下文：{result.localContextSummary}</div>
               )}
-              {result.items.map((item) => {
+              {result.items.map((item, itemIndex) => {
+                const unevaluated = result.mode === 'ai'
+                  && typeof result.evaluatedCount === 'number'
+                  && itemIndex >= result.evaluatedCount;
                 const liveEntry = catalogByFullName.get(item.fullName.toLowerCase()) || null;
                 const liveCatalogEntry = catalogView(liveEntry);
                 const stance = liveEntry?.stance;
@@ -627,7 +737,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                   ? (liveEntry?.note || (oldAvoid ? defaultAvoidCaution : (item.caution || defaultAvoidCaution)))
                   : (staleAvoidCaution ? null : item.caution);
                 return (
-                  <div key={item.fullName} className="wb-part-card">
+                  <div key={item.fullName} className="wb-part-card" data-testid="parts-card">
                     <Card padding={3} variant="default">
                       <div className="wb-repo-card-inner">
                         <div className="wb-repo-head">
@@ -651,14 +761,20 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                         {liveCatalogEntry?.note && (
                           <div className="wb-meta">我的配件库备注：{liveCatalogEntry.note}</div>
                         )}
-                        <div className="wb-repo-memo">
-                          适配度（难度 {item.difficulty}）：{item.fitReason}
-                        </div>
+                        {unevaluated ? (
+                          <div className="wb-meta">
+                            未纳入本次 AI 评估（超出前 {result.evaluatedCount} 个候选上限），保留规则排序。
+                          </div>
+                        ) : (
+                          <div className="wb-repo-memo">
+                            适配度（难度 {item.difficulty}）：{item.fitReason}
+                          </div>
+                        )}
                         {cautionText && (
                           <Banner status="warning" title="避坑提示" description={cautionText} />
                         )}
-                        <div className="wb-repo-foot">
-                          <span className="wb-meta">
+                        <div className="wb-part-foot">
+                          <span className="wb-meta wb-part-meta">
                             {item.language || '语言未标注'} · {item.updatedText || '更新时间未知'}更新
                             {item.licenseName ? ` · ${item.licenseName}` : ''}
                           </span>
@@ -762,7 +878,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                 const stanceMeta = STANCE_META[entry.stance];
                 const adoptedNames = entry.adoptedInRepos.map(repoNameByKey).join('、');
                 return (
-                  <div key={entry.fullName} className="wb-part-card">
+                  <div key={entry.fullName} className="wb-part-card" data-testid="parts-catalog-card">
                     <Card padding={3} variant="default">
                       <div className="wb-repo-card-inner">
                         <div className="wb-repo-head">
@@ -778,7 +894,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                         </div>
                         <div className="wb-repo-memo">我的备注：{entry.note || '（暂无备注）'}</div>
                         <div className="wb-meta">
-                          已采用仓库：{adoptedNames || '尚未记录'}
+                          {entry.stance === 'avoid' && entry.adoptedInRepos.length > 0
+                            ? `曾采用仓库（当前已标淘汰）：${adoptedNames}`
+                            : `已采用仓库：${adoptedNames || '尚未记录'}`}
                         </div>
                         {editingFullName === entry.fullName ? (
                           <div className="wb-panel-section" style={{ gap: 6, marginTop: 6 }}>
@@ -818,10 +936,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                             </div>
                           </div>
                         ) : (
-                          <div className="wb-repo-foot">
-                            <span className="wb-meta">
-                              {entry.tags.length ? `标签：${entry.tags.join('、')}` : '暂无标签'}
-                            </span>
+                          <div className="wb-part-foot">
+                            <div className="wb-part-tags">
+                              {entry.tags.length > 0 ? entry.tags.map((tag) => (
+                                <span key={tag} className="wb-part-tag">{tag}</span>
+                              )) : (
+                                <span className="wb-meta">暂无标签</span>
+                              )}
+                            </div>
                             <div className="wb-card-actions">
                               <Button
                                 label="打开源码"

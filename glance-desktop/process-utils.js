@@ -113,6 +113,123 @@ function extractNodeEntryFromCmdShim(shimPath) {
   return null;
 }
 
+function nativeAllowedRootsForShim(shimPath) {
+  const realShimDir = fs.realpathSync(path.dirname(shimPath));
+  return [
+    path.join(realShimDir, 'node_modules'),
+    path.join(path.dirname(realShimDir), 'node_modules'),
+  ].map((root) => root.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '') + '/');
+}
+
+function isWithinAllowedRoots(realTarget, allowedRoots) {
+  const normalized = realTarget.replace(/\\/g, '/').toLowerCase();
+  return allowedRoots.some((root) => normalized.startsWith(root));
+}
+
+function findPackageRootFromEntry(entryPath, expectedNames) {
+  let dir = path.dirname(entryPath);
+  for (let depth = 0; depth < 6; depth += 1) {
+    const pkgFile = path.join(dir, 'package.json');
+    try {
+      if (fs.statSync(pkgFile).isFile()) {
+        const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+        if (pkg && expectedNames.includes(String(pkg.name || ''))) return dir;
+      }
+    } catch {
+      // Keep walking up until the package root is found.
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function codexNativeTriples() {
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const triple = arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+  return [triple];
+}
+
+// Reserved per-CLI native resolvers. npm wrappers for Rust/Go binaries launch
+// the real .exe through bin/*.js, which can create a visible console window on
+// Windows; resolving the native binary lets windowsHide apply to it directly.
+const NATIVE_CLI_RESOLVERS = {
+  codex({ packageRoot, nodeModulesDir, allowedRoots }) {
+    const candidates = [packageRoot];
+    const scopeDir = nodeModulesDir ? path.join(nodeModulesDir, '@openai') : null;
+    if (scopeDir) {
+      try {
+        for (const name of fs.readdirSync(scopeDir)) {
+          if (/^codex-win32-/i.test(name)) candidates.push(path.join(scopeDir, name));
+        }
+      } catch {
+        // Sibling native packages are optional.
+      }
+    }
+    for (const root of candidates) {
+      for (const triple of codexNativeTriples()) {
+        const exeCandidates = [
+          path.join(root, 'vendor', triple, 'codex', 'codex.exe'),
+          path.join(root, 'vendor', triple, 'codex.exe'),
+        ];
+        for (const exe of exeCandidates) {
+          let realExe;
+          try {
+            realExe = fs.realpathSync(exe);
+            if (!fs.statSync(realExe).isFile()) continue;
+          } catch {
+            continue;
+          }
+          if (!isWithinAllowedRoots(realExe, allowedRoots)) continue;
+          const vendorPathDirs = [
+            path.join(root, 'vendor', triple, 'path'),
+            path.join(root, 'vendor', triple, 'codex'),
+          ].filter((dir) => {
+            try { return fs.statSync(dir).isDirectory(); } catch { return false; }
+          });
+          const env = {};
+          if (vendorPathDirs.length) {
+            env.PATH = [vendorPathDirs[0], process.env.PATH || ''].filter(Boolean).join(path.delimiter);
+          }
+          return { nativeExe: realExe, env };
+        }
+      }
+    }
+    return null;
+  },
+  claude() { return null; },
+  gemini() { return null; },
+  agy() { return null; },
+};
+
+function resolveKnownNativeCliFromShim(shimPath, stem) {
+  if (process.platform !== 'win32') return null;
+  const name = String(stem || '').toLowerCase();
+  if (!SAFE_WINDOWS_SHIMS.has(name)) return null;
+  const resolver = NATIVE_CLI_RESOLVERS[name];
+  if (typeof resolver !== 'function') return null;
+  let allowedRoots;
+  try {
+    allowedRoots = nativeAllowedRootsForShim(shimPath);
+  } catch {
+    return null;
+  }
+  const entry = extractNodeEntryFromCmdShim(shimPath);
+  if (!entry) return null;
+  const expectedNames = name === 'codex'
+    ? ['@openai/codex', 'codex']
+    : [name];
+  const packageRoot = findPackageRootFromEntry(entry, expectedNames);
+  if (!packageRoot) return null;
+  const nodeModulesDir = path.dirname(path.dirname(packageRoot));
+  try {
+    return resolver({ packageRoot, nodeModulesDir, allowedRoots, entryPath: entry });
+  } catch {
+    return null;
+  }
+}
+
 function resolveSafeCommand(command, args = []) {
   const raw = String(command || '').trim();
   if (!raw) throw new Error('命令不能为空');
@@ -123,6 +240,15 @@ function resolveSafeCommand(command, args = []) {
     const stem = path.basename(resolved).replace(/\.(?:cmd|bat)$/i, '').toLowerCase();
     if (!SAFE_WINDOWS_SHIMS.has(stem)) {
       throw new Error('出于安全原因，拒绝启动未列入白名单的批处理包装命令');
+    }
+    const native = resolveKnownNativeCliFromShim(resolved, stem);
+    if (native) {
+      return {
+        command: native.nativeExe,
+        args: [...args],
+        env: native.env || {},
+        resolvedPath: native.nativeExe,
+      };
     }
     const entry = extractNodeEntryFromCmdShim(resolved);
     if (!entry) {
@@ -146,6 +272,7 @@ module.exports = {
   findExecutable,
   selectExecutableCandidate,
   resolveSafeCommand,
+  resolveKnownNativeCliFromShim,
   extractNodeEntryFromCmdShim,
   SAFE_WINDOWS_SHIMS,
 };

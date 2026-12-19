@@ -13,16 +13,17 @@ export const secondaryRepo = 'alpha-second-repo';
 export const alphaRepo = 'alpha-only-repo';
 export const betaRepo = 'beta-only-repo';
 export const starOnlyRepo = 'synthetic/star-only-repo';
+export const syntheticPartName = 'synthetic-oss/dark-markdown-kit';
 export const syntheticPart = {
-  fullName: 'synthetic-oss/dark-markdown-kit',
+  full_name: syntheticPartName,
   description: 'Synthetic dark markdown editor kit for smoke coverage',
   language: 'TypeScript',
-  stargazersCount: 321,
-  updatedAt: '2026-12-01T00:00:00Z',
+  stargazers_count: 321,
+  pushed_at: '2026-12-01T00:00:00Z',
   license: { key: 'mit', name: 'MIT License' },
-  url: 'https://github.com/synthetic-oss/dark-markdown-kit',
-  visibility: 'PUBLIC',
-  isPrivate: false,
+  html_url: `https://github.com/${syntheticPartName}`,
+  visibility: 'public',
+  private: false,
 };
 export const smokeMetaKey = 'repo:3017';
 export const scopedMetaDir = dir => join(dir, 'repo-meta-accounts');
@@ -73,9 +74,9 @@ export function createFakeGh(dir) {
         return '[]';
       }
       if (endpoint?.startsWith('search/issues?')) return JSON.stringify({ items: [], total_count: 0 });
-    }
-    if (subcommand === 'search' && endpoint === 'repos') {
-      return state === 'populated' ? JSON.stringify([syntheticPart]) : '[]';
+      if (endpoint?.startsWith('search/repositories?')) {
+        return JSON.stringify({ items: state === 'populated' ? [syntheticPart] : [] });
+      }
     }
     throw new Error('Command not provided by synthetic fixture');
   };

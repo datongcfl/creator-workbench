@@ -13,6 +13,7 @@ const JOB_STATUSES = Object.freeze(['ready', 'dispatched', 'accepted', 'rejected
 const MAX_JOBS = 100;
 const MAX_BASELINE_FINGERPRINTS = 500;
 const MAX_PARTS = 300;
+const MAX_REPOS_INDEX = 500;
 const PART_STANCES = Object.freeze(['preferred', 'watch', 'avoid']);
 const FULL_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const JOB_ORIGINS = Object.freeze(['patrol', 'parts', 'manual']);
@@ -185,6 +186,29 @@ function validPartsCatalog(value) {
     unique(value.items.map((item) => item.fullName.toLowerCase()));
 }
 
+function validRepoIndexItem(value) {
+  const idOk = (Number.isSafeInteger(value?.id) && value.id > 0) ||
+    (typeof value?.id === 'string' && /^[1-9][0-9]*$/.test(value.id));
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['repoKey', 'id', 'name', 'language', 'isPrivate', 'description']) &&
+    typeof value.repoKey === 'string' && REPO_KEY_RE.test(value.repoKey) &&
+    idOk &&
+    isText(value.name, 160, 1) &&
+    isText(value.language, 60) &&
+    typeof value.isPrivate === 'boolean' &&
+    isText(value.description, 500);
+}
+
+function validReposIndex(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['version', 'updatedAt', 'items']) &&
+    value.version === MEMORY_VERSION &&
+    isIso(value.updatedAt) &&
+    Array.isArray(value.items) && value.items.length <= MAX_REPOS_INDEX &&
+    value.items.every(validRepoIndexItem) &&
+    unique(value.items.map((item) => item.repoKey));
+}
+
 function validJob(value) {
   return isRecord(value) &&
     hasOnlyKeys(value, [
@@ -218,7 +242,7 @@ function validJob(value) {
 function validGeneratedBy(value) {
   return isRecord(value) &&
     hasOnlyKeys(value, ['mode', 'providerName', 'providerKind', 'traceId']) &&
-    (value.mode === 'rule' || value.mode === 'ai') &&
+    (value.mode === 'rule' || value.mode === 'ai' || value.mode === 'mcp') &&
     (value.providerName === null || isText(value.providerName, 160, 1)) &&
     (value.providerKind === null || value.providerKind === 'api' || value.providerKind === 'cli') &&
     (value.traceId === null || isText(value.traceId, 100, 1));
@@ -274,6 +298,11 @@ const FILES = Object.freeze({
     fallback: () => ({ version: MEMORY_VERSION, items: [] }),
     valid: validPartsCatalog,
   },
+  reposIndex: {
+    file: 'repos-index.json',
+    fallback: () => ({ version: MEMORY_VERSION, updatedAt: new Date(0).toISOString(), items: [] }),
+    valid: validReposIndex,
+  },
 });
 
 function memoryFilePath(userDataDir, accountId, kind) {
@@ -304,7 +333,38 @@ function readAccountMemory(userDataDir, accountId) {
     guardrails: readMemoryFile(userDataDir, accountId, 'guardrails'),
     jobs: readMemoryFile(userDataDir, accountId, 'jobs'),
     parts: readMemoryFile(userDataDir, accountId, 'parts'),
+    reposIndex: readMemoryFile(userDataDir, accountId, 'reposIndex'),
   };
+}
+
+function writeReposIndex(userDataDir, accountId, repos) {
+  const items = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(repos) ? repos : []) {
+    if (!isRecord(raw)) continue;
+    const id = raw.id;
+    const idOk = (Number.isSafeInteger(id) && id > 0) || (typeof id === 'string' && /^[1-9][0-9]*$/.test(id));
+    if (!idOk) continue;
+    const repoKey = `repo:${id}`;
+    if (seen.has(repoKey)) continue;
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (!name || name.length > 160) continue;
+    const item = {
+      repoKey,
+      id,
+      name,
+      language: typeof raw.language === 'string' ? raw.language.trim().slice(0, 60) : '',
+      isPrivate: raw.private === true,
+      description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 500) : '',
+    };
+    if (!validRepoIndexItem(item)) continue;
+    seen.add(repoKey);
+    items.push(item);
+    if (items.length >= MAX_REPOS_INDEX) break;
+  }
+  const envelope = { version: MEMORY_VERSION, updatedAt: new Date().toISOString(), items };
+  writeMemoryFile(userDataDir, accountId, 'reposIndex', envelope);
+  return envelope;
 }
 
 function publicWorkspaceSnapshot(memory) {
@@ -560,9 +620,20 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
     ...(existing?.adoptedInRepos ?? []),
     ...(Object.hasOwn(input, 'adoptedInRepos') ? input.adoptedInRepos : []),
   ];
+  const removeRepos = new Set();
+  if (Object.hasOwn(input, 'removeAdoptedRepos')) {
+    if (!Array.isArray(input.removeAdoptedRepos) || input.removeAdoptedRepos.length > 50) {
+      throw new Error('待移除的已采用仓库列表无效');
+    }
+    for (const repoKey of input.removeAdoptedRepos) {
+      if (typeof repoKey !== 'string' || !REPO_KEY_RE.test(repoKey)) throw new Error('待移除的已采用仓库 ID 无效');
+      removeRepos.add(repoKey);
+    }
+  }
   const adoptedInRepos = [];
   for (const repoKey of rawRepos) {
     if (typeof repoKey !== 'string' || !REPO_KEY_RE.test(repoKey)) throw new Error('已采用仓库 ID 无效');
+    if (removeRepos.has(repoKey)) continue;
     if (!adoptedInRepos.includes(repoKey)) adoptedInRepos.push(repoKey);
   }
   if (adoptedInRepos.length > 50) throw new Error('已采用仓库最多 50 个');
@@ -603,6 +674,7 @@ module.exports = {
   MAX_JOBS,
   MAX_BASELINE_FINGERPRINTS,
   MAX_PARTS,
+  MAX_REPOS_INDEX,
   PART_STANCES,
   FULL_NAME_RE,
   JOB_ORIGINS,
@@ -613,6 +685,7 @@ module.exports = {
   readMemoryFile,
   writeMemoryFile,
   readAccountMemory,
+  writeReposIndex,
   publicWorkspaceSnapshot,
   normalizePolicy,
   savePatrolPolicy,
@@ -634,6 +707,9 @@ module.exports = {
   validPartRef,
   validPartEntry,
   validPartsCatalog,
+  validRepoIndexItem,
+  validReposIndex,
+  validGeneratedBy,
   validJob,
   validJobs,
   normalizeJobDefaults,

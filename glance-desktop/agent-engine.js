@@ -800,7 +800,7 @@ class AgentEngine {
     }
   }
 
-  async testProvider(id) {
+  async testProvider(id, options = {}) {
     const cfg = this.readModelsConfig();
     const provider = cfg.providers.find((p) => p.id === id);
     if (!provider) {
@@ -830,7 +830,7 @@ class AgentEngine {
       stderrPreview: '',
     };
     try {
-      const reply = await this.callProvider(provider, systemPrompt, userPrompt, 32);
+      const reply = await this.callProvider(provider, systemPrompt, userPrompt, 32, options?.signal || null);
       const finishedAt = new Date().toISOString();
       const latencyMs = Date.now() - start;
       const redactedReply = redactSensitiveText(reply, 600);
@@ -1381,6 +1381,20 @@ class AgentEngine {
     if (!beta.allowOutboundReadOnlyMcp) throw new Error('当前发行版未启用对外只读 MCP');
     const snippet = this.getOutboundMcpSnippet();
     const start = Date.now();
+    const expectedTools = [
+      'workbench_get_diagnostics',
+      'workbench_list_ai_traces',
+      'workbench_get_ai_trace_detail',
+      'workbench_list_work_orders',
+      'workbench_get_guardrails_and_rules',
+      'workbench_list_parts_catalog',
+      'workbench_list_repos_meta',
+      'workbench_get_audit_log',
+      'workbench_search_parts',
+      'workbench_save_part_catalog_item',
+      'workbench_create_work_order',
+      'workbench_add_guardrail',
+    ];
     try {
       const out = await mcpClient.runMcpSession(
         {
@@ -1391,8 +1405,12 @@ class AgentEngine {
         async ({ sendRequest }) => {
           const toolsRes = await sendRequest('tools/list', {});
           const tools = Array.isArray(toolsRes?.tools) ? toolsRes.tools : [];
+          const toolNames = tools.map((tool) => tool && tool.name);
+          const toolSetOk = tools.length === 12
+            && expectedTools.every((name) => toolNames.includes(name));
           let diagnosticsOk = false;
           try {
+            // 自检阶段只调用只读诊断工具，绝不调用任何本地写工具。
             const diagRes = await sendRequest('tools/call', {
               name: 'workbench_get_diagnostics',
               arguments: {},
@@ -1403,13 +1421,17 @@ class AgentEngine {
             if (!diagRes?.isError && textPart) {
               const parsed = JSON.parse(textPart.text);
               diagnosticsOk = Boolean(parsed && parsed.version === 1 && parsed.account && parsed.models
-                && parsed.appRunning === true && parsed.snapshotStatus === 'ok');
+                && parsed.appRunning === true && parsed.snapshotStatus === 'ok'
+                && parsed.mcp && parsed.mcp.toolCount === 12
+                && parsed.mcp.readOnlyToolCount === 9
+                && parsed.mcp.localActionToolCount === 3);
             }
           } catch {
             diagnosticsOk = false;
           }
           return {
             toolCount: tools.length,
+            toolSetOk,
             tools: tools.map((tool) => ({
               name: tool.name,
               description: tool.description || '',
@@ -1420,12 +1442,12 @@ class AgentEngine {
         15000,
       );
       return {
-        ok: out.toolCount > 0 && out.diagnosticsOk,
+        ok: out.toolCount === 12 && out.toolSetOk && out.diagnosticsOk,
         latencyMs: Date.now() - start,
         toolCount: out.toolCount,
         tools: out.tools,
         diagnosticsOk: out.diagnosticsOk,
-        error: null,
+        error: out.toolCount === 12 && out.toolSetOk ? null : 'MCP 工具清单与预期 12 工具不一致',
       };
     } catch (err) {
       return {

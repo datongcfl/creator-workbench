@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPart } from './smoke-beta-fixture.mjs';
+import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
@@ -73,24 +73,39 @@ export async function runBetaSmoke(mainWindow, dir) {
       && config.textContent.includes('workbench-mcp.mjs')
       && config.textContent.includes('WORKBENCH_USER_DATA')
       && !config.textContent.includes('WORKBENCH_SESSION_TOKEN')
-      && tools.length === 8
+      && tools.length === 12
       && tools.includes('workbench_get_diagnostics')
       && tools.includes('workbench_get_ai_trace_detail')
-      && pane.textContent.includes('纯只读 · 8 工具'));
-  })()`, 'outbound read-only MCP config with 8 tools');
+      && tools.includes('workbench_search_parts')
+      && tools.includes('workbench_save_part_catalog_item')
+      && tools.includes('workbench_create_work_order')
+      && tools.includes('workbench_add_guardrail')
+      && pane.textContent.includes('9 只读 + 3 可选本地动作')
+      && pane.textContent.includes('纯只读 · 12 工具'));
+  })()`, 'outbound MCP config with 12 tools');
   assert.equal(await webContents.executeJavaScript(`(() => {
     const config = document.querySelector('[data-testid="outbound-mcp-config"]');
     return Boolean(config && (config.textContent.includes('WORKBENCH_SESSION_TOKEN') || /ghp_|github_pat_|Bearer[ ]/.test(config.textContent)));
   })()`), false, 'outbound MCP config must not contain bridge tokens or credentials');
-  await waitFor(activate('自检只读 MCP'), 'outbound read-only MCP self-check button');
+  await waitFor(`(() => {
+    const toggle = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    const panel = document.querySelector('[data-testid="mcp-local-actions-panel"]');
+    return Boolean(toggle && !toggle.checked && !toggle.disabled && panel
+      && panel.textContent.includes('当前模式：纯只读'));
+  })()`, 'outbound MCP local actions toggle defaults off in read-only mode');
+  await waitFor(activate('自检 MCP（12 工具）'), 'outbound MCP self-check button');
   await waitFor(`(() => {
     const result = document.querySelector('[data-testid="outbound-mcp-probe-result"]');
     return Boolean(result && result.textContent.includes('自检通过')
-      && result.textContent.includes('工具 8 个')
+      && result.textContent.includes('工具 12 个')
       && result.textContent.includes('诊断快照正常')
       && result.textContent.includes('workbench_get_diagnostics')
-      && result.textContent.includes('workbench_list_ai_traces'));
-  })()`, 'outbound read-only MCP self-check passes with 8 tools and diagnostics');
+      && result.textContent.includes('workbench_list_ai_traces')
+      && result.textContent.includes('workbench_search_parts')
+      && result.textContent.includes('workbench_save_part_catalog_item')
+      && result.textContent.includes('workbench_create_work_order')
+      && result.textContent.includes('workbench_add_guardrail'));
+  })()`, 'outbound MCP self-check passes with 12 tools and diagnostics');
   await waitForDisk(() => {
     const diagnostics = readJsonFile(diagnosticsFile);
     return diagnostics.version === 1
@@ -100,12 +115,41 @@ export async function runBetaSmoke(mainWindow, dir) {
       && diagnostics.policy?.allowOutboundReadOnlyMcp === true
       && diagnostics.policy?.allowMcp === false
       && diagnostics.policy?.allowGitHubWrites === false
+      && diagnostics.mcpLocalActionsEnabled === false
       && diagnostics.account?.stopped === false;
   }, 'M4 runtime diagnostics snapshot');
   const diagnosticsRaw = readFileSync(diagnosticsFile, 'utf8');
   assert.equal(diagnosticsRaw.includes('apiKeyEncrypted'), false, 'diagnostics must not contain encrypted key material');
   assert.equal(diagnosticsRaw.includes('WORKBENCH_SESSION_TOKEN'), false, 'diagnostics must not contain session token names');
-  assert.equal(existsSync(join(dir, '.bridge-session-token')), false, 'outbound read-only MCP must never write a bridge session token file');
+  assert.equal(existsSync(join(dir, '.bridge-session-token')), false, 'outbound MCP must never write a bridge session token file');
+  await waitFor(`(() => {
+    const toggle = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    if (!toggle || toggle.disabled || toggle.checked) return false;
+    toggle.click();
+    return true;
+  })()`, 'enable MCP local actions toggle');
+  await waitForDisk(() => readJsonFile(diagnosticsFile).mcpLocalActionsEnabled === true, 'mcpLocalActionsEnabled true on disk');
+  await waitFor(`(() => {
+    const toggle = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    const pane = document.querySelector('.wb-models-pane');
+    return Boolean(toggle?.checked && pane
+      && pane.textContent.includes('本地动作已授权 · 12 工具')
+      && pane.textContent.includes('当前模式：已授权受控本地动作（可一键撤销）')
+      && pane.textContent.includes('本地动作授权已开启'));
+  })()`, 'MCP local actions enabled UI');
+  await waitFor(`(() => {
+    const toggle = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    if (!toggle || toggle.disabled || !toggle.checked) return false;
+    toggle.click();
+    return true;
+  })()`, 'disable MCP local actions toggle');
+  await waitForDisk(() => readJsonFile(diagnosticsFile).mcpLocalActionsEnabled === false, 'mcpLocalActionsEnabled false on disk');
+  await waitFor(`(() => {
+    const pane = document.querySelector('.wb-models-pane');
+    return Boolean(pane && pane.textContent.includes('纯只读 · 12 工具')
+      && pane.textContent.includes('当前模式：纯只读')
+      && !pane.textContent.includes('本地动作授权已开启'));
+  })()`, 'MCP local actions disabled UI restored');
   await waitFor(`(() => {
     const pane = document.querySelector('.wb-models-pane');
     return Boolean(pane && pane.textContent.includes('ai-models.json.bak'));
@@ -438,7 +482,23 @@ export async function runBetaSmoke(mainWindow, dir) {
     button.click();
     return true;
   })()`, 'M3 rule-only parts search');
-  await waitFor(`document.body.textContent.includes(${JSON.stringify(syntheticPart.fullName)}) && document.body.textContent.includes('规则检索')`, 'M3 synthetic public part shown by rule search');
+  await waitFor(`document.body.textContent.includes(${JSON.stringify(syntheticPartName)}) && document.body.textContent.includes('规则检索')`, 'M3 synthetic public part shown by rule search');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    const foot = card?.querySelector('.wb-part-foot');
+    const meta = foot?.querySelector('.wb-part-meta');
+    const actions = foot?.querySelector('.wb-card-actions');
+    if (!foot || !meta || !actions) return false;
+    const metaStyle = getComputedStyle(meta);
+    const actionsStyle = getComputedStyle(actions);
+    return meta.textContent.includes('TypeScript')
+      && meta.textContent.includes('MIT License')
+      && metaStyle.whiteSpace === 'normal'
+      && metaStyle.overflow !== 'hidden'
+      && metaStyle.textOverflow !== 'ellipsis'
+      && meta.scrollWidth <= meta.clientWidth + 1
+      && actionsStyle.flexWrap === 'wrap';
+  })()`, 'M3.6 P-004 find card bottom meta wraps without truncation');
   assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes('AI 选型推荐结果') || document.body.textContent.includes('AI 选型已回退')`), false, 'M3 ordinary parts search must not invoke AI selection');
   const partButton = (fullName, label) => `(() => {
     const card = [...document.querySelectorAll('.wb-part-card')].find(el => el.textContent.includes(${JSON.stringify(fullName)}));
@@ -447,12 +507,12 @@ export async function runBetaSmoke(mainWindow, dir) {
     btn.click();
     return true;
   })()`;
-  await waitFor(partButton(syntheticPart.fullName, '记为御用'), 'M3 mark part preferred');
+  await waitFor(partButton(syntheticPartName, '记为御用'), 'M3 mark part preferred');
   await waitForDisk(() => {
     const catalog = readJsonFile(partsCatalogFile).items || [];
-    return catalog.some(item => item.fullName.toLowerCase() === syntheticPart.fullName.toLowerCase() && item.stance === 'preferred');
+    return catalog.some(item => item.fullName.toLowerCase() === syntheticPartName.toLowerCase() && item.stance === 'preferred');
   }, 'M3 preferred parts catalog');
-  await waitFor(partButton(syntheticPart.fullName, '生成接入工单'), 'M3 open part integration form');
+  await waitFor(partButton(syntheticPartName, '生成接入工单'), 'M3 open part integration form');
   await waitFor(`(() => {
     const select = document.querySelector('select[aria-label="接入工单目标仓库"]');
     return Boolean(select && select.value === 'repo:1010');
@@ -460,7 +520,7 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('确认生成接入工单'), 'M3 submit part integration job');
   await waitForDisk(() => {
     const jobs = readJsonFile(jobsFile).jobs || [];
-    const job = jobs.find(item => item.origin === 'parts' && item.partRef?.fullName === syntheticPart.fullName);
+    const job = jobs.find(item => item.origin === 'parts' && item.partRef?.fullName === syntheticPartName);
     return Boolean(job && job.repoKey === 'repo:1010' && job.status === 'ready');
   }, 'M3 parts job on disk');
   await waitFor(activate('巡检'), 'M3 switch to patrol jobs');
@@ -470,11 +530,11 @@ export async function runBetaSmoke(mainWindow, dir) {
     chip.click();
     return true;
   })()`, 'M3 filter parts jobs');
-  await waitFor(`document.body.textContent.includes(${JSON.stringify(syntheticPart.fullName)}) && document.body.textContent.includes('配件接入')`, 'M3 parts job shown in patrol list');
-  await waitFor(cardButton(syntheticPart.fullName, '标记完成'), 'M3 accept parts job');
+  await waitFor(`document.body.textContent.includes(${JSON.stringify(syntheticPartName)}) && document.body.textContent.includes('配件接入')`, 'M3 parts job shown in patrol list');
+  await waitFor(cardButton(syntheticPartName, '标记完成'), 'M3 accept parts job');
   await waitForDisk(() => {
     const catalog = readJsonFile(partsCatalogFile).items || [];
-    const entry = catalog.find(item => item.fullName.toLowerCase() === syntheticPart.fullName.toLowerCase());
+    const entry = catalog.find(item => item.fullName.toLowerCase() === syntheticPartName.toLowerCase());
     return Boolean(entry && entry.stance === 'preferred' && entry.adoptedInRepos.includes('repo:1010'));
   }, 'M3 accepted parts job updates adoptedInRepos');
   await waitFor(`document.body.textContent.includes('已标记完成，并已将该配件沉淀至个人配件库')`, 'M3 parts completion toast');
@@ -500,6 +560,228 @@ export async function runBetaSmoke(mainWindow, dir) {
     return jobs.some(job => job.origin === 'manual' && job.gateLevel === 'light' && job.title === 'M3 烟测开发工单' && job.repoKey === 'repo:1010');
   }, 'M3 manual work order on disk');
   await waitFor(`document.body.textContent.includes('M3 烟测开发工单') && document.body.textContent.includes('开发工单')`, 'M3 manual work order shown in list');
+
+  // M3.6 P-004/P-005/P-006/P-007: catalog tags, reject+avoid preserving note, history view, state retention.
+  await waitFor(activate('配件'), 'M3.6 return to parts while preserving query state');
+  await waitFor(`(() => {
+    const input = document.querySelector('[data-testid="parts-query-input"]');
+    return Boolean(input && input.value === 'dark markdown editor'
+      && document.body.textContent.includes(${JSON.stringify(syntheticPartName)}));
+  })()`, 'M3.6 parts query and result state preserved across tab switches');
+  await waitFor(`(() => {
+    const tab = document.querySelector('[data-testid="parts-tab-catalog"]');
+    if (!tab) return false;
+    tab.click();
+    return true;
+  })()`, 'M3.6 switch to catalog tab');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    const tags = card?.querySelector('.wb-part-tags');
+    if (!tags) return false;
+    const style = getComputedStyle(tags);
+    return tags.textContent.includes('暂无标签')
+      && style.overflow !== 'hidden'
+      && style.textOverflow !== 'ellipsis'
+      && tags.scrollWidth <= tags.clientWidth + 1;
+  })()`, 'M3.6 P-004 catalog no-tag label renders fully without clipping');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === '编辑');
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  })()`, 'M3.6 open catalog edit');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    if (!card) return false;
+    const noteInput = card.querySelector('input[placeholder="记录适用场景、坑点或接入注意事项..."]');
+    const tagInput = card.querySelector('input[placeholder="如：markdown, editor, 暗色主题"]');
+    if (!noteInput || !tagInput) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(noteInput, '手工备注：保留我');
+    noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    setter.call(tagInput, 'charts, markdown');
+    tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`, 'M3.6 fill catalog note and tags');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === '保存配件');
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  })()`, 'M3.6 save catalog edit');
+  await waitForDisk(() => {
+    const entry = (readJsonFile(partsCatalogFile).items || []).find(item => item.fullName.toLowerCase() === syntheticPartName.toLowerCase());
+    return Boolean(entry && entry.note === '手工备注：保留我'
+      && entry.tags.includes('charts') && entry.tags.includes('markdown'));
+  }, 'M3.6 catalog note and tags saved');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    const tags = card?.querySelector('.wb-part-tags');
+    const chips = [...(tags?.querySelectorAll('.wb-part-tag') || [])].map(el => el.textContent.trim());
+    if (!tags || chips.length !== 2 || !chips.includes('charts') || !chips.includes('markdown')) return false;
+    const style = getComputedStyle(tags);
+    return style.flexWrap === 'wrap' && style.overflow !== 'hidden' && tags.scrollWidth <= tags.clientWidth + 1;
+  })()`, 'M3.6 P-004 catalog tag chips render fully');
+
+  const submitPartJobForRepo = async (repoKey, label) => {
+    await waitFor(`(() => {
+      const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+      const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === '生成接入工单');
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    })()`, `${label} open form`);
+    await waitFor(`(() => {
+      const select = document.querySelector('select[aria-label="接入工单目标仓库"]');
+      if (!select) return false;
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(select, ${JSON.stringify(repoKey)});
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return select.value === ${JSON.stringify(repoKey)};
+    })()`, `${label} select target repo`);
+    await waitFor(activate('确认生成接入工单'), `${label} submit`);
+  };
+  const secondaryJobCardButton = (label) => `(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)})
+      && el.textContent.includes(${JSON.stringify(secondaryRepo)}));
+    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === ${JSON.stringify(label)});
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  })()`;
+
+  await submitPartJobForRepo('repo:1011', 'M3.6 secondary repo part job');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    return jobs.filter(job => job.origin === 'parts'
+      && job.partRef?.fullName === syntheticPartName
+      && job.repoKey === 'repo:1011'
+      && job.status === 'ready').length === 1;
+  }, 'M3.6 secondary repo parts job ready');
+  await waitFor(activate('巡检'), 'M3.6 switch to patrol for secondary repo job');
+  await waitFor(`(() => {
+    const chip = [...document.querySelectorAll('.wb-chip-row button')].find(el => el.textContent.trim() === '配件');
+    if (!chip) return false;
+    chip.click();
+    return true;
+  })()`, 'M3.6 filter parts jobs again');
+  await waitFor(secondaryJobCardButton('标记完成'), 'M3.6 accept secondary repo parts job');
+  await waitForDisk(() => {
+    const entry = (readJsonFile(partsCatalogFile).items || []).find(item => item.fullName.toLowerCase() === syntheticPartName.toLowerCase());
+    return Boolean(entry && entry.adoptedInRepos.includes('repo:1010') && entry.adoptedInRepos.includes('repo:1011'));
+  }, 'M3.6 adoptedInRepos includes both repos before rejection');
+
+  await waitFor(activate('配件'), 'M3.6 return to parts for reject target job');
+  await waitFor(`(() => {
+    const tab = document.querySelector('[data-testid="parts-tab-catalog"]');
+    if (!tab) return false;
+    tab.click();
+    return true;
+  })()`, 'M3.6 catalog tab before third job');
+  await submitPartJobForRepo('repo:1011', 'M3.6 reject target part job');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    return jobs.filter(job => job.origin === 'parts'
+      && job.partRef?.fullName === syntheticPartName
+      && job.repoKey === 'repo:1011'
+      && job.status === 'ready').length === 1;
+  }, 'M3.6 reject target parts job ready');
+  await waitFor(activate('巡检'), 'M3.6 switch to patrol for reject');
+  await waitFor(`(() => {
+    const chip = [...document.querySelectorAll('.wb-chip-row button')].find(el => el.textContent.trim() === '配件');
+    if (!chip) return false;
+    chip.click();
+    return true;
+  })()`, 'M3.6 filter parts jobs before reject');
+  await waitFor(secondaryJobCardButton('打回 / 记红线'), 'M3.6 open reject form for parts job');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)})
+      && el.textContent.includes(${JSON.stringify(secondaryRepo)}));
+    const input = card?.querySelector('[data-testid="patrol-reject-note"]');
+    const avoid = card?.querySelector('[data-testid="patrol-reject-avoid"]');
+    if (!input || !avoid) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'SSR 渲染会崩溃');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    if (!avoid.checked) avoid.click();
+    return true;
+  })()`, 'M3.6 fill reject reason and mark avoid');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-patrol-card')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)})
+      && el.textContent.includes(${JSON.stringify(secondaryRepo)}));
+    const input = card?.querySelector('[data-testid="patrol-reject-note"]');
+    const avoid = card?.querySelector('[data-testid="patrol-reject-avoid"]');
+    return Boolean(input?.value === 'SSR 渲染会崩溃' && avoid?.checked);
+  })()`, 'M3.6 reject avoid form state');
+  await waitFor(secondaryJobCardButton('确认打回'), 'M3.6 submit reject with mark avoid');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    const job = jobs.find(item => item.origin === 'parts'
+      && item.partRef?.fullName === syntheticPartName
+      && item.repoKey === 'repo:1011'
+      && item.status === 'rejected');
+    const entry = (readJsonFile(partsCatalogFile).items || []).find(item => item.fullName.toLowerCase() === syntheticPartName.toLowerCase());
+    return Boolean(job && job.feedback?.note === 'SSR 渲染会崩溃'
+      && entry && entry.stance === 'avoid'
+      && entry.note.startsWith('手工备注：保留我\n[打回淘汰 ')
+      && entry.note.endsWith('] SSR 渲染会崩溃')
+      && entry.adoptedInRepos.length === 1
+      && entry.adoptedInRepos[0] === 'repo:1010');
+  }, 'M3.6 P-005/P-006 reject+avoid keeps note and removes only current repo adoption');
+
+  await waitFor(`(() => {
+    const tab = document.querySelector('[data-testid="patrol-jobs-history-tab"]');
+    if (!tab) return false;
+    tab.click();
+    return true;
+  })()`, 'M3.6 open history jobs tab');
+  await waitFor(`(() => {
+    const chip = [...document.querySelectorAll('.wb-chip-row button')].find(el => el.textContent.trim() === '全部');
+    if (!chip) return false;
+    chip.click();
+    return true;
+  })()`, 'M3.6 show all origins in history');
+  await waitFor(`(() => {
+    const cards = [...document.querySelectorAll('[data-testid="patrol-history-job-card"]')];
+    if (cards.length === 0) return false;
+    const rejected = cards.find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}) && el.textContent.includes('已打回'));
+    const accepted = cards.find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}) && el.textContent.includes('已完成'));
+    const feedback = rejected?.querySelector('[data-testid="patrol-job-feedback-note"]');
+    const noTerminalActions = cards.every(card => {
+      const labels = [...card.querySelectorAll('button')].map(el => el.textContent.trim());
+      return !labels.includes('标记完成')
+        && !labels.includes('打回 / 记红线')
+        && !labels.includes('暂缓 7 天')
+        && !labels.includes('忽略此类');
+    });
+    return Boolean(rejected && accepted && feedback
+      && feedback.textContent.includes('SSR 渲染会崩溃')
+      && noTerminalActions
+      && cards.some(el => el.textContent.includes('已忽略/暂缓')));
+  })()`, 'M3.6 P-007 history shows accepted, rejected, dismissed with feedback note and read-only actions');
+  await waitFor(`(() => {
+    const tab = document.querySelector('[data-testid="patrol-jobs-active-tab"]');
+    if (!tab) return false;
+    tab.click();
+    return true;
+  })()`, 'M3.6 return to active jobs tab');
+
+  await waitFor(activate('配件'), 'M3.6 inspect catalog avoid semantics');
+  await waitFor(`(() => {
+    const tab = document.querySelector('[data-testid="parts-tab-catalog"]');
+    if (!tab) return false;
+    tab.click();
+    return true;
+  })()`, 'M3.6 catalog tab for avoid wording');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
+    return Boolean(card
+      && card.textContent.includes('已标淘汰')
+      && card.textContent.includes('曾采用仓库（当前已标淘汰）：' + ${JSON.stringify(alphaRepo)})
+      && !card.textContent.includes('已采用仓库：' + ${JSON.stringify(alphaRepo)}));
+  })()`, 'M3.6 catalog avoid entry explains previous adoption without conflict');
 
   await waitFor(activate('仓库'), 'return to repository cards before access checks');
   await waitFor(activate('接入'), 'legacy recovery entry');
@@ -576,5 +858,5 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(readFileSync(legacyNoteFile(dir), 'utf8'), legacyNoteContents);
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);
-  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3 parts catalog, AI-free rule search, part job feedback and manual work order verified; M4 policy text, read-only MCP self-check with 8 tools, AiEngineBar, expanded job brief and runtime diagnostics stop clearing verified');
+  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3.6 parts catalog state retention, P-004 bottom/tag layout, P-005/P-006 reject+avoid note preservation and adoption cleanup, P-007 history view with feedback notes, MCP local-actions toggle and 12-tool self-check verified; M4 policy text, AiEngineBar, expanded job brief and runtime diagnostics stop clearing verified');
 }

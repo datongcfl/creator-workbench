@@ -65,10 +65,13 @@ test('malformed upstream parts data must not be converted to a genuine empty col
   const { createBridge } = await import('../../../glance-github/github-bridge.mjs');
   let calls = 0;
   const bridge = createBridge({ initialOwner: 'sample', runGhJson: async (args) => {
-    if (args[0] !== 'search') return [];
-    return ++calls === 1 ? null : [];
+    if (!String(args[1] || '').startsWith('search/repositories?')) return [];
+    return ++calls === 1 ? null : { items: [] };
   } });
   await assert.rejects(bridge.searchParts({ query: 'markdown' }), /配件列表格式错误/);
-  const genuinelyEmpty = createBridge({ initialOwner: 'sample', runGhJson: async () => [] });
+  const genuinelyEmpty = createBridge({ initialOwner: 'sample', runGhJson: async (args) => {
+    if (String(args[1] || '').startsWith('search/repositories?')) return { items: [] };
+    return [];
+  } });
   assert.deepEqual((await genuinelyEmpty.searchParts({ query: 'markdown' })).items, []);
 });

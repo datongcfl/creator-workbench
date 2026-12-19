@@ -27,8 +27,12 @@ const OUTBOUND_MCP_TOOLS: Array<{ name: string; desc: string }> = [
   { name: 'workbench_list_work_orders', desc: '读取统一维护 / 配件 / 手工工单列表' },
   { name: 'workbench_get_guardrails_and_rules', desc: '读取维护红线与降噪规则' },
   { name: 'workbench_list_parts_catalog', desc: '读取个人配件库条目' },
-  { name: 'workbench_list_repos_meta', desc: '读取仓库备注与元数据（不含登录令牌）' },
+  { name: 'workbench_list_repos_meta', desc: '读取仓库索引、备注与维护契约（不含登录令牌）' },
   { name: 'workbench_get_audit_log', desc: '读取当前账号的本地审计日志' },
+  { name: 'workbench_search_parts', desc: '只读检索公开开源配件，并标注个人配件库与本地依赖命中（无需开启本地动作）' },
+  { name: 'workbench_save_part_catalog_item', desc: '受控本地动作：新增/更新个人配件库条目，默认保留并追加原备注（禁止删除）' },
+  { name: 'workbench_create_work_order', desc: '受控本地动作：新建 ready 状态 L0 提案工单（禁止自批终态）' },
+  { name: 'workbench_add_guardrail', desc: '受控本地动作：新增维护红线（禁止删除或停用已有红线）' },
 ];
 
 interface ModelSettingsPaneProps {
@@ -75,6 +79,8 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   const [outboundError, setOutboundError] = useState<string | null>(null);
   const [mcpProbe, setMcpProbe] = useState<McpProbeResult | null>(null);
   const [mcpProbing, setMcpProbing] = useState(false);
+  const [mcpSaving, setMcpSaving] = useState(false);
+  const mcpLocalActionsEnabled = config?.mcpLocalActionsEnabled === true;
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
 
@@ -315,6 +321,25 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       onNotify('已复制对外只读 MCP 配置');
     } catch (err) {
       onNotify(friendlyModelError(err, '复制 MCP 配置失败'), 'error');
+    }
+  };
+
+  const handleToggleMcpLocalActions = async () => {
+    const nextValue = !mcpLocalActionsEnabled;
+    setMcpSaving(true);
+    try {
+      const next = await window.workbenchAPI.updateAgentSettings({ mcpLocalActionsEnabled: nextValue });
+      if (!mountedRef.current) return;
+      onConfigChange(next);
+      setMcpProbe(null);
+      onNotify(nextValue
+        ? '已开启 MCP 受控本地动作：仅允许写入个人配件库、创建待审 L0 工单与新增维护红线'
+        : '已关闭 MCP 受控本地动作，当前恢复纯只读模式');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      onNotify(friendlyModelError(err, 'MCP 本地动作授权保存失败'), 'error');
+    } finally {
+      if (mountedRef.current) setMcpSaving(false);
     }
   };
 
@@ -688,11 +713,37 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
           <Card padding={3} variant="default">
             <div className="wb-repo-card-inner" style={{ gap: 8 }}>
               <div className="wb-repo-head">
-                <span className="wb-panel-label">对外只读 MCP（供外部 Agent 排查流转与读取记忆）</span>
-                <Badge label="纯只读 · 8 工具" variant="success" />
+                <span className="wb-panel-label">对外诊断与受控本地协作 MCP（9 只读 + 3 可选本地动作）</span>
+                <Badge
+                  label={mcpLocalActionsEnabled ? '本地动作已授权 · 12 工具' : '纯只读 · 12 工具'}
+                  variant={mcpLocalActionsEnabled ? 'warning' : 'success'}
+                />
               </div>
               <div className="wb-repo-desc">
-                外部 Agent（如 Codex CLI / Claude Code / Cursor）可经标准 MCP stdio 接入，直接读取脱敏诊断快照、AI 调用记录、统一工单、红线与个人配件库；不写磁盘、不调用 GitHub 写入、不需要桥接 Token。
+                外部 Agent（如 Codex CLI / Claude Code / Cursor）可经标准 MCP stdio 接入，读取脱敏诊断快照、AI 调用记录、统一工单、红线与个人配件库；不调用 GitHub 写入、不需要桥接 Token。默认纯只读，本地动作需在此处显式授权。
+              </div>
+              <div className="wb-repo-card-inner" style={{ gap: 6 }} data-testid="mcp-local-actions-panel">
+                <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    data-testid="mcp-local-actions-toggle"
+                    checked={mcpLocalActionsEnabled}
+                    disabled={mcpSaving}
+                    onChange={() => { void handleToggleMcpLocalActions(); }}
+                  />
+                  允许外部 MCP 执行受控本地动作（默认关闭）
+                </label>
+                <div className="wb-meta" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                  当前模式：{mcpLocalActionsEnabled ? '已授权受控本地动作（可一键撤销）' : '纯只读'}
+                </div>
+                {mcpLocalActionsEnabled && (
+                  <Banner
+                    status="warning"
+                    title="本地动作授权已开启"
+                    description="已授权外部 MCP 写入本机个人配件库、创建待审 L0 工单草稿与新增维护红线；远端 GitHub 写入、删除记录、终态审批与修改项目源码仍永久禁止。"
+                    collapsible={false}
+                  />
+                )}
               </div>
               {outboundError && (
                 <Banner status="error" title="对外只读 MCP 配置读取失败" description={outboundError} collapsible={false} />
@@ -731,7 +782,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                   onClick={() => { void handleCopyMcpConfig(); }}
                 />
                 <Button
-                  label="自检只读 MCP"
+                  label="自检 MCP（12 工具）"
                   variant="primary"
                   size="sm"
                   icon={<ShieldCheck size={13} />}
@@ -752,7 +803,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                   </div>
                   {mcpProbe.ok ? (
                     <div className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
-                      已通过真实 stdio 子进程完成 initialize + tools/list + workbench_get_diagnostics，且未传入任何桥接 Token。
+                      已通过真实 stdio 子进程完成 initialize + tools/list + workbench_get_diagnostics（不调用任何写工具），且未传入任何桥接 Token。
                       {mcpProbe.tools.length > 0 ? ` 工具：${mcpProbe.tools.map((tool) => tool.name).join('、')}` : ''}
                     </div>
                   ) : (

@@ -530,7 +530,7 @@ test('MCP self-check reports failure when diagnostics snapshot is missing and st
   const dir = scratch(t);
   const engine = new AgentEngine(dir);
   const result = await engine.probeWorkbenchMcp();
-  assert.equal(result.toolCount, 8);
+  assert.equal(result.toolCount, 12);
   assert.equal(result.diagnosticsOk, false);
   assert.equal(result.ok, false);
   const mcpClientText = fs.readFileSync(path.join(process.cwd(), 'mcp-client.js'), 'utf8');

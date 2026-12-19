@@ -88,6 +88,7 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
 }) => {
   const [localConfig, setLocalConfig] = useState<ModelConfigPublic | null>(config ?? null);
   const [switching, setSwitching] = useState(false);
+  const [cancellingRun, setCancellingRun] = useState(false);
   const [localActiveRun, setLocalActiveRun] = useState<AiActiveRun | null>(null);
   const [localLatestTrace, setLocalLatestTrace] = useState<AiTraceSummary | null>(null);
   const activeRun = aiActivity !== undefined ? aiActivity.activeRun : localActiveRun;
@@ -238,6 +239,28 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     ? Math.max(0, Math.floor((nowTs - Date.parse(activeRun.startedAt)) / 1000))
     : 0;
 
+  const handleCancelRun = async () => {
+    if (!activeRun || cancellingRun) return;
+    if (typeof window.workbenchAPI?.cancelAiRun !== 'function') {
+      onNotify?.('当前会话不支持取消 AI 任务', 'error');
+      return;
+    }
+    setCancellingRun(true);
+    try {
+      const res = await window.workbenchAPI.cancelAiRun(activeRun.id);
+      if (!mountedRef.current) return;
+      if (res?.cancelled) {
+        onNotify?.('已请求取消当前 AI 任务，正在终止底层请求…');
+      } else {
+        onNotify?.('当前 AI 任务已结束，无需取消');
+      }
+    } catch (err) {
+      if (mountedRef.current) onNotify?.(friendlyError(err, '取消 AI 任务失败'), 'error');
+    } finally {
+      if (mountedRef.current) setCancellingRun(false);
+    }
+  };
+
   const closeDrawer = () => {
     setDrawerOpen(false);
     setDetail(null);
@@ -319,9 +342,18 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
       {activeRun && (
         <div className="wb-ai-activity-banner" data-testid="ai-activity-banner" role="status">
           <span className="wb-ai-activity-dot" aria-hidden="true" />
-          <span>
+          <span className="wb-ai-activity-text">
             AI 执行中：{runEngineLabel(activeRun)} · {activeRun.stepLabel || activeRun.taskLabel} · 已耗时 {elapsedSeconds}s
           </span>
+          <Button
+            label="取消"
+            variant="ghost"
+            size="sm"
+            icon={<X size={13} />}
+            data-testid="ai-cancel-run-btn"
+            isLoading={cancellingRun}
+            onClick={() => { void handleCancelRun(); }}
+          />
         </div>
       )}
 

@@ -71,6 +71,7 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   testModelProvider: (id) => ipcRenderer.invoke('workbench:test-model-provider', id),
   detectLocalClis: () => ipcRenderer.invoke('workbench:detect-local-clis'),
   updateAgentSettings: (patch) => ipcRenderer.invoke('workbench:update-agent-settings', patch),
+  cancelAiRun: (runId) => ipcRenderer.invoke('workbench:cancel-ai-run', runId),
   getPatrolWorkspace: () => ipcRenderer.invoke('workbench:get-patrol-workspace'),
   savePatrolPolicy: (repoKey, patch) => ipcRenderer.invoke('workbench:save-patrol-policy', repoKey, patch),
   savePatrolRule: (ruleInput) => ipcRenderer.invoke('workbench:save-patrol-rule', ruleInput),

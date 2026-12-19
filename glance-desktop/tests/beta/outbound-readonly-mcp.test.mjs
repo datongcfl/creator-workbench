@@ -21,6 +21,8 @@ const {
 const FIXED_NOW = '2026-12-19T00:00:00.000Z';
 const BOUND_ACCOUNT_ERROR = '当前工作台未绑定有效账号或已因切号停服，已拒绝读取账号数据';
 const EXPECTED_TOOLS = [
+  'workbench_add_guardrail',
+  'workbench_create_work_order',
   'workbench_get_ai_trace_detail',
   'workbench_get_audit_log',
   'workbench_get_diagnostics',
@@ -29,6 +31,8 @@ const EXPECTED_TOOLS = [
   'workbench_list_parts_catalog',
   'workbench_list_repos_meta',
   'workbench_list_work_orders',
+  'workbench_save_part_catalog_item',
+  'workbench_search_parts',
 ];
 
 const SECRET_VALUES = [
@@ -177,7 +181,7 @@ function assertNoSecrets(text, label) {
   }
 }
 
-test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account memory offline and rejects stopped accounts', async (t) => {
+test('real stdio workbench MCP exposes exactly 12 tools (9 read-only + 3 gated local actions), reads account memory offline and rejects stopped accounts', async (t) => {
   const dir = scratch(t);
 
   // Seed account 101 memory in the same on-disk format the workbench uses.
@@ -340,7 +344,7 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     const list = await client.request('tools/list', {});
     assert.equal(list.error, undefined);
     const tools = list.result.tools;
-    assert.equal(tools.length, 8);
+    assert.equal(tools.length, 12);
     assert.deepEqual(tools.map((tool) => tool.name).sort(), EXPECTED_TOOLS);
     for (const tool of tools) {
       assert.equal(typeof tool.description, 'string');
@@ -365,7 +369,10 @@ test('real stdio workbench MCP exposes exactly 8 read-only tools, reads account 
     assert.equal(diagnostics.data.mcp.serverName, 'creator-workbench-mcp');
     assert.equal(diagnostics.data.mcp.serverVersion, '1.2.5-beta.3');
     assert.equal(diagnostics.data.mcp.readOnly, true);
-    assert.equal(diagnostics.data.mcp.toolCount, 8);
+    assert.equal(diagnostics.data.mcp.toolCount, 12);
+    assert.equal(diagnostics.data.mcp.readOnlyToolCount, 9);
+    assert.equal(diagnostics.data.mcp.localActionToolCount, 3);
+    assert.equal(diagnostics.data.mcpLocalActionsEnabled, false);
     assert.equal(diagnostics.data.snapshotStatus, 'ok');
     assert.equal(diagnostics.data.snapshotNotice, null);
 
@@ -533,7 +540,7 @@ test('MCP diagnostics distinguishes a missing snapshot and a corrupt snapshot in
     assert.equal(diagnostics.data.appRunning, false);
     assert.equal(diagnostics.data.snapshotStatus, 'missing');
     assert.match(diagnostics.data.snapshotNotice, /尚未生成/);
-    assert.equal(diagnostics.data.mcp.toolCount, 8);
+    assert.equal(diagnostics.data.mcp.toolCount, 12);
     const trace = await missingClient.request('tools/call', { name: 'workbench_list_ai_traces', arguments: {} });
     assert.equal(trace.error?.message, BOUND_ACCOUNT_ERROR);
   } finally {
@@ -556,9 +563,228 @@ test('MCP diagnostics distinguishes a missing snapshot and a corrupt snapshot in
     assert.equal(diagnostics.data.snapshotStatus, 'corrupt');
     assert.match(diagnostics.data.snapshotNotice, /损坏/);
     assert.equal(diagnostics.data.snapshotNotice.includes('切号'), false);
-    assert.equal(diagnostics.data.mcp.toolCount, 8);
+    assert.equal(diagnostics.data.mcp.toolCount, 12);
   } finally {
     const exit = await corruptClient.close();
+    assert.equal(exit.code, 0);
+  }
+});
+
+test('M3.6 gated local actions stay read-only by default and allow only append catalog, ready work orders and new guardrails when enabled', async (t) => {
+  const dir = scratch(t);
+  const LOCAL_DISABLED = 'MCP 本地动作授权未开启：请在桌面端「接入 → 边界与数据」开启后重试';
+
+  memory.savePartCatalogItem(dir, 101, {
+    fullName: 'owner/kit',
+    url: 'https://github.com/owner/kit',
+    description: 'kit',
+    language: 'TypeScript',
+    licenseName: 'MIT License',
+    safeLicense: true,
+    stance: 'preferred',
+    tags: ['charts'],
+    note: '用户手工备注：必须保留',
+    adoptedInRepos: ['repo:1010'],
+  });
+  memory.writeReposIndex(dir, 101, [
+    { id: 1010, name: 'alpha', language: 'TypeScript', private: false, description: 'alpha repo' },
+    { id: 1011, name: 'beta', language: 'JavaScript', private: false, description: 'beta repo' },
+  ]);
+  saveAccountRepoMeta(dir, '101', 'repo:1010', { status: 'active' });
+  saveAccountRepoMeta(dir, '101', 'repo:1011', { status: 'archived' });
+  memory.saveRepoGuardrail(dir, 101, 'repo:1010', { rule: '原有红线：禁止破坏公共 API', source: 'manual' });
+
+  const baseDiagnostics = {
+    ...emptyRuntimeDiagnostics('1.2.5-beta.3'),
+    appVersion: '1.2.5-beta.3',
+    appRunning: true,
+    policy: emptyPolicy(),
+    account: { bound: true, accountId: '101', owner: 'octocat', stopped: false },
+    mcpLocalActionsEnabled: false,
+  };
+  writeRuntimeDiagnostics(dir, baseDiagnostics);
+
+  const client = startMcpClient(dir);
+  try {
+    const init = await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'outbound-mcp-local-actions-test', version: '1.0.0' },
+    });
+    assert.equal(init.error, undefined);
+    const list = await client.request('tools/list', {});
+    assert.equal(list.result.tools.length, 12);
+
+    const writeCalls = [
+      ['workbench_save_part_catalog_item', { fullName: 'owner/new-kit', url: 'https://github.com/owner/new-kit', stance: 'watch' }],
+      ['workbench_create_work_order', { repoKey: 'repo:1010', origin: 'manual', category: 'feature', priority: 'P1', title: 'MCP 工单' }],
+      ['workbench_add_guardrail', { scope: 'global', rule: 'MCP 红线' }],
+    ];
+    for (const [name, args] of writeCalls) {
+      const message = await client.request('tools/call', { name, arguments: args });
+      assert.equal(message.result, undefined, `${name} must be rejected while disabled`);
+      assert.equal(message.error?.message, LOCAL_DISABLED, name);
+    }
+    const logPath = path.join(dir, 'workbench-memory-accounts', '101', 'mcp-actions.jsonl');
+    assert.equal(fs.existsSync(logPath), false, 'disabled attempts must not write action audit entries');
+
+    // Enable at runtime without restarting the MCP process.
+    writeRuntimeDiagnostics(dir, { ...baseDiagnostics, mcpLocalActionsEnabled: true });
+    const enabledDiag = await callTool(client, 'workbench_get_diagnostics');
+    assert.equal(enabledDiag.error, undefined);
+    assert.equal(enabledDiag.data.mcpLocalActionsEnabled, true);
+    assert.equal(enabledDiag.data.mcp.readOnly, false);
+    assert.equal(enabledDiag.data.mcp.toolCount, 12);
+
+    const savedExisting = await callTool(client, 'workbench_save_part_catalog_item', {
+      fullName: 'owner/kit',
+      url: 'https://github.com/owner/kit',
+      stance: 'watch',
+      note: '外部 Agent 新增备注',
+      caller: 'MCP Agent A',
+    });
+    assert.equal(savedExisting.error, undefined);
+    assert.equal(savedExisting.data.saved, true);
+    assert.equal(savedExisting.data.item.note, '用户手工备注：必须保留\n外部 Agent 新增备注');
+    assert.equal(savedExisting.data.item.stance, 'watch');
+    assert.deepEqual(savedExisting.data.item.adoptedInRepos, ['repo:1010']);
+
+    const savedNew = await callTool(client, 'workbench_save_part_catalog_item', {
+      fullName: 'owner/new-kit',
+      url: 'https://github.com/owner/new-kit',
+      stance: 'watch',
+      tags: ['charts'],
+      note: '新增条目',
+      caller: 'MCP Agent A',
+    });
+    assert.equal(savedNew.error, undefined);
+    assert.equal(savedNew.data.saved, true);
+    assert.equal(savedNew.data.item.fullName, 'owner/new-kit');
+
+    const deleteAttempt = await callTool(client, 'workbench_save_part_catalog_item', { deleteFullName: 'owner/kit' });
+    assert.equal(deleteAttempt.error?.message, 'MCP 本地动作禁止删除配件库条目');
+    const catalogAfterDelete = await callTool(client, 'workbench_list_parts_catalog', {});
+    assert.equal(catalogAfterDelete.data.totalCount, 2);
+
+    const partsOrder = await callTool(client, 'workbench_create_work_order', {
+      repoKey: 'repo:1010',
+      origin: 'parts',
+      part: { fullName: 'owner/new-kit', url: 'https://github.com/owner/new-kit', licenseName: 'MIT License', stance: 'watch' },
+      goal: '接入图表',
+      caller: 'MCP Agent A',
+    });
+    assert.equal(partsOrder.error, undefined);
+    assert.equal(partsOrder.data.created, true);
+    assert.equal(partsOrder.data.job.status, 'ready');
+    assert.equal(partsOrder.data.job.origin, 'parts');
+    assert.deepEqual(partsOrder.data.job.generatedBy, {
+      mode: 'mcp', providerName: 'MCP Agent A', providerKind: null, traceId: null,
+    });
+    assert.equal(partsOrder.data.job.partRef.fullName, 'owner/new-kit');
+    assert.equal(typeof partsOrder.data.job.brief.handoffPrompt, 'string');
+    assert.ok(partsOrder.data.job.brief.handoffPrompt.length > 0);
+
+    const manualOrder = await callTool(client, 'workbench_create_work_order', {
+      repoKey: 'repo:1010',
+      origin: 'manual',
+      category: 'feature',
+      priority: 'P1',
+      title: 'MCP 手工工单',
+      rationale: '背景',
+      proposedSteps: ['步骤一'],
+      caller: 'MCP Agent B',
+    });
+    assert.equal(manualOrder.error, undefined);
+    assert.equal(manualOrder.data.created, true);
+    assert.equal(manualOrder.data.job.status, 'ready');
+    assert.equal(manualOrder.data.job.generatedBy.mode, 'mcp');
+    assert.equal(manualOrder.data.job.generatedBy.providerName, 'MCP Agent B');
+    assert.ok(manualOrder.data.job.brief.handoffPrompt.length > 0);
+
+    const badStatus = await callTool(client, 'workbench_create_work_order', {
+      repoKey: 'repo:1010', origin: 'manual', category: 'feature', priority: 'P1', title: 'x', status: 'accepted',
+    });
+    assert.match(badStatus.error?.message || '', /不支持的字段/);
+    const unknownRepo = await callTool(client, 'workbench_create_work_order', {
+      repoKey: 'repo:9999', origin: 'manual', category: 'feature', priority: 'P1', title: 'x',
+    });
+    assert.match(unknownRepo.error?.message || '', /未知仓库/);
+    const archivedRepo = await callTool(client, 'workbench_create_work_order', {
+      repoKey: 'repo:1011', origin: 'manual', category: 'feature', priority: 'P1', title: 'x',
+    });
+    assert.match(archivedRepo.error?.message || '', /已归档仓库/);
+
+    const orders = await callTool(client, 'workbench_list_work_orders', {});
+    assert.equal(orders.data.totalCount, 2);
+    assert.ok(orders.data.items.every((job) => job.status === 'ready'));
+    assert.ok(orders.data.items.every((job) => job.generatedBy.mode === 'mcp'));
+
+    const added = await callTool(client, 'workbench_add_guardrail', {
+      scope: 'repo:1010', rule: 'MCP 新增红线：禁止引入 GPL 依赖', caller: 'MCP Agent A',
+    });
+    assert.equal(added.error, undefined);
+    assert.equal(added.data.added, true);
+    assert.equal(added.data.entry.source, 'mcp');
+    assert.equal(added.data.entry.active, true);
+    const addedGlobal = await callTool(client, 'workbench_add_guardrail', {
+      scope: 'global', rule: 'MCP 全局红线：不得执行远端写入',
+    });
+    assert.equal(addedGlobal.error, undefined);
+    assert.equal(addedGlobal.data.added, true);
+    assert.equal(addedGlobal.data.entry.source, 'mcp');
+
+    const guard = await callTool(client, 'workbench_get_guardrails_and_rules', {});
+    const repoRules = guard.data.guardrails.byRepo['repo:1010'];
+    assert.ok(repoRules.some((entry) => entry.rule === '原有红线：禁止破坏公共 API' && entry.source === 'manual' && entry.active));
+    assert.ok(repoRules.some((entry) => entry.rule === 'MCP 新增红线：禁止引入 GPL 依赖' && entry.source === 'mcp'));
+    assert.ok(guard.data.guardrails.global.some((entry) => entry.rule === 'MCP 全局红线：不得执行远端写入' && entry.source === 'mcp'));
+
+    const badGuardDisable = await callTool(client, 'workbench_add_guardrail', { scope: 'repo:1010', rule: 'x', active: false });
+    assert.match(badGuardDisable.error?.message || '', /仅允许新增/);
+    const badGuardScope = await callTool(client, 'workbench_add_guardrail', { scope: 'repo:9999', rule: 'x' });
+    assert.match(badGuardScope.error?.message || '', /未知仓库/);
+
+    const logLines = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.ok(logLines.some((entry) => entry.tool === 'workbench_save_part_catalog_item' && entry.ok === true && entry.target === 'owner/new-kit' && entry.caller === 'MCP Agent A'));
+    assert.ok(logLines.some((entry) => entry.tool === 'workbench_create_work_order' && entry.ok === true && entry.repoKey === 'repo:1010' && entry.caller === 'MCP Agent A'));
+    assert.ok(logLines.some((entry) => entry.tool === 'workbench_add_guardrail' && entry.ok === true && entry.target === 'MCP 新增红线：禁止引入 GPL 依赖'));
+    assert.ok(logLines.some((entry) => entry.tool === 'workbench_save_part_catalog_item' && entry.ok === false && /禁止删除/.test(entry.error || '')));
+    assert.ok(logLines.some((entry) => entry.tool === 'workbench_create_work_order' && entry.ok === false && /未知仓库/.test(entry.error || '')));
+    for (const entry of logLines) {
+      assert.equal(typeof entry.id, 'string');
+      assert.equal(typeof entry.at, 'string');
+      assert.equal(Object.hasOwn(entry, 'repoKey'), true);
+      assert.equal(Object.hasOwn(entry, 'error'), true);
+    }
+
+    const stored = memory.readAccountMemory(dir, 101);
+    assert.equal(stored.parts.items.length, 2);
+    assert.equal(stored.jobs.jobs.length, 2);
+    assert.equal(fs.existsSync(path.join(dir, '.bridge-session-token')), false);
+    const countBeforeStop = logLines.length;
+
+    // Account switch stop rejects every account-scoped read and local action.
+    writeRuntimeDiagnostics(dir, {
+      ...baseDiagnostics,
+      mcpLocalActionsEnabled: true,
+      account: { bound: true, accountId: '101', owner: 'octocat', stopped: true },
+    });
+    const stoppedCalls = [
+      ['workbench_save_part_catalog_item', { fullName: 'owner/kit', url: 'https://github.com/owner/kit', stance: 'watch', note: '停服后' }],
+      ['workbench_create_work_order', { repoKey: 'repo:1010', origin: 'manual', category: 'feature', priority: 'P1', title: '停服后' }],
+      ['workbench_add_guardrail', { scope: 'global', rule: '停服后' }],
+      ['workbench_list_parts_catalog', {}],
+    ];
+    for (const [name, args] of stoppedCalls) {
+      const message = await client.request('tools/call', { name, arguments: args });
+      assert.equal(message.result, undefined, `${name} must be rejected after account stop`);
+      assert.equal(message.error?.message, BOUND_ACCOUNT_ERROR, name);
+    }
+    const linesAfterStop = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/);
+    assert.equal(linesAfterStop.length, countBeforeStop, 'stopped account actions must not append audit entries');
+    assert.deepEqual(client.unexpected, []);
+  } finally {
+    const exit = await client.close();
     assert.equal(exit.code, 0);
   }
 });

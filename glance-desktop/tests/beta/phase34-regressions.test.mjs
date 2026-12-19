@@ -234,8 +234,17 @@ test('workbench outbound MCP is offline read-only, account-scoped, guarded and f
   assert.doesNotMatch(mcp, /\/api\/whoami/);
   assert.doesNotMatch(mcp, /WORKBENCH_SESSION_TOKEN/);
   assert.doesNotMatch(mcp, /bridge-session-token/);
-  assert.doesNotMatch(mcp, /writeFile|renameSync|unlinkSync|mkdirSync/);
+  // M3.6 adds gated local actions; remote writes and bridge tokens remain forbidden.
+  assert.match(mcp, /allowOutboundLocalMcpActions/);
+  assert.match(mcp, /requireLocalActionAuth\(\)/);
+  assert.match(mcp, /LOCAL_ACTION_DISABLED_ERROR/);
+  assert.match(mcp, /mcp-actions\.jsonl/);
+  assert.match(mcp, /workbench_save_part_catalog_item/);
+  assert.match(mcp, /workbench_create_work_order/);
+  assert.match(mcp, /workbench_add_guardrail/);
+  assert.match(mcp, /workbench_search_parts/);
   assert.doesNotMatch(mcp, /repo-meta\.json/);
+  assert.doesNotMatch(mcp, /\/api\/(?:inbox|patrol|repos|parts|repo)/);
   assert.match(mcp, /BOUND_ACCOUNT_ERROR = '当前工作台未绑定有效账号或已因切号停服，已拒绝读取账号数据'/);
 });
 
@@ -326,15 +335,15 @@ test('invalid dates, owner prefix casing and starState are handled without NaN',
   assert.equal(activity.data.events[0].timeText, '未知');
 
   const searchItem = {
-    fullName: 'sample/part', description: '', language: 'JS', stargazersCount: 500,
-    updatedAt: 'invalid', license: { key: 'mit', name: 'MIT' }, url: 'https://example.invalid/part',
-    isPrivate: false, visibility: 'public',
+    full_name: 'sample/part', description: '', language: 'JS', stargazers_count: 500,
+    pushed_at: 'invalid', license: { key: 'mit', name: 'MIT' }, html_url: 'https://github.com/sample/part',
+    private: false, visibility: 'public',
   };
   const searchBridge = (starredRows) => createBridge({
     initialOwner: 'sample',
     runGhRaw: async () => JSON.stringify({ id: 101, login: 'sample' }),
     runGhJson: async (args) => {
-      if (args[0] === 'search') return [searchItem];
+      if (String(args[1] || '').startsWith('search/repositories?')) return { items: [searchItem] };
       if ((args[1] || '').startsWith('users/sample/starred')) return starredRows;
       return [];
     },

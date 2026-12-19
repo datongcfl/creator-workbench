@@ -135,7 +135,7 @@ test('standalone outbound MCP speaks read-only stdio without creating hidden loc
   const init = messages.find(message => message.id === 1);
   const list = messages.find(message => message.id === 2);
   assert.ok(init?.result?.serverInfo?.name);
-  assert.equal(list?.result?.tools?.length, 8);
+  assert.equal(list?.result?.tools?.length, 12);
   assert.deepEqual(fs.readdirSync(dir), [], 'read-only MCP must not create local records before a request');
 });
 

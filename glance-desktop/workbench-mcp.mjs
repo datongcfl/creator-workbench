@@ -48,14 +48,14 @@ const {
   emptyRuntimeDiagnostics,
 } = require('./ai-trace.js');
 
-let PACKAGE_VERSION = '1.2.5-beta.3';
+let PACKAGE_VERSION = 'unknown';
 try {
   PACKAGE_VERSION = require('./package.json').version || PACKAGE_VERSION;
 } catch {
   try {
     PACKAGE_VERSION = require('../app/package.json').version || PACKAGE_VERSION;
   } catch {
-    // Keep the fallback when package.json is not shipped beside the MCP script.
+    // A standalone copy without either package manifest cannot identify its build version.
   }
 }
 

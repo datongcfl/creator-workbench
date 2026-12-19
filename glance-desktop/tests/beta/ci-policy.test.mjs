@@ -17,18 +17,29 @@ test('Linux Beta checks run after push and PR without packaging or uploading', (
   for (const script of ['typecheck', 'build:renderer']) {
     assert.ok(workflow.includes('run: npm run ' + script));
   }
+  assert.match(workflow, /run: node scripts\/verify-functional-mutations\.mjs/);
   assert.doesNotMatch(workflow, /package:win|upload-artifact|windows-/);
 });
 
-test('Windows builds are only triggered by explicit manual dispatch', () => {
-  const windows = readdirSync(workflows)
-    .filter(name => /\.ya?ml$/.test(name))
-    .map(readWorkflow)
-    .filter(workflow => /windows-/i.test(workflow));
-  assert.ok(windows.length > 0, 'Windows build workflow should remain available');
-  for (const workflow of windows) {
-    assert.match(workflow, /^on:\s*\n  workflow_dispatch:[ \t]*\n\s*\npermissions:/m);
-  }
+test('Windows candidate checks run on the exact PR head without publishing a package or changing the manual workflow', () => {
+  const manual = readWorkflow('beta-build.yml');
+  assert.match(manual, /^on:\s*\n  workflow_dispatch:[ \t]*\n\s*\npermissions:/m);
+  assert.match(manual, /run: npm run package:win/);
+  assert.match(manual, /upload-artifact@v4/);
+  const verification = readWorkflow('beta-windows-checks.yml');
+  assert.match(verification, /pull_request:\s*\n\s+branches: \[master\]/);
+  assert.match(verification, /runs-on: windows-2025/);
+  assert.match(verification, /permissions:\s*\n\s+contents: read/);
+  assert.match(verification, /ref: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
+  assert.match(verification, /persist-credentials: false/);
+  for (const assertion of [
+    'run: npm test','run: npm run typecheck','run: npm run build:renderer','run: npm run smoke:beta',
+    'run: npm run package:win', 'run: node scripts/verify-win-package.mjs',
+  ]) assert.ok(verification.includes(assertion), assertion);
+  assert.match(verification, /path: \$\{\{ runner.temp \}\}\/workbench-candidate-evidence\.json/);
+  assert.doesNotMatch(verification, /pull_request_target|gh release|upload-release|contents: write|push:/);
+  const windows = readdirSync(workflows).filter(name => /\.ya?ml$/.test(name)).filter(name => /windows-/i.test(readWorkflow(name)));
+  assert.deepEqual(windows.sort(), ['beta-build.yml','beta-windows-checks.yml']);
 });
 
 test('workflow trigger check treats CRLF and LF identically without widening triggers', () => {

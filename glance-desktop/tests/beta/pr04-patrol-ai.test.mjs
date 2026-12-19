@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -55,6 +55,38 @@ test('PR04 one remaining reservation lets only one of ten attempts reach the loo
   assert.equal(first.readUsage().lastPatrolAt, savedTime, 'quota reservation cannot erase patrol metadata');
 });
 
+test('PR06 CLI reserves one final slot before spawn, then old-day usage does not carry across UTC dates', async t => {
+  const dir = scratch(t);
+  const first = new AgentEngine(dir);
+  const second = new AgentEngine(dir);
+  first.writeModelsConfig({ providers: [], dailyLimit: 5 });
+  const starting = first.readUsage();
+  const priorPatrol = '2026-12-01T00:00:00Z';
+  first.writeUsage({ ...starting, calls: 4, lastPatrolAt: priorPatrol });
+
+  const fixture = join(dir, 'synthetic-cli.cjs');
+  const arrivals = join(dir, 'cli-arrivals.txt');
+  writeFileSync(fixture, [
+    "const fs = require('node:fs');",
+    "fs.appendFileSync(process.argv[2], 'spawned');",
+    "process.stdin.resume();",
+    "process.stdin.on('end', () => process.stdout.write('synthetic local result'));",
+  ].join(' '));
+  const provider = { kind: 'cli', preset: 'custom', command: process.execPath, args: [fixture, arrivals] };
+  const results = await Promise.allSettled(Array.from({ length: 10 }, (_, i) =>
+    (i % 2 ? first : second).callProvider(provider, 'synthetic system', 'synthetic data')));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.ok(results.filter(result => result.status === 'rejected').every(result => result.reason.code === 'AI_QUOTA_EXHAUSTED'));
+  assert.equal(readFileSync(arrivals, 'utf8'), 'spawned', 'only one child really started');
+  assert.equal(second.readUsage().calls, 5);
+
+  first.writeUsage({ date: '2000-01-01', calls: 5, lastPatrolAt: priorPatrol });
+  assert.equal(await second.callProvider(provider, '', 'next UTC date'), 'synthetic local result');
+  assert.equal(first.readUsage().date, new Date().toISOString().slice(0, 10));
+  assert.equal(first.readUsage().calls, 1);
+  assert.equal(first.readUsage().lastPatrolAt, priorPatrol);
+});
+
 test('PR04 failed and cancelled outbound attempts count, while preflight or prior cancellation send nothing', async t => {
   const engine = new AgentEngine(scratch(t));
   let arrivals = 0;
@@ -104,6 +136,22 @@ test('PR04 running tasks have isolated cancellation, steps, engines and terminat
   assert.equal(second.controller.signal.aborted, true);
   assert.equal(registry.finish(second.id, { id: 'late-cross-account' }), false);
   assert.deepEqual(events.at(-1), { activeRuns: [], activeRun: null, latestTrace: null });
+});
+
+test('PR06 ending either concurrent task first leaves the other independently cancellable', () => {
+  for (const finishFirst of [0, 1]) {
+    let seq = 0;
+    const registry = createAiTaskRegistry({ id: () => 'synthetic-' + ++seq });
+    const tasks = [registry.start({ taskLabel: 'A', providerName: 'engine A' }),
+      registry.start({ taskLabel: 'B', providerName: 'engine B' })];
+    assert.equal(registry.finish(tasks[finishFirst].id, { id: 'done' }), true);
+    const remaining = tasks[1 - finishFirst];
+    assert.deepEqual(registry.snapshot().activeRuns.map(run => run.id), [remaining.id]);
+    assert.equal(remaining.controller.signal.aborted, false);
+    registry.cancel(remaining.id);
+    assert.equal(remaining.controller.signal.aborted, true);
+    assert.equal(tasks[finishFirst].controller.signal.aborted, false);
+  }
 });
 
 test('PR04 more than 24 raw rules survive as a scan result without consult of contracts or models', async () => {

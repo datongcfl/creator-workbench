@@ -272,6 +272,25 @@ test('star sorting uses raw integers across units and same displayed abbreviatio
   assert.deepEqual(actual, ['big', 'mid2', 'mid1', 'small']);
 });
 
+test('PR06 the Stars KPI selects the distinct starred list, not all owned repositories', () => {
+  for (const mode of ['split', 'overview']) {
+    const owned = { id: '9', name: 'owned-synthetic', stars: 8, description: '', language: '', url: 'https://example.invalid/owned', updatedText: '今天' };
+    const selectedTab = [];
+    const props = workspaceProps({ mode, overviewCols: 3, repos: [owned],
+      stars: [starred('fixture/starred-only', '55', 11, '11')], onTabChange: tab => selectedTab.push(tab) });
+    const view = component('WorkspacePane');
+    const tree = view.render(props);
+    const starKpi = nodes(tree).find(node => node.type === 'button' && node.props.className?.includes('wb-kpi-btn')
+      && text(node).trim().endsWith('星标'));
+    assert.ok(starKpi, 'Stars has a distinct visible KPI');
+    starKpi.props.onClick();
+    assert.equal(selectedTab.at(-1), 'stars', 'Stars KPI must not select all owned repositories');
+    const active = view.render({ ...props, activeTab: selectedTab.at(-1) });
+    assert.deepEqual(nodes(active).filter(n => n.type === 'RepoCard').map(n => n.props.item.title), ['fixture/starred-only']);
+    view.unmount();
+  }
+});
+
 test('known activity and search misses survive unrelated source errors in split and overview', () => {
   for (const mode of ['split', 'overview']) {
     const props = workspaceProps({
@@ -1154,6 +1173,52 @@ test('PR04 policy queue remembers order across views and does not send queued ed
   assert.deepEqual(await Promise.all([outstanding, whoMustNotWrite]), [false, false]);
   assert.equal(calls.length, 4);
   assert.equal(queue.snapshot()[id], undefined);
+});
+
+test('PR06 the global review badge counts mixed pending PR and Issue items, then clears only at verified zero', async () => {
+  const unsub = () => noop;
+  const snapshot = count => ({
+    state: 'complete', repos: { items: [] }, stars: { items: [] }, activity: { featured: [], events: [] },
+    inbox: { items: count ? [{ id: 'p', kind: 'pr' }, { id: 'i', kind: 'issue' }] : [],
+      prCount: count ? 1 : 0, issueCount: count ? 1 : 0, totalCount: count },
+  });
+  const view = component('App', { loadDashboardData: async force => snapshot(force ? 0 : 2),
+    onDashboardRepos: unsub, onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub, requestState: noop,
+    setRightHost: noop, getModelConfig: async () => null });
+  const badge = () => nodes(view.render()).find(n => n.props.value === 'inbox' && n.props.label === '审片').props['data-badge'];
+  view.render(); await view.effects();
+  assert.equal(badge(), '2', 'the global badge counts both pending kinds');
+  await nodes(view.render()).find(n => n.type === 'TopBar').props.onRefreshData();
+  assert.equal(badge(), undefined);
+  view.unmount();
+});
+
+test('PR06 visible Patrol findings retain 24 rows before more are requested', async () => {
+  const view = component('PatrolPane', {});
+  const report = { checkedAt: '2026-12-12T00:00:00Z', batchId: 'fixture', stale: false, urgentCount: 1,
+    openPrs: 0, openIssues: 0, totalRepos: 30, findings: Array.from({ length: 30 }, (_, i) => ({
+      id: 'rule-' + i, title: 'rule-' + i, repo: 'r-' + i, reason: 'synthetic finding', repoUrl: 'https://example.invalid/r',
+      priority: i ? 'P1' : 'P0',
+    })),
+  };
+  const props = { autoPatrolHours: 0, onOpenUrl: noop, onUpdateAutoPatrol: noop, onNotify: noop,
+    dashboardSource: { batch: {}, report, error: null, pending: false },
+  };
+  const tree = () => view.render(props);
+  const count = () => nodes(tree()).filter(n => n.props['data-testid'] === 'patrol-raw-finding').length;
+  tree(); await view.effects();
+  assert.equal(count(), 24, 'the first visible findings page preserves the intended 24 rows');
+  button(tree(), '显示更多发现（已显示 24 / 30）').props.onClick();
+  assert.equal(count(), 30);
+  view.unmount();
+});
+
+test('PR06 a cached Patrol snapshot cannot become a fresh healthy result', () => {
+  const report = { stale: true, truncated: false, staleError: 'synthetic offline', findings: [] };
+  const presented = patrolPresentation(report, false, null);
+  assert.equal(presented.state, 'stale', 'older rule output must not be treated as present health');
+  assert.match(presented.description, /synthetic offline/);
+  assert.equal(patrolPresentation({ ...report, stale: false }, false, null).state, 'complete');
 });
 
 test('PR04 scheduled scan commits one dashboard batch and cannot be undone by a late foreground reply', async () => {

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { AgentEngine } = require('../../agent-engine');
 const { writeReposIndex, readMemoryFile, indexedRepoPrivacy } = require('../../account-memory');
-const { saveBetaSettings, saveBoundMcpAuthorization, readBoundMcpAuthorization } = require('../../beta-settings');
+const { readBetaSettings, saveBetaSettings, saveBoundMcpAuthorization, readBoundMcpAuthorization } = require('../../beta-settings');
 const { effectiveMcpAuthorization } = require('../../access-boundary');
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-pr02-'));
@@ -99,4 +99,17 @@ test('PR02 transient missing CLI proof is not a known account switch and reports
   identity = {id:202,login:'other'};
   await assert.rejects(session.verify(), { code:'GH_ACCOUNT_CHANGED' });
   assert.equal(stops,1);
+});
+
+test('PR06 explicitly disabled cadence survives account saves and reload even with an older active cadence', t => {
+  const dir = scratch(t);
+  fs.writeFileSync(path.join(dir, 'ai-models.json'), JSON.stringify({ autoPatrolHours: 168, providers: [] }));
+  assert.equal(readBetaSettings(dir).autoPatrolHours, 168);
+  saveBetaSettings(dir, { autoPatrolHours: 0 });
+  saveBoundMcpAuthorization(dir, '101', true);
+  saveBoundMcpAuthorization(dir, '202', true);
+  saveBoundMcpAuthorization(dir, '202', false);
+  assert.equal(readBetaSettings(dir).autoPatrolHours, 0);
+  assert.equal(readBoundMcpAuthorization(dir, '101'), true);
+  assert.equal(readBoundMcpAuthorization(dir, '202'), false);
 });

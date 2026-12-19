@@ -124,3 +124,30 @@ test('inbox totals and patrol display counts reject self-contradictory and hidde
   assert.throws(() => validateBridgePayload('patrol', { ...report, returnedFindingsCount: 2 }), /数据格式错误/);
   assert.throws(() => validateBridgePayload('patrol', { ...report, totalFindingsCount: 2 }), /数据格式错误/);
 });
+
+test('PR06 the bridge returns real PR and Issue subtotals from mixed and Issue-only pages', async () => {
+  let prPresent = true;
+  const bridge = createBridge({ initialOwner: 'sample', runGhJson: async args => {
+    const endpoint = args[1] || '';
+    if (endpoint.startsWith('user/repos?')) return [{
+      id: 1, name: 'owned', description: 'spec', private: true,
+      html_url: 'https://github.com/sample/owned', updated_at: '2026-12-01T00:00:00Z',
+    }];
+    const query = new URLSearchParams(endpoint.split('?')[1]).get('q') || '';
+    if (!endpoint.startsWith('search/issues?')) throw new Error('unexpected fixture read: ' + endpoint);
+    const pr = query.includes('is:pr');
+    const items = !pr || prPresent ? [{
+      number: pr ? 7 : 9, title: pr ? 'synthetic PR' : 'synthetic Issue', updated_at: '2026-12-01T00:00:00Z',
+      repository_url: 'https://api.github.com/repos/sample/owned', html_url: 'https://github.com/sample/owned/' + (pr ? 'pull/7' : 'issues/9'),
+    }] : [];
+    return { total_count: items.length, items };
+  } });
+  const mixed = await bridge.loadInbox({ forceRefresh: true });
+  assert.equal(mixed.issueCount, 1, 'the Issue subtotal must reflect actually returned Issue rows');
+  assert.deepEqual([mixed.prCount, mixed.totalCount, mixed.returnedCount], [1, 2, 2]);
+  assert.doesNotThrow(() => validateBridgePayload('inbox', mixed));
+  prPresent = false;
+  const onlyIssue = await bridge.loadInbox({ forceRefresh: true });
+  assert.deepEqual([onlyIssue.prCount, onlyIssue.issueCount, onlyIssue.totalCount], [0, 1, 1]);
+  assert.doesNotThrow(() => validateBridgePayload('inbox', onlyIssue));
+});

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
+const expectedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
   return pane?.dataset.state === ${JSON.stringify(state)} && (!${JSON.stringify(text)} || pane.textContent.includes(${JSON.stringify(text)}));
@@ -145,7 +147,7 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   await waitForDisk(() => {
     const diagnostics = readJsonFile(diagnosticsFile);
     return diagnostics.version === 1
-      && diagnostics.appVersion === '1.2.5-beta.3'
+      && diagnostics.appVersion === expectedVersion
       && diagnostics.appRunning === true
       && diagnostics.policy?.readOnly === true
       && diagnostics.policy?.allowOutboundReadOnlyMcp === true

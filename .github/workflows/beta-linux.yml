@@ -28,3 +28,4 @@ jobs:
       - run: npm test
       - run: npm run typecheck
       - run: npm run build:renderer
+      - run: node scripts/verify-functional-mutations.mjs

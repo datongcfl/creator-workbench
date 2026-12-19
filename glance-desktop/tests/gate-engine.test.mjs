@@ -7,37 +7,14 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { createBridge, startBridgeServer } from '../../glance-github/github-bridge.mjs';
 
-// Historical integration cases are preserved byte-for-byte in
-// docs/archive/gate-engine-v1.2.4.test.txt. Current Beta intentionally cannot
-// execute models, MCP, or remote writes. These tests retain the pure decision,
-// exact-SHA, pagination, cache, read-session, and rejection contracts without
-// switching policy off to make historical success assertions pass.
+// Historical dual-gate cases remain archived in docs/archive/gate-engine-v1.2.4.test.txt.
+// Current Beta intentionally cannot execute models, MCP, or remote writes. These tests
+// retain the active pagination, cache, read-session, and rejection contracts.
 const require = createRequire(import.meta.url);
 const { AgentEngine } = require('../agent-engine.js');
 const betaPolicy = require('../beta-policy.js');
-const { DualGateEngine, enforceVerdictInvariant } = require('../dual-gate-engine.js');
 const { AuditLog } = require('../audit-log.js');
 const { WriteGateway, ALLOWED_WRITE_ACTIONS } = require('../write-guard.js');
-
-const roles = ['架构守门员', '红队挑刺官', '工程实用官'];
-const completeReviewers = () => roles.map(role => ({ role, ok: true, stance: 'approve', bullets: ['合成评审意见'] }));
-const decision = patch => enforceVerdictInvariant({ reviewers: completeReviewers(), expectedCount: 3,
-  expectedRoles: roles, synthesis: { verdict: 'pass' }, ...patch });
-
-for (const [label, patch, expected] of [
-  ['complete independent seats', {}, 'pass'],
-  ['only one seat', { reviewers: completeReviewers().slice(0, 1) }, 'incomplete'],
-  ['duplicate roles', { reviewers: [0, 1, 2].map(() => completeReviewers()[0]) }, 'incomplete'],
-  ['empty role and bullets', { reviewers: [completeReviewers()[0], { role: '', ok: true, bullets: [] }] }, 'incomplete'],
-  ['failed chair', { chairError: 'synthetic chair failure' }, 'incomplete'],
-  ['unparsed plain text', { synthesis: null, rawChairText: '普通文本，不是决议结构' }, 'incomplete'],
-  ['rejecting seat', { reviewers: completeReviewers().map((r, i) => ({ ...r, stance: i === 1 ? 'reject' : r.stance })) }, 'block'],
-]) test(`pure historical governance remains: ${label}`, () => {
-  const result = decision(patch);
-  assert.equal(result.verdict, expected);
-  assert.equal(result.canAuthorizeMerge, expected === 'pass');
-  assert.equal(result.status, expected === 'block' ? 'blocked' : expected === 'pass' ? 'complete' : 'incomplete');
-});
 
 function temp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-current-contract-'));
@@ -65,46 +42,11 @@ test('M1 model entry points require real configuration and keep writes and MCP d
   assert.throws(() => engine.getMcpConfig(), /未启用 MCP/);
 });
 
-test('current gate execution cannot authorize from disabled seats, including old special prompts', async t => {
-  const dir = temp(t);
-  const engine = new AgentEngine(dir);
-  engine.saveModelProvider({ id: 'synthetic', kind: 'cli', name: 'Synthetic disabled engine',
-    preset: 'custom', command: 'not-a-real-cli', args: [], setAsActive: true });
-  const gate = new DualGateEngine(dir, engine);
-  for (const topic of ['complete single', 'CASE_SINGLE_ONE_ROLE', 'CASE_SINGLE_DUPLICATE_ROLE',
-    'CASE_SINGLE_EMPTY_ROLE', 'CASE_CHAIR_FAIL', 'CASE_REASONING_ONLY', 'CASE_PLAIN_TEXT', 'CASE_REJECT', 'CASE_SLOW_ABORT']) {
-    const record = await gate.runGate({ topic, domainPack: 'github', gate: 'post', mode: 'single',
-      targetRepo: 'demo', targetInboxItem: { repo: 'demo', number: 12, kind: 'pr' },
-      targetHeadSha: 'sha-one', leadProviderId: 'synthetic' });
-    assert.equal(record.status, 'incomplete', topic);
-    assert.equal(record.verdict, 'incomplete', topic);
-    assert.equal(record.canAuthorizeMerge, false, topic);
-    assert.equal(gate.checkMergeAuthorization({ repo: 'demo', number: 12, headSha: 'sha-one' }).allowed, false);
-  }
-  assert.equal(gate.activeRun, null);
-});
-
-test('pure stored authorization remains tied to the exact reviewed SHA', t => {
-  const dir = temp(t);
-  const gate = new DualGateEngine(dir, new AgentEngine(dir));
-  gate.writeHistory([{ id: 'synthetic-gate', gate: 'post', status: 'complete', verdict: 'pass',
-    canAuthorizeMerge: true, targetRepo: 'demo', targetInboxItem: { repo: 'demo', number: 12, kind: 'pr' },
-    targetHeadSha: 'sha-one' }]);
-  assert.equal(gate.checkMergeAuthorization({ repo: 'demo', number: 12, headSha: 'sha-one' }).allowed, true);
-  assert.equal(gate.checkMergeAuthorization({ repo: 'demo', number: 12, headSha: 'sha-two' }).allowed, false);
-  assert.equal(gate.checkMergeAuthorization({ repo: 'other', number: 12, headSha: 'sha-one' }).allowed, false);
-  assert.equal(gate.checkMergeAuthorization({ repo: 'demo', number: 13, headSha: 'sha-one' }).allowed, false);
-  assert.equal(gate.checkMergeAuthorization({ repo: 'demo', number: 12, headSha: '' }).allowed, false);
-});
-
-test('corrupt model/history reports errors and local audit does not hide malformed lines', t => {
+test('corrupt model reports errors and local audit does not hide malformed lines', t => {
   const dir = temp(t);
   fs.writeFileSync(path.join(dir, 'ai-models.json'), '{bad json');
-  fs.writeFileSync(path.join(dir, 'gate-history.json'), '{bad json');
   const engine = new AgentEngine(dir);
-  const gate = new DualGateEngine(dir, engine);
   assert.ok(engine.getPublicModelConfig().readError);
-  assert.ok(gate.getConfig().readError);
   const audit = new AuditLog(dir);
   audit.append({ action: 'synthetic_event', owner: 'owner', repo: 'demo', ok: false, blocked: true });
   fs.appendFileSync(audit.logPath, 'NOT_JSON\n');
@@ -112,7 +54,6 @@ test('corrupt model/history reports errors and local audit does not hide malform
   assert.equal(result.items.length, 1);
   assert.ok(result.readError);
   assert.equal(fs.readFileSync(path.join(dir, 'ai-models.json'), 'utf8'), '{bad json');
-  assert.equal(fs.readFileSync(path.join(dir, 'gate-history.json'), 'utf8'), '{bad json');
 });
 
 test('standalone outbound MCP speaks read-only stdio without creating hidden local records', async t => {

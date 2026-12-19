@@ -10,9 +10,9 @@ import { IconButton } from '@astryxdesign/core/IconButton';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { Check, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { Check, RefreshCw, Sparkles, X } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
-import type { AiActivityPayload, AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
+import type { AiActivityPayload, AuditLogEntry, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
 
 interface InboxPaneProps {
   aiActivity?: AiActivityPayload;
@@ -22,7 +22,6 @@ interface InboxPaneProps {
   onOpenAccess?: () => void;
   onOpenUrl: (url: string) => void;
   onCountChange: (count: number | null) => void;
-  onSendToGate?: (draft: GatePrefillDraft) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -46,7 +45,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   onOpenAccess,
   onOpenUrl,
   onCountChange,
-  onSendToGate,
   onNotify,
 }) => {
   const [items, setItems] = useState<InboxItem[]>([]);
@@ -304,19 +302,19 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
 
       {auditOpen && (
         <Card padding={3} variant="default">
-          <div className="wb-gate-ctx-box">
+          <div className="wb-audit-ctx-box">
             <div className="wb-repo-head">
-              <span className="wb-gate-label">当前账号可见的本地审计记录</span>
+              <span className="wb-audit-label">当前账号可见的本地审计记录</span>
               <Button label="刷新" variant="ghost" size="sm" onClick={loadAuditLog} />
             </div>
             <div className="wb-meta wb-source-status">{auditNotice}</div>
-            {auditError && <div className="wb-gate-note">{auditError}</div>}
+            {auditError && <div className="wb-audit-note">{auditError}</div>}
             {auditItems.length === 0 ? (
-              <div className="wb-gate-note">当前可见范围没有记录；不等于所有操作都未发生。</div>
+              <div className="wb-audit-note">当前可见范围没有记录；不等于所有操作都未发生。</div>
             ) : (
-              <div className="wb-gate-history-list">
+              <div className="wb-audit-history-list">
                 {auditItems.slice(0, 6).map((a) => (
-                  <div key={a.id} className="wb-gate-history-item">
+                  <div key={a.id} className="wb-audit-history-item">
                     <div className="wb-repo-head">
                       <span className="wb-meta">
                         {a.action} · {a.repo}
@@ -329,7 +327,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                       />
                     </div>
                     {(a.error || a.detail) && (
-                      <div className="wb-gate-note">{a.error || a.detail}</div>
+                      <div className="wb-audit-note">{a.error || a.detail}</div>
                     )}
                   </div>
                 ))}
@@ -603,45 +601,6 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                     onClick={() => setRejectOpen(true)}
                                   />
                                 </div>
-                                {onSendToGate && (
-                                  <Button
-                                    label="送进后门交叉复核"
-                                    isDisabled={true}
-                                    variant="ghost"
-                                    size="sm"
-                                    icon={<ShieldCheck size={13} />}
-                                    onClick={() => {
-                                      const filesText = detail.files
-                                        .slice(0, 12)
-                                        .map((f) => `- ${f.path} (+${f.additions}/-${f.deletions})`)
-                                        .join('\n');
-                                      onSendToGate({
-                                        domainPack: 'github',
-                                        gate: 'post',
-                                        targetRepo: item.repo,
-                                        targetInboxItem: {
-                                          repo: item.repo,
-                                          number: item.number,
-                                          kind: item.kind,
-                                          url: item.url,
-                                          title: item.title,
-                                          headRefOid: detail.headRefOid,
-                                        },
-                                        topic: `请交叉复核 ${item.repo} ${item.kind.toUpperCase()} #${item.number}「${item.title}」是否存在隐患或返工点`,
-                                        contextText: [
-                                          `仓库：${item.repo} · ${item.kind.toUpperCase()} #${item.number}`,
-                                          `标题：${detail.title}`,
-                                          `统计：改动 ${detail.changedFiles} 文件 (+${detail.additions}/-${detail.deletions})`,
-                                          detail.body ? `正文：\n${detail.body.slice(0, 1200)}` : '',
-                                          filesText ? `变更文件：\n${filesText}` : '',
-                                          detail.readmeSnippet ? `README：\n${detail.readmeSnippet.slice(0, 600)}` : '',
-                                        ]
-                                          .filter(Boolean)
-                                          .join('\n\n'),
-                                      });
-                                    }}
-                                  />
-                                )}
                               </div>
                             )}
                           </>

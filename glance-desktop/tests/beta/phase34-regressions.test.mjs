@@ -183,7 +183,10 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.match(main, /require\('\.\/patrol-scheduler'\)/);
   assert.match(main, /patrolScheduler\?\.stop\(\)/);
   assert.match(main, /writeGateway = null;/);
-  assert.match(main, /const requireDualGate = \(\) => \{[\s\S]*?if \(!dualGateEngine\) throw/);
+  assert.doesNotMatch(main, /DualGateEngine|dualGateEngine|requireDualGate|dual-gate-engine/);
+  for (const channel of ['get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history']) {
+    assert.doesNotMatch(main, new RegExp(`handle\\('workbench:${channel}'`));
+  }
   assert.match(main, /betaError = err\?\.message[\s\S]*?readError: \[config\.readError, betaError\]/);
   const savePrefsBlock = main.slice(main.indexOf('function savePrefs()'), main.indexOf('const savePrefsSoon'));
   assert.match(savePrefsBlock, /prefsReadError = '界面设置保存失败，原文件未改动；请检查本地数据目录权限或磁盘空间。'/);
@@ -216,6 +219,7 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/ModelsPane.tsx', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/ModelSettingsPane.tsx', import.meta.url)), true);
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/GatePane.tsx', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('../../dual-gate-engine.js', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.mts', import.meta.url)), true);
   assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.ts', import.meta.url)), true);
   assert.match(read('renderer/src/types.ts'), /sourceTruncated\?: boolean;[\s\S]*?findingsTruncated\?: boolean;/);
@@ -253,14 +257,11 @@ test('duplicate helpers are centralized and bridge aligns starState', () => {
   const writeGuard = read('write-guard.js');
   const agent = read('agent-engine.js');
   const mcpClient = read('mcp-client.js');
-  const dualGate = read('dual-gate-engine.js');
   assert.match(bridge, /require\('\.\.\/glance-desktop\/crypto-utils\.js'\)/);
   assert.doesNotMatch(bridge, /function timingSafeMatch/);
   assert.doesNotMatch(writeGuard, /function timingSafeMatch/);
   assert.doesNotMatch(agent, /function killProcessTree|function extractJsonSafe/);
   assert.doesNotMatch(mcpClient, /function killProcessTree|function findExecutable/);
-  assert.doesNotMatch(dualGate, /function extractJson/);
-  assert.match(dualGate, /require\('\.\/json-extract'\)/);
   assert.doesNotMatch(agent, /shell:\s*true/);
   assert.doesNotMatch(mcpClient, /shell:\s*true/);
   assert.match(agent, /resolveSafeCommand/);

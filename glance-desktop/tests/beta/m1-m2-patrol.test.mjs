@@ -1558,7 +1558,7 @@ test('M2 review regressions are wired in main, renderer and CLI boundaries', () 
   assert.match(main, /isCancelled: \(\) => Boolean\(accountStopped \|\| quitting\)/);
   assert.match(main, /callProvider: \(p, systemPrompt, userPrompt, maxTokens, signal\) =>/);
   assert.match(main, /repoMeta\[repoKey\]\?\.status !== 'archived'/);
-  assert.match(main, /beta\.allowDualGate \? new DualGateEngine/);
+  assert.doesNotMatch(main, /DualGateEngine|dualGateEngine|dual-gate-engine/);
   const agent = read('agent-engine.js');
   assert.match(agent, /child\.stdin\.on\('error', \(\) => \{\}\)/);
   assert.match(agent, /redirect: 'error'/);

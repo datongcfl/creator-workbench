@@ -769,7 +769,7 @@ test('M3 micro-fixes keep policy-scoped baseline untouched and stale patrol time
   const main = read('main.js');
   assert.match(main, /if \(!policyRepoKey && !result\.report\.stale && !\(result\.report\.sourceTruncated \?\? result\.report\.truncated\)\)/);
   const bridge = fs.readFileSync(path.resolve(desktop, '..', 'glance-github', 'github-bridge.mjs'), 'utf8');
-  assert.match(bridge, /beta\.allowDualGate && userDataDir/);
+  assert.doesNotMatch(bridge, /DualGateEngine|dual-gate-engine/);
   assert.doesNotMatch(bridge, /beta\.allowModels && userDataDir/);
 });
 
@@ -881,7 +881,7 @@ test('M3 archived repositories are rejected by planner and main handlers', async
   assert.equal(main.split(needle).length - 1, 2);
 });
 
-test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while dual-gate and legacy MCP stay blocked', () => {
+test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP stays blocked and dual-gate is removed', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
@@ -906,9 +906,13 @@ test('M4 41 invoke channels and onAiActivity are symmetric across beta-ipc, prel
   const mainChannels = [...mainText.matchAll(/handle\('workbench:([^']+)'/g)].map((match) => match[1]);
   for (const channel of betaSet) assert.ok(mainChannels.includes(channel), `main missing ${channel}`);
   const disabledChannels = mainChannels.filter((channel) => !betaSet.has(channel));
-  assert.equal(disabledChannels.length, 11);
-  for (const channel of ['run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history', 'get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool']) {
+  assert.equal(disabledChannels.length, 5);
+  for (const channel of ['get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool']) {
     assert.equal(disabledChannels.includes(channel), true, channel);
+    assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
+  }
+  for (const channel of ['get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history']) {
+    assert.equal(mainChannels.includes(channel), false, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
   }
   assert.match(mainText, /webContents\.send\('workbench:ai-activity'/);

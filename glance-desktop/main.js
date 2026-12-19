@@ -4,7 +4,6 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { AgentEngine } = require('./agent-engine');
-const { DualGateEngine } = require('./dual-gate-engine');
 const { AuditLog } = require('./audit-log');
 const { WriteGateway } = require('./write-guard');
 const beta = require('./beta-policy');
@@ -67,7 +66,6 @@ const spawnedChildren = [];
 let mainWindow = null;
 let githubView = null;
 let agentEngine = null;
-let dualGateEngine = null;
 let writeGateway = null;
 let patrolScheduler = null;
 let backgroundError = null;
@@ -1181,7 +1179,6 @@ function registerIpc() {
     const id = await checkedAccountId();
     if (!writeGateway) {
       writeGateway = new WriteGateway({
-        dualGateEngine,
         auditLog: new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)),
         getOwner: () => currentOwner,
         allowWrites: beta.allowGitHubWrites,
@@ -2024,37 +2021,6 @@ function registerIpc() {
     }
   });
 
-  // V1.2 Universal Dual-Gate Engine IPC Handlers
-  handle('workbench:get-repo-context', (_ev, repo) => {
-    const qs = new URLSearchParams({ repo: String(repo || '') });
-    return bridgeJson(`/api/repo/context?${qs.toString()}`);
-  });
-
-  const requireDualGate = () => {
-    if (!dualGateEngine) throw new Error('只读 Beta 未启用双门 AI 引擎');
-    return dualGateEngine;
-  };
-
-  handle('workbench:get-gate-config', () => requireDualGate().getConfig());
-
-  handle('workbench:run-gate', (_ev, params) =>
-    requireDualGate().runGate(params, (progress) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('workbench:gate-progress', progress);
-      }
-    }),
-  );
-
-  handle('workbench:abort-gate', (_ev, runId) => requireDualGate().abortRun(runId));
-
-  handle('workbench:save-gate-decision', (_ev, { recordId, disputeChoice }) =>
-    requireDualGate().saveDecision(recordId, disputeChoice),
-  );
-
-  handle('workbench:delete-gate-history', (_ev, recordId) =>
-    requireDualGate().deleteHistory(recordId),
-  );
-
   handle('workbench:get-audit-log', async (_ev, { limit, repo } = {}) => {
     const id = await checkedAccountId();
     const result = new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)).read(limit, repo);
@@ -2094,7 +2060,6 @@ app.whenReady().then(async () => {
     safeStorageImpl = null;
   }
   agentEngine = new AgentEngine(userDataDir, BRIDGE_BASE, BRIDGE_SESSION_TOKEN, { safeStorage: safeStorageImpl });
-  dualGateEngine = beta.allowDualGate ? new DualGateEngine(userDataDir, agentEngine, BRIDGE_BASE, BRIDGE_SESSION_TOKEN) : null;
   loadPrefs();
   nativeTheme.themeSource = getEffectiveColorMode();
   registerIpc();
@@ -2141,11 +2106,6 @@ app.on('before-quit', () => {
     fs.rmSync(path.join(app.getPath('userData'), '.bridge-session-token'), { force: true });
   } catch {
     // Ignore token cleanup errors
-  }
-  try {
-    dualGateEngine?.abortRun();
-  } catch {
-    // Ignore abort cleanup errors
   }
   for (const child of spawnedChildren) {
     try {

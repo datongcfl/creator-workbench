@@ -12,7 +12,6 @@ const { canonicalId, createAccountSession } = require('../glance-desktop/account
 const { GhReadError, classifyGhFailure, publicBridgeFailure } = require('../glance-desktop/first-run-status.js');
 const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessage } = require('../glance-desktop/bridge-startup.js');
 const { WriteGateway, WriteAuthorizationError } = require('../glance-desktop/write-guard.js');
-const { DualGateEngine } = require('../glance-desktop/dual-gate-engine.js');
 const { AuditLog } = require('../glance-desktop/audit-log.js');
 const { timingSafeMatch } = require('../glance-desktop/crypto-utils.js');
 const partsSearchCore = require('../glance-desktop/parts-search-core.js');
@@ -234,8 +233,6 @@ export function createBridge(options = {}) {
       : process.env.WORKBENCH_USER_DATA
         ? String(process.env.WORKBENCH_USER_DATA).trim()
         : '';
-  const dualGateEngine =
-    options.dualGateEngine || (beta.allowDualGate && userDataDir ? new DualGateEngine(userDataDir, null) : null);
   const auditLog = options.auditLog || (userDataDir ? new AuditLog(join(userDataDir, 'audit-beta-safety')) : null);
   const effectiveToken =
     options.sessionToken !== undefined
@@ -247,7 +244,6 @@ export function createBridge(options = {}) {
   const bridgeWriteGateway =
     options.writeGateway ||
     new WriteGateway({
-      dualGateEngine,
       auditLog,
       getOwner: () => cachedOwner,
       allowWrites: beta.allowGitHubWrites && options.allowWrites === true,

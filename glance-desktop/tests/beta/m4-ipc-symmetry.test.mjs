@@ -38,12 +38,17 @@ test('M4 IPC surface has exactly 41 invoke channels and onAiActivity symmetric a
   assert.match(mainText, /finishAiRun\(/);
 
   const disabledChannels = mainChannels.filter((channel) => !betaSet.has(channel));
-  assert.equal(disabledChannels.length, 11);
+  assert.equal(disabledChannels.length, 5);
   for (const channel of [
-    'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history',
     'get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool',
   ]) {
     assert.equal(disabledChannels.includes(channel), true, channel);
+    assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
+  }
+  for (const channel of [
+    'get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history',
+  ]) {
+    assert.equal(mainChannels.includes(channel), false, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
   }
 

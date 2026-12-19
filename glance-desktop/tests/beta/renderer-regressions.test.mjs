@@ -383,15 +383,15 @@ test('patrol ignores older success and failure without clearing the current load
   const props = { onNotify: (...args) => notices.push(args), onUpdateAutoPatrol: noop, onOpenUrl: noop, autoPatrolHours: 0 };
   const view = component('PatrolPane', { runPatrol: () => (++calls === 1 ? a : b).promise });
   view.render(props); await view.effects();
-  const current = button(view.render(props), '立即巡检').props.onClick();
+  const current = button(view.render(props), '立即扫描（规则）').props.onClick();
   a.reject(new Error('old failure')); await tick();
   let tree = view.render(props);
-  assert.equal(button(tree, '立即巡检').props.isLoading, true);
+  assert.equal(button(tree, '立即扫描（规则）').props.isLoading, true);
   assert.deepEqual(notices, []);
   b.resolve({ checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 });
   await current;
   tree = view.render(props);
-  assert.equal(button(tree, '立即巡检').props.isLoading, false);
+  assert.equal(button(tree, '立即扫描（规则）').props.isLoading, false);
   assert.equal(nodes(tree).some(n => n.type === 'Banner' && n.props.title === '本次巡检失败'), false);
 });
 

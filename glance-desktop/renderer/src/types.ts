@@ -191,6 +191,107 @@ export interface PatrolReport {
   aiError?: string;
 }
 
+export type PatrolScope = 'deps' | 'bugfix' | 'feature' | 'hygiene';
+export type PatrolCadenceDays = 0 | 7 | 14 | 30;
+export type PatrolRuleAction = 'ignore' | 'snooze';
+export type MaintenanceJobStatus = 'ready' | 'dispatched' | 'accepted' | 'rejected' | 'dismissed';
+
+export interface PatrolPolicy {
+  enabled: boolean;
+  scopes: PatrolScope[];
+  cadenceDays: PatrolCadenceDays;
+  preferredProviderId: string | null;
+  autonomyLevel: 'L0';
+  verifyCommands: string[];
+  notes: string;
+}
+
+export type PatrolPoliciesMap = Record<string, PatrolPolicy>;
+
+export interface PatrolRule {
+  id: string;
+  repoKey: string;
+  category: PatrolScope | '*';
+  fingerprint: string;
+  action: PatrolRuleAction;
+  until: string | null;
+  reason: string;
+  createdAt: string;
+}
+
+export interface RepoGuardrailEntry {
+  id: string;
+  rule: string;
+  source: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface GuardrailMap {
+  global: RepoGuardrailEntry[];
+  byRepo: Record<string, RepoGuardrailEntry[]>;
+}
+
+export interface MaintenanceJobBrief {
+  contextSummary: string;
+  proposedSteps: string[];
+  guardrailsApplied: string[];
+  verifyCommands: string[];
+  handoffPrompt: string;
+}
+
+export interface MaintenanceJobFeedback {
+  note: string;
+  at: string;
+}
+
+export interface MaintenanceJob {
+  id: string;
+  fingerprint: string;
+  repoKey: string;
+  repoName: string;
+  category: PatrolScope;
+  priority: 'P0' | 'P1' | 'P2';
+  delta: 'new' | 'recurring';
+  title: string;
+  rationale: string;
+  assignedProviderId: string | null;
+  assignedProviderName: string | null;
+  status: MaintenanceJobStatus;
+  brief: MaintenanceJobBrief;
+  feedback: MaintenanceJobFeedback | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PatrolWorkspace {
+  policies: PatrolPoliciesMap;
+  rules: PatrolRule[];
+  guardrails: GuardrailMap;
+  jobs: MaintenanceJob[];
+  baselineCapturedAt: string | null;
+}
+
+export interface PatrolDeltaSummary {
+  newCount: number;
+  recurringCount: number;
+  suppressedCount: number;
+  candidateCount: number;
+  managedRepoCount: number;
+  archivedSkippedCount: number;
+  baselineUpdated: boolean;
+  baselineCapturedAt: string | null;
+}
+
+export interface GeneratePatrolJobsResult {
+  report: PatrolReport;
+  deltaSummary: PatrolDeltaSummary;
+  jobs: MaintenanceJob[];
+  aiUsed: boolean;
+  providerName: string | null;
+  aiError: string | null;
+}
+
 export interface PartCandidate {
   fullName: string;
   description: string;
@@ -569,7 +670,18 @@ export interface WorkbenchAPI {
     auditWarning?: string;
   }>;
   getModelConfig: () => Promise<ModelConfigPublic>;
+  saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
+  deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;
+  setActiveModel: (id: string) => Promise<ModelConfigPublic>;
+  testModelProvider: (id: string) => Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>;
+  detectLocalClis: () => Promise<LocalCliCandidate[]>;
   updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number }) => Promise<ModelConfigPublic>;
+  getPatrolWorkspace: () => Promise<PatrolWorkspace>;
+  savePatrolPolicy: (repoKey: string, patch: Partial<PatrolPolicy>) => Promise<PatrolPoliciesMap>;
+  savePatrolRule: (ruleInput: Partial<PatrolRule> & { deleteId?: string }) => Promise<PatrolRule[]>;
+  saveRepoGuardrail: (repoKey: string, guardrailInput: { id?: string; rule?: string; active?: boolean; delete?: boolean; deleteId?: string; source?: string }) => Promise<GuardrailMap>;
+  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string }) => Promise<GeneratePatrolJobsResult>;
+  updateMaintenanceJob: (jobId: string, patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean }) => Promise<{ jobs: MaintenanceJob[]; guardrails: GuardrailMap }>;
   getAuditLog: (params?: { limit?: number; repo?: string }) => Promise<AuditLogResponse>;
 }
 

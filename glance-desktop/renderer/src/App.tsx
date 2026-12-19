@@ -7,6 +7,7 @@ import { ASTRYX_THEMES } from './themes';
 import { AppearancePanel } from './components/AppearancePanel';
 import { InboxPane } from './components/InboxPane';
 import { LegacyRepoRecovery } from './components/LegacyRepoRecovery';
+import { ModelSettingsPane } from './components/ModelSettingsPane';
 import { PartsHunterPane } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
 import { TopBar } from './components/TopBar';
@@ -391,7 +392,7 @@ export const App: React.FC = () => {
         />
         <SegmentedControlItem value="patrol" label="巡检" />
         <SegmentedControlItem value="parts" label="配件" />
-        <SegmentedControlItem value="models" label="Beta 边界" />
+        <SegmentedControlItem value="models" label="接入" />
       </SegmentedControl>
     </div>
   );
@@ -401,6 +402,8 @@ export const App: React.FC = () => {
     setInboxCount(count);
   }, []);
 
+  const hasActiveModel = Boolean(modelConfig?.activeId && modelConfig?.providers?.length);
+
   const renderActiveSection = () => {
     if (accountStopped.current && connectionNotice) return (
       <div className="wb-pane" data-testid="beta-account-stopped">
@@ -408,15 +411,17 @@ export const App: React.FC = () => {
       </div>
     );
     if (leftSection === 'models') return (
-      <div className="wb-pane wb-beta-policy" data-testid="beta-policy-readonly">
-        <Banner status="info" title="只读 Beta" description="左侧只读工作台同步 CLI 账号个人名下的仓库，不含组织协作库。GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭。右侧 GitHub 官方网页独立登录，手动网页操作由你本人完成，不是工作台代写。" />
-        {modelConfig?.readError && <Banner status="error" title="模型配置读取失败，原文件未改动" description={modelConfig.readError} />}
-        <LegacyRepoRecovery onConfirm={handleConfirmLegacy} />
-      </div>
+      <ModelSettingsPane
+        config={modelConfig}
+        onConfigChange={setModelConfig}
+        onNotify={showToast}
+        boundaryContent={<LegacyRepoRecovery onConfirm={handleConfirmLegacy} />}
+      />
     );
     if (leftSection === 'inbox') {
       return (
         <InboxPane
+          hasActiveModel={hasActiveModel}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onCountChange={handleInboxCount}
           onNotify={showToast}
@@ -427,7 +432,12 @@ export const App: React.FC = () => {
       return (
         <PatrolPane
           autoPatrolHours={modelConfig?.autoPatrolHours ?? 0}
+          hasActiveModel={hasActiveModel}
+          repos={repos}
+          repoMeta={repoMeta}
+          providers={modelConfig?.providers || []}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onOpenAccess={() => setLeftSection('models')}
           onUpdateAutoPatrol={handleUpdateAutoPatrol}
           onNotify={showToast}
         />
@@ -437,6 +447,7 @@ export const App: React.FC = () => {
       return (
         <PartsHunterPane
           repos={repos}
+          hasActiveModel={hasActiveModel}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
           onNotify={showToast}
         />

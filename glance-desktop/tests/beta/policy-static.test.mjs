@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 const source = (name) => fs.readFileSync(new URL('../../' + name, import.meta.url), 'utf8');
-test('fixed Beta policy disables writes, model and MCP', () => {
+test('fixed Beta policy disables GitHub writes and MCP while enabling safe model use', () => {
   const policy = source('beta-policy.js');
   assert.match(policy, /Object\.freeze/);
-  for (const flag of ['allowGitHubWrites', 'allowModels', 'allowMcp']) assert.match(policy, new RegExp(flag + ': false'));
+  assert.match(policy, /readOnly: true/);
+  assert.match(policy, /allowGitHubWrites: false/);
+  assert.match(policy, /allowMcp: false/);
+  assert.match(policy, /allowModels: true/);
   assert.doesNotMatch(policy, /process\.env/);
   assert.match(source('write-guard.js'), /beta\.allowGitHubWrites && allowWrites === true/);
   const bridge = source('../glance-github/github-bridge.mjs');

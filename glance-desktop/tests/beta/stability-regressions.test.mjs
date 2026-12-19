@@ -74,7 +74,10 @@ test('manual patrol refresh is wired from renderer through preload and main', ()
   assert.match(read('main.js'), /workbench:run-patrol[\s\S]*?forceRefresh \? '\/api\/patrol\?refresh=1' : '\/api\/patrol'/);
   const pane = read('renderer/src/components/PatrolPane.tsx');
   assert.match(pane, /runPatrol\(false, false\)/);
-  assert.match(pane, /onClick=\{\(\) => runPatrol\(false, true\)\}/);
+  assert.match(pane, /runGenerate\(false, true\)/);
+  assert.match(pane, /runGenerate\(true, true\)/);
+  assert.match(read('preload.js'), /generatePatrolJobs: \(params\) => ipcRenderer\.invoke\('workbench:generate-patrol-jobs', params\)/);
+  assert.match(read('main.js'), /workbench:generate-patrol-jobs/);
 });
 
 test('patrol separates source truncation from the 24-row findings display cap', async (t) => {

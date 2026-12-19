@@ -10,6 +10,11 @@ const { WriteGateway } = require('./write-guard');
 const beta = require('./beta-policy');
 const { canonicalId, pickFolderForAccount } = require('./account-session');
 const { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta } = require('./account-repo-meta');
+const {
+  readAccountMemory, publicWorkspaceSnapshot, savePatrolPolicy, savePatrolRule, saveRepoGuardrail,
+  isValidRepoKey, StorageReadError,
+} = require('./account-memory');
+const { generatePatrolJobs, updateMaintenanceJob } = require('./patrol-planner');
 const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
 const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
@@ -243,6 +248,22 @@ function stopForAccountChange() {
 }
 function stoppedReply() {
   return { ok: false, status: 409, json: { code: 'GH_ACCOUNT_CHANGED' } };
+}
+function toSerializableIpcError(error, fallbackCode = 'MEMORY_OPERATION_FAILED') {
+  const raw = String(error?.message || '本地操作失败');
+  if (/^[A-Z][A-Z0-9_]*\|/.test(raw)) {
+    const wrapped = new Error(raw);
+    wrapped.code = raw.slice(0, raw.indexOf('|'));
+    return wrapped;
+  }
+  const code = error?.code === 'CONFIG_READ_FAILED' || error instanceof StorageReadError
+    ? 'CONFIG_READ_FAILED'
+    : error?.code === 'UNSAFE_LOCAL_PATH'
+      ? 'UNSAFE_LOCAL_PATH'
+      : fallbackCode;
+  const wrapped = new Error(`${code}|${raw}`);
+  wrapped.code = code;
+  return wrapped;
 }
 async function bridgeJsonRaw(pathname, method = 'GET', body = undefined, { signal = AbortSignal.timeout(12000) } = {}) {
   if (accountStopped) return stoppedReply();
@@ -534,7 +555,7 @@ function registerIpc() {
   });
   const handle = (channel, callback) => ipcMain.handle(channel, (event, ...args) => {
     if (!trusted(event)) throw new Error('仅可信桌面会话可访问本地工作台');
-    if (!isBetaInvokeAllowed(channel)) throw new Error('只读 Beta 首发未启用模型、CLI 或 MCP');
+    if (!isBetaInvokeAllowed(channel)) throw new Error('当前只读 Beta 未启用该本地能力');
     return callback(event, ...args);
   });
   on('workbench:set-mode', (_ev, mode) => {
@@ -939,9 +960,8 @@ function registerIpc() {
     }
     return {
       ...config,
-      ...(betaSettings || {}),
-      providers: [],
-      activeId: null,
+      autoPatrolHours: betaSettings ? betaSettings.autoPatrolHours : config.autoPatrolHours,
+      ...(beta.allowModels ? {} : { providers: [], activeId: null }),
       readError: [config.readError, betaError].filter(Boolean).join('；') || null,
     };
   };
@@ -964,11 +984,134 @@ function registerIpc() {
   );
 
   handle('workbench:update-agent-settings', (_ev, patch) => {
-    saveBetaSettings(app.getPath('userData'), betaSchedulePatch(patch));
+    const next = betaSchedulePatch(patch);
+    if (Object.hasOwn(next, 'autoPatrolHours')) {
+      saveBetaSettings(app.getPath('userData'), { autoPatrolHours: next.autoPatrolHours });
+    }
+    if (Object.hasOwn(next, 'dailyLimit')) {
+      agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
+    }
     return currentBetaConfig();
   });
 
   handle('workbench:detect-local-clis', () => agentEngine.detectLocalClis());
+
+  handle('workbench:get-patrol-workspace', async () => {
+    try {
+      const accountId = await checkedAccountId();
+      const memory = readAccountMemory(app.getPath('userData'), accountId);
+      return publicWorkspaceSnapshot(memory);
+    } catch (err) {
+      throw toSerializableIpcError(err, 'MEMORY_READ_FAILED');
+    }
+  });
+
+  handle('workbench:save-patrol-policy', async (_ev, repoKey, patch) => {
+    try {
+      const accountId = await checkedAccountId();
+      return savePatrolPolicy(app.getPath('userData'), accountId, repoKey, patch);
+    } catch (err) {
+      throw toSerializableIpcError(err, 'INVALID_INPUT');
+    }
+  });
+
+  handle('workbench:save-patrol-rule', async (_ev, ruleInput) => {
+    try {
+      const accountId = await checkedAccountId();
+      return savePatrolRule(app.getPath('userData'), accountId, ruleInput);
+    } catch (err) {
+      throw toSerializableIpcError(err, 'INVALID_INPUT');
+    }
+  });
+
+  handle('workbench:save-repo-guardrail', async (_ev, repoKey, guardrailInput) => {
+    try {
+      const accountId = await checkedAccountId();
+      return saveRepoGuardrail(app.getPath('userData'), accountId, repoKey, guardrailInput);
+    } catch (err) {
+      throw toSerializableIpcError(err, 'INVALID_INPUT');
+    }
+  });
+
+  handle('workbench:generate-patrol-jobs', async (_ev, params) => {
+    try {
+      const options = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
+      const allowed = new Set(['forceRefresh', 'useAi', 'repoKey']);
+      if (Object.keys(options).some((key) => !allowed.has(key))) {
+        throw new Error('维护单生成参数无效');
+      }
+      const forceRefresh = Boolean(options.forceRefresh);
+      const useAi = Boolean(options.useAi);
+      const policyRepoKey = options.repoKey == null || options.repoKey === '' ? null : String(options.repoKey);
+      if (policyRepoKey && !isValidRepoKey(policyRepoKey)) throw new Error('目标仓库 ID 无效');
+      const accountId = await checkedAccountId();
+      const userDataDir = app.getPath('userData');
+      const [rawPatrol, rawRepos] = await Promise.all([
+        bridgeJson(forceRefresh ? '/api/patrol?refresh=1' : '/api/patrol'),
+        bridgeJson(forceRefresh ? '/api/repos?scope=all&refresh=1' : '/api/repos?scope=all'),
+      ]);
+      const report = validateBridgePayload('patrol', rawPatrol);
+      const reposPayload = validateBridgePayload('repos', rawRepos);
+      if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+      const memory = readAccountMemory(userDataDir, accountId);
+      const policies = memory.policies.byRepo;
+      let preferredId = null;
+      if (policyRepoKey && policies[policyRepoKey]?.preferredProviderId) {
+        preferredId = policies[policyRepoKey].preferredProviderId;
+      } else {
+        const managed = Object.entries(policies).filter(([, policy]) => policy.enabled);
+        if (managed.length === 1 && managed[0][1].preferredProviderId) {
+          preferredId = managed[0][1].preferredProviderId;
+        }
+      }
+      const provider = (preferredId && agentEngine.getProviderById(preferredId)) || agentEngine.getActiveProvider();
+      const result = await generatePatrolJobs({
+        userDataDir,
+        accountId,
+        report,
+        repos: reposPayload.items,
+        repoMeta,
+        policyRepoKey,
+        useAi,
+        provider,
+        getProviderById: (providerId) => agentEngine.getProviderById(providerId),
+        callProvider: (p, systemPrompt, userPrompt, maxTokens) =>
+          agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens),
+        memory,
+      });
+      if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      return {
+        report: result.report,
+        deltaSummary: result.deltaSummary,
+        jobs: result.jobs,
+        aiUsed: result.aiUsed,
+        providerName: result.providerName,
+        aiError: result.aiError,
+      };
+    } catch (err) {
+      throw toSerializableIpcError(err, 'PATROL_GENERATE_FAILED');
+    }
+  });
+
+  handle('workbench:update-maintenance-job', async (_ev, jobId, patch) => {
+    try {
+      const accountId = await checkedAccountId();
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('工单更新参数无效');
+      const allowed = new Set(['status', 'feedbackNote', 'promoteToGuardrail']);
+      if (Object.keys(patch).some((key) => !allowed.has(key))) throw new Error('工单更新包含不支持的字段');
+      return updateMaintenanceJob({
+        userDataDir: app.getPath('userData'),
+        accountId,
+        jobId,
+        status: patch.status,
+        feedbackNote: patch.feedbackNote,
+        promoteToGuardrail: Boolean(patch.promoteToGuardrail),
+      });
+    } catch (err) {
+      throw toSerializableIpcError(err, 'JOB_UPDATE_FAILED');
+    }
+  });
 
   handle('workbench:get-mcp-config', () => agentEngine.getMcpConfig());
 

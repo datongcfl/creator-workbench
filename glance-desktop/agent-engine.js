@@ -55,6 +55,14 @@ const PROVIDER_PRESETS = {
 
 const KNOWN_CLI_TEMPLATES = [
   {
+    preset: 'agy',
+    name: 'Google Antigravity CLI',
+    command: 'agy',
+    args: ['--mode', 'plan', '--output-format', 'text', '-p'],
+    model: 'antigravity-cli',
+    desc: '复用本机已登录的 Antigravity CLI（只读规划模式，免额外 API 费）',
+  },
+  {
     preset: 'codex',
     name: 'OpenAI Codex CLI',
     command: 'codex',
@@ -462,6 +470,7 @@ class AgentEngine {
       const isClaude = provider.preset === 'claude' || /\bclaude(\.ps1|\.cmd|\.exe)?$/i.test(provider.command);
       const isGemini = provider.preset === 'gemini' || /\bgemini(\.ps1|\.cmd|\.exe)?$/i.test(provider.command);
       const isAider = provider.preset === 'aider' || /\baider(\.exe)?$/i.test(provider.command);
+      const isAgy = provider.preset === 'agy' || /\bagy(\.exe|\.cmd)?$/i.test(provider.command);
 
       if (isCodex) {
         tempOutFile = path.join(os.tmpdir(), `wb-codex-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
@@ -499,6 +508,12 @@ class AgentEngine {
             spawnArgs.push(tempMsgFile);
           }
         }
+      } else if (isAgy) {
+        spawnArgs = spawnArgs.filter((arg) => arg !== '-p');
+        if (!spawnArgs.includes('--output-format')) {
+          spawnArgs.push('--output-format', 'text');
+        }
+        spawnArgs.push('-p');
       }
 
       let launch;

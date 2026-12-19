@@ -14,6 +14,7 @@ import { Check, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
 import type { AuditLogEntry, GatePrefillDraft, InboxDetail, InboxItem, ReviewCard } from '../types';
 
 interface InboxPaneProps {
+  hasActiveModel?: boolean;
   onOpenUrl: (url: string) => void;
   onCountChange: (count: number | null) => void;
   onSendToGate?: (draft: GatePrefillDraft) => void;
@@ -33,6 +34,7 @@ const VERDICT_VARIANT: Record<ReviewCard['verdict'], 'success' | 'warning' | 'er
 };
 
 export const InboxPane: React.FC<InboxPaneProps> = ({
+  hasActiveModel = false,
   onOpenUrl,
   onCountChange,
   onSendToGate,
@@ -431,8 +433,8 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
                                 />
                               </div>
                               <Button
-                                label="Beta 未启用 AI"
-                                isDisabled={true}
+                                label={hasActiveModel ? 'AI 复核' : '接入 AI 后可用'}
+                                isDisabled={!hasActiveModel}
                                 variant="ghost"
                                 size="sm"
                                 icon={<Sparkles size={12} />}

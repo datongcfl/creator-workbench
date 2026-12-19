@@ -3,21 +3,45 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { Divider } from '@astryxdesign/core/Divider';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
-import { ExternalLink, FilePlus2, RefreshCw, Sparkles } from 'lucide-react';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Check, Clock, Copy, EyeOff, Plus, RefreshCw, Shield, Sparkles, Trash2, X } from 'lucide-react';
 import { patrolPresentation } from '../data-status.mjs';
-import type { PatrolFinding, PatrolReport } from '../types';
+import { REPO_STATUS_LABELS } from '../repo-status';
+import type {
+  GuardrailMap,
+  MaintenanceJob,
+  MaintenanceJobStatus,
+  ModelProviderPublic,
+  PatrolCadenceDays,
+  PatrolFinding,
+  PatrolPolicy,
+  PatrolReport,
+  PatrolScope,
+  PatrolWorkspace,
+  RepoItem,
+  RepoMetaMap,
+  RepoStatus,
+  PatrolDeltaSummary,
+} from '../types';
 
 interface PatrolPaneProps {
   autoPatrolHours: number;
   hasActiveModel?: boolean;
+  repos?: RepoItem[];
+  repoMeta?: RepoMetaMap;
+  providers?: ModelProviderPublic[];
   onOpenUrl: (url: string) => void;
+  onOpenAccess?: () => void;
   onUpdateAutoPatrol: (hours: number) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
+
+type PatrolView = 'jobs' | 'contracts' | 'guardrails';
 
 const PRIORITY_VARIANT: Record<PatrolFinding['priority'], 'error' | 'warning' | 'info'> = {
   P0: 'error',
@@ -25,23 +49,91 @@ const PRIORITY_VARIANT: Record<PatrolFinding['priority'], 'error' | 'warning' | 
   P2: 'info',
 };
 
+const SCOPE_LABELS: Record<PatrolScope, string> = {
+  deps: '升级',
+  bugfix: '修Bug',
+  feature: '功能',
+  hygiene: '文档卫生',
+};
+const ALL_SCOPES: PatrolScope[] = ['deps', 'bugfix', 'feature', 'hygiene'];
+const CATEGORY_LABELS: Record<PatrolScope, string> = {
+  deps: '依赖',
+  bugfix: '修Bug',
+  feature: '功能',
+  hygiene: '卫生',
+};
+const STATUS_ORDER: Record<string, number> = { active: 0, maintaining: 1, shipped: 2, archived: 3 };
+
+function friendlyError(err: unknown, fallback = '操作失败'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
+  const match = raw.match(/[A-Z][A-Z0-9_]+\|/);
+  return match ? raw.slice((match.index || 0) + match[0].length) : raw;
+}
+
+function defaultPolicy(): PatrolPolicy {
+  return {
+    enabled: false,
+    scopes: ['deps', 'hygiene'],
+    cadenceDays: 7,
+    preferredProviderId: null,
+    autonomyLevel: 'L0',
+    verifyCommands: [],
+    notes: '',
+  };
+}
+
 export const PatrolPane: React.FC<PatrolPaneProps> = ({
   autoPatrolHours,
   hasActiveModel = false,
+  repos = [],
+  repoMeta = {},
+  providers = [],
   onOpenUrl,
+  onOpenAccess,
   onUpdateAutoPatrol,
   onNotify,
 }) => {
+  const [view, setView] = useState<PatrolView>('jobs');
   const [report, setReport] = useState<PatrolReport | null>(null);
+  const [workspace, setWorkspace] = useState<PatrolWorkspace | null>(null);
+  const [deltaSummary, setDeltaSummary] = useState<PatrolDeltaSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [deepLoading, setDeepLoading] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [creatingId, setCreatingId] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const [jobActionId, setJobActionId] = useState<string | null>(null);
+  const [rejectOpenId, setRejectOpenId] = useState<string | null>(null);
+  const [rejectNote, setRejectNote] = useState('');
+  const [rejectPromote, setRejectPromote] = useState(false);
+
+  const [verifyDrafts, setVerifyDrafts] = useState<Record<string, string>>({});
+  const [newGuardrailScope, setNewGuardrailScope] = useState('global');
+  const [newGuardrail, setNewGuardrail] = useState('');
+  const [guardrailBusy, setGuardrailBusy] = useState(false);
+
   const patrolRequest = useRef(0);
+  const workspaceRequest = useRef(0);
+
+  const loadWorkspace = useCallback(async () => {
+    if (typeof window.workbenchAPI.getPatrolWorkspace !== 'function') return;
+    const requestId = ++workspaceRequest.current;
+    try {
+      const next = await window.workbenchAPI.getPatrolWorkspace();
+      if (requestId !== workspaceRequest.current) return;
+      setWorkspace(next);
+      setWorkspaceError(null);
+    } catch (err) {
+      if (requestId !== workspaceRequest.current) return;
+      const message = friendlyError(err, '本地维护记忆读取失败');
+      setWorkspaceError(message);
+      onNotify(message, 'error');
+    }
+  }, [onNotify]);
 
   const runPatrol = useCallback(async (deep = false, forceRefresh = false) => {
     const requestId = ++patrolRequest.current;
-    if (deep) setDeepLoading(true);
+    if (deep) setAiLoading(true);
     else setLoading(true);
     setError(null);
     try {
@@ -50,116 +142,357 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       setReport(res);
       if (res.stale) {
         onNotify('GitHub 回源失败，当前展示为历史缓存', 'error');
-      } else if (deep && res.aiSummary) {
-        onNotify(`已完成 AI 深度巡检（${res.providerName || '默认模型'}）`);
       } else if (deep && res.aiError) {
         onNotify(res.aiError, 'error');
       }
     } catch (err) {
       if (requestId !== patrolRequest.current) return;
-      setError(err instanceof Error ? err.message : '仓库巡检失败');
-      onNotify(err instanceof Error ? err.message : '仓库巡检失败', 'error');
+      const message = friendlyError(err, '仓库巡检失败');
+      setError(message);
+      onNotify(message, 'error');
     } finally {
       if (requestId === patrolRequest.current) {
         setLoading(false);
-        setDeepLoading(false);
+        setAiLoading(false);
       }
     }
   }, [onNotify]);
 
-  useEffect(() => {
-    runPatrol(false, false);
-    return () => { patrolRequest.current++; };
-  }, [runPatrol]);
-
-  const handleCreateIssue = async (finding: PatrolFinding) => {
-    setCreatingId(finding.id);
+  const runGenerate = useCallback(async (useAi = false, forceRefresh = true) => {
+    if (useAi && !hasActiveModel) {
+      onNotify('请先在「接入」页配置云端模型或本机 CLI，再生成 AI 维护单', 'info');
+      if (onOpenAccess) onOpenAccess();
+      return;
+    }
+    if (typeof window.workbenchAPI.generatePatrolJobs !== 'function') {
+      await runPatrol(useAi, forceRefresh);
+      return;
+    }
+    const requestId = ++patrolRequest.current;
+    if (useAi) setAiLoading(true);
+    else setLoading(true);
+    setError(null);
+    setAiNotice(null);
     try {
-      const res = await window.workbenchAPI.createGitHubIssue({
-        repo: finding.repo,
-        title: `[巡检建议] ${finding.title}`,
-        body: `**问题原因**：${finding.reason}\n\n**建议动作**：${finding.suggestion}\n\n*由工作台定期巡检自动生成*`,
-      });
-      if (res?.auditWarning) {
-        onNotify(res.auditWarning, 'error');
+      const res = await window.workbenchAPI.generatePatrolJobs({ forceRefresh, useAi });
+      if (requestId !== patrolRequest.current) return;
+      setReport(res.report);
+      setDeltaSummary(res.deltaSummary);
+      setWorkspace((prev) => prev ? {
+        ...prev,
+        jobs: res.jobs,
+        baselineCapturedAt: res.deltaSummary.baselineCapturedAt,
+      } : prev);
+      if (res.aiError) {
+        setAiNotice(res.aiError);
+        onNotify(res.aiError, 'error');
+      } else if (res.aiUsed) {
+        onNotify(`已用 ${res.providerName || '默认模型'} 生成 AI 维护工单`);
       } else {
-        onNotify(`已在 ${finding.repo} 创建 Issue`);
+        onNotify('已按规则完成扫描并生成维护工单');
       }
-      if (res.url) {
-        onOpenUrl(res.url);
+      if (res.report.stale) {
+        onNotify('GitHub 回源失败，当前展示为历史缓存', 'error');
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '创建 Issue 失败', 'error');
+      if (requestId !== patrolRequest.current) return;
+      const message = friendlyError(err, '仓库巡检失败');
+      setError(message);
+      onNotify(message, 'error');
     } finally {
-      setCreatingId(null);
+      if (requestId === patrolRequest.current) {
+        setLoading(false);
+        setAiLoading(false);
+      }
+    }
+  }, [hasActiveModel, onNotify, onOpenAccess, runPatrol]);
+
+  useEffect(() => {
+    void loadWorkspace();
+    void runPatrol(false, false);
+    return () => {
+      patrolRequest.current++;
+      workspaceRequest.current++;
+    };
+  }, [loadWorkspace, runPatrol]);
+
+  const savePolicyPatch = useCallback(async (repoKey: string, patch: Partial<PatrolPolicy>) => {
+    if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return false;
+    try {
+      const policies = await window.workbenchAPI.savePatrolPolicy(repoKey, patch);
+      setWorkspace((prev) => prev ? { ...prev, policies } : prev);
+      onNotify('维护契约已保存');
+      return true;
+    } catch (err) {
+      onNotify(friendlyError(err, '维护契约保存失败'), 'error');
+      return false;
+    }
+  }, [onNotify]);
+
+  const submitJobUpdate = useCallback(async (
+    jobId: string,
+    patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean },
+    successMsg: string,
+  ) => {
+    if (typeof window.workbenchAPI.updateMaintenanceJob !== 'function') {
+      onNotify('当前会话不支持更新维护工单', 'error');
+      return null;
+    }
+    setJobActionId(jobId);
+    try {
+      const res = await window.workbenchAPI.updateMaintenanceJob(jobId, patch);
+      setWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      onNotify(successMsg);
+      return res;
+    } catch (err) {
+      onNotify(friendlyError(err, '维护工单更新失败'), 'error');
+      return null;
+    } finally {
+      setJobActionId(null);
+    }
+  }, [onNotify]);
+
+  const handleCopyHandoff = async (job: MaintenanceJob) => {
+    setJobActionId(job.id);
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('当前环境不支持剪贴板写入');
+      }
+      await navigator.clipboard.writeText(job.brief.handoffPrompt);
+      if (typeof window.workbenchAPI.updateMaintenanceJob === 'function' && job.status === 'ready') {
+        const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dispatched' });
+        setWorkspace((prev) => prev ? { ...prev, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      }
+      onNotify('已复制交接单，并将工单标记为已派发');
+    } catch (err) {
+      onNotify(friendlyError(err, '复制交接单失败'), 'error');
+    } finally {
+      setJobActionId(null);
     }
   };
 
+  const handleReject = async (job: MaintenanceJob) => {
+    const note = rejectNote.trim();
+    if (rejectPromote && !note) {
+      onNotify('同步写入本仓库维护红线前，请先填写打回原因', 'error');
+      return;
+    }
+    const res = await submitJobUpdate(
+      job.id,
+      { status: 'rejected', feedbackNote: note, promoteToGuardrail: rejectPromote },
+      rejectPromote ? '已打回工单，并将原因沉淀为本仓库维护红线' : '已打回工单',
+    );
+    if (res) {
+      setRejectOpenId(null);
+      setRejectNote('');
+      setRejectPromote(false);
+    }
+  };
+
+  const handleRuleDismiss = async (job: MaintenanceJob, action: 'snooze' | 'ignore') => {
+    if (typeof window.workbenchAPI.savePatrolRule !== 'function' ||
+        typeof window.workbenchAPI.updateMaintenanceJob !== 'function') {
+      onNotify('当前会话不支持降噪规则', 'error');
+      return;
+    }
+    setJobActionId(job.id);
+    try {
+      const until = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const rules = await window.workbenchAPI.savePatrolRule(action === 'snooze'
+        ? {
+            repoKey: job.repoKey,
+            category: job.category,
+            fingerprint: job.fingerprint,
+            action: 'snooze',
+            until,
+            reason: '暂缓 7 天',
+          }
+        : {
+            repoKey: job.repoKey,
+            category: job.category,
+            fingerprint: '*',
+            action: 'ignore',
+            until: null,
+            reason: '忽略此类',
+          });
+      const res = await window.workbenchAPI.updateMaintenanceJob(job.id, { status: 'dismissed' });
+      setWorkspace((prev) => prev ? { ...prev, rules, jobs: res.jobs, guardrails: res.guardrails } : prev);
+      setRejectOpenId(null);
+      onNotify(action === 'snooze' ? '已暂缓 7 天，期间不再重复提醒' : '已忽略此类提醒，可在「红线与降噪」中恢复');
+    } catch (err) {
+      onNotify(friendlyError(err, '降噪规则保存失败'), 'error');
+    } finally {
+      setJobActionId(null);
+    }
+  };
+
+  const saveGuardrail = useCallback(async (scopeKey: string, input: { id?: string; rule?: string; active?: boolean; deleteId?: string; source?: string }) => {
+    if (typeof window.workbenchAPI.saveRepoGuardrail !== 'function') return false;
+    setGuardrailBusy(true);
+    try {
+      const guardrails: GuardrailMap = await window.workbenchAPI.saveRepoGuardrail(scopeKey, input);
+      setWorkspace((prev) => prev ? { ...prev, guardrails } : prev);
+      onNotify('维护红线已更新');
+      return true;
+    } catch (err) {
+      onNotify(friendlyError(err, '维护红线保存失败'), 'error');
+      return false;
+    } finally {
+      setGuardrailBusy(false);
+    }
+  }, [onNotify]);
+
+  const addGuardrail = async () => {
+    const rule = newGuardrail.trim();
+    if (!rule) {
+      onNotify('请先填写维护红线内容', 'error');
+      return;
+    }
+    const ok = await saveGuardrail(newGuardrailScope, { rule, source: 'manual' });
+    if (ok) setNewGuardrail('');
+  };
+
+  const restoreRule = async (ruleId: string) => {
+    if (typeof window.workbenchAPI.savePatrolRule !== 'function') return;
+    try {
+      const rules = await window.workbenchAPI.savePatrolRule({ deleteId: ruleId });
+      setWorkspace((prev) => prev ? { ...prev, rules } : prev);
+      onNotify('已恢复该类提醒');
+    } catch (err) {
+      onNotify(friendlyError(err, '恢复提醒失败'), 'error');
+    }
+  };
+
+  const repoNameByKey = (repoKey: string) => {
+    const id = repoKey.startsWith('repo:') ? repoKey.slice(5) : '';
+    const repo = repos.find((item) => String(item.id) === id);
+    return repo ? repo.name : repoKey;
+  };
+
+  const policies = workspace?.policies || {};
+  const rules = workspace?.rules || [];
+  const guardrails: GuardrailMap = workspace?.guardrails || { global: [], byRepo: {} };
+  const activeJobs = (workspace?.jobs || [])
+    .filter((job) => job.status === 'ready' || job.status === 'dispatched')
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const managedRepoCount = repos.filter((repo) => {
+    const key = `repo:${repo.id}`;
+    return Boolean(policies[key]?.enabled) && repoMeta[key]?.status !== 'archived';
+  }).length;
+  const activeRuleCount = rules.filter((rule) =>
+    rule.action === 'ignore' || (rule.action === 'snooze' && Boolean(rule.until) && Date.parse(rule.until || '') > Date.now()),
+  ).length;
+  const suppressedCount = activeRuleCount || deltaSummary?.suppressedCount || 0;
+  const newCount = deltaSummary?.newCount ?? (workspace?.jobs || []).filter((job) => job.delta === 'new').length;
+
+  const sortedContractRepos = [...repos].sort((a, b) => {
+    const aStatus = repoMeta[`repo:${a.id}`]?.status || '';
+    const bStatus = repoMeta[`repo:${b.id}`]?.status || '';
+    const order = (STATUS_ORDER[aStatus] ?? 2) - (STATUS_ORDER[bStatus] ?? 2);
+    return order || a.name.localeCompare(b.name);
+  });
+
+  const guardrailScopeOptions = Array.from(new Set([
+    'global',
+    ...Object.keys(guardrails.byRepo || {}),
+    ...Object.keys(policies),
+    ...sortedContractRepos.map((repo) => `repo:${repo.id}`),
+  ]));
+
   const presentation = patrolPresentation(report, loading, error);
+
+  const renderGuardrailGroup = (scopeKey: string, entries: GuardrailMap['global']) => (
+    <div key={scopeKey} className="wb-panel-section" style={{ gap: 6 }}>
+      <div className="wb-panel-label">
+        {scopeKey === 'global' ? '全局红线' : `${repoNameByKey(scopeKey)}（${scopeKey}）`}
+      </div>
+      {entries.length === 0 ? (
+        <span className="wb-meta">暂无维护红线</span>
+      ) : entries.map((entry) => (
+        <div key={entry.id} className="wb-repo-head" style={{ alignItems: 'flex-start' }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="wb-repo-desc" style={{ whiteSpace: 'normal' }}>{entry.rule}</div>
+            <div className="wb-meta">
+              来源：{entry.source === 'rejected-feedback' ? '打回反馈' : entry.source} · {entry.active ? '启用中' : '已停用'}
+            </div>
+          </div>
+          <div className="wb-card-actions">
+            <Button
+              label={entry.active ? '停用' : '启用'}
+              variant="ghost"
+              size="sm"
+              isDisabled={guardrailBusy}
+              onClick={() => { void saveGuardrail(scopeKey, { id: entry.id, active: !entry.active }); }}
+            />
+            <Button
+              label="删除"
+              variant="ghost"
+              size="sm"
+              icon={<Trash2 size={12} />}
+              isDisabled={guardrailBusy}
+              onClick={() => { void saveGuardrail(scopeKey, { deleteId: entry.id }); }}
+            />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
   return (
     <div className="wb-pane">
       {error && <Banner status="error" title="本次巡检失败" description={error} />}
+      {workspaceError && (
+        <Banner status="error" title="本地维护记忆读取失败，原文件未改动" description={workspaceError} />
+      )}
       <div className="wb-pane-head">
         <div>
-          <Heading level={5} className="wb-section-heading">仓库定期巡检</Heading>
+          <Heading level={5} className="wb-section-heading">巡检与维护工单</Heading>
           <span className="wb-meta">
             {report
               ? `${report.stale ? '缓存时间（回源失败）：' : '上次扫描：'}${new Date(report.checkedAt).toLocaleString('zh-CN')}`
               : loading ? '正在扫描...' : '尚无成功巡检'}
+            {workspace?.baselineCapturedAt ? ` · 基线：${new Date(workspace.baselineCapturedAt).toLocaleString('zh-CN')}` : ''}
           </span>
         </div>
         <div className="wb-card-actions">
           <Button
-            label="立即巡检"
+            label="立即扫描（规则）"
             variant="secondary"
             size="sm"
             icon={<RefreshCw size={13} />}
             isLoading={loading}
-            onClick={() => runPatrol(false, true)}
+            onClick={() => runGenerate(false, true)}
           />
           <Button
-            label="AI 参谋"
+            label="AI 生成维护单"
             variant="primary"
             size="sm"
             icon={<Sparkles size={13} />}
-            isLoading={deepLoading}
-            isDisabled={true}
-            onClick={() => runPatrol(true, true)}
+            isLoading={aiLoading}
+            onClick={() => runGenerate(true, true)}
           />
         </div>
       </div>
 
       <SegmentedControl
-        value={String(autoPatrolHours)}
-        onChange={(v) => onUpdateAutoPatrol(Number(v))}
-        label="定时自动巡检频率"
+        value={view}
+        onChange={(value) => setView(value as PatrolView)}
+        label="巡检视图切换"
         size="sm"
         layout="fill"
       >
-        <SegmentedControlItem value="0" label="不定时（打开页扫描）" />
-        <SegmentedControlItem value="24" label="每天自动" />
-        <SegmentedControlItem value="168" label="每周自动" />
+        <SegmentedControlItem value="jobs" label="维护工单" />
+        <SegmentedControlItem value="contracts" label="托管契约" />
+        <SegmentedControlItem value="guardrails" label="红线与降噪" />
       </SegmentedControl>
 
-      {report && (
-        <div className="wb-kpi-grid">
-          <div className="wb-kpi-btn">
-            <span className="wb-kpi-num">{report.totalRepos}</span>
-            <span className="wb-kpi-label">仓库</span>
-          </div>
-          <div className="wb-kpi-btn">
-            <span className="wb-kpi-num">{report.openPrs}</span>
-            <span className="wb-kpi-label">待审 PR</span>
-          </div>
-          <div className="wb-kpi-btn">
-            <span className="wb-kpi-num">{report.openIssues}</span>
-            <span className="wb-kpi-label">Issue</span>
-          </div>
-          <div className="wb-kpi-btn">
-            <span className="wb-kpi-num">{report.urgentCount}</span>
-            <span className="wb-kpi-label">P0 紧急</span>
-          </div>
-        </div>
+      {aiNotice && (
+        <Banner
+          status="warning"
+          title="AI 维护规划已回退规则工单"
+          description={aiNotice}
+          collapsible={false}
+        />
       )}
 
       {report?.stale && (
@@ -178,7 +511,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         />
       )}
 
-      {report?.aiSummary && (
+      {report?.aiSummary && view === 'jobs' && (
         <Banner
           status="info"
           title={`AI 巡检参谋建议（${report.providerName || '默认模型'}）`}
@@ -187,55 +520,377 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         />
       )}
 
-      {loading && !report ? (
+      {view === 'jobs' && (
+        <>
+          <div className="wb-kpi-grid">
+            <div className="wb-kpi-btn">
+              <span className="wb-kpi-num">{newCount}</span>
+              <span className="wb-kpi-label">新增变化</span>
+            </div>
+            <div className="wb-kpi-btn">
+              <span className="wb-kpi-num">{activeJobs.length}</span>
+              <span className="wb-kpi-label">待派发工单</span>
+            </div>
+            <div className="wb-kpi-btn">
+              <span className="wb-kpi-num">{managedRepoCount}</span>
+              <span className="wb-kpi-label">托管仓库数</span>
+            </div>
+            <div className="wb-kpi-btn">
+              <span className="wb-kpi-num">{suppressedCount}</span>
+              <span className="wb-kpi-label">已降噪条数</span>
+            </div>
+          </div>
+
+          {loading && !report && activeJobs.length === 0 ? (
+            <div className="wb-scroll-list">
+              <Skeleton height={86} radius={3} />
+              <Skeleton height={86} radius={3} />
+              <Skeleton height={86} radius={3} />
+            </div>
+          ) : activeJobs.length === 0 ? (
+            <EmptyState
+              title="暂无待处理维护工单"
+              description={workspace
+                ? '在「托管契约」开启仓库维护后，点击「立即扫描（规则）」或「AI 生成维护单」。'
+                : presentation.description}
+              isCompact
+            />
+          ) : (
+            <div className="wb-scroll-list">
+              {activeJobs.map((job) => (
+                <div key={job.id} className="wb-patrol-card">
+                  <Card padding={3} variant="default">
+                    <div className="wb-repo-card-inner">
+                      <div className="wb-repo-head">
+                        <span className="wb-meta">{job.repoName}</span>
+                        <div className="wb-repo-badges">
+                          <Badge label={job.delta === 'new' ? '新增' : '持续'} variant={job.delta === 'new' ? 'info' : 'neutral'} />
+                          <Badge label={job.priority} variant={PRIORITY_VARIANT[job.priority]} />
+                        </div>
+                      </div>
+                      <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>{job.title}</div>
+                      <div className="wb-repo-desc" style={{ WebkitLineClamp: 4 }}>{job.rationale}</div>
+                      <div className="wb-meta">
+                        {CATEGORY_LABELS[job.category]} · 指派 Agent：{job.assignedProviderName || job.assignedProviderId || '未指派'}
+                        {' · '}红线 {job.brief.guardrailsApplied.length} 条
+                        {job.brief.verifyCommands.length > 0 ? ` · 验收命令 ${job.brief.verifyCommands.length} 条` : ' · 未配置验收命令'}
+                      </div>
+                      {job.status === 'dispatched' && (
+                        <div className="wb-meta">已复制交接单，等待外部 Agent 执行。</div>
+                      )}
+                      <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
+                        <Button
+                          label="复制交接单"
+                          variant="primary"
+                          size="sm"
+                          icon={<Copy size={13} />}
+                          isLoading={jobActionId === job.id}
+                          onClick={() => { void handleCopyHandoff(job); }}
+                        />
+                        <Button
+                          label="标记完成"
+                          variant="secondary"
+                          size="sm"
+                          icon={<Check size={13} />}
+                          isDisabled={jobActionId === job.id}
+                          onClick={() => {
+                            void submitJobUpdate(job.id, { status: 'accepted' }, '已标记维护工单完成');
+                          }}
+                        />
+                        <Button
+                          label="打回 / 记红线"
+                          variant="ghost"
+                          size="sm"
+                          icon={<X size={13} />}
+                          isDisabled={jobActionId === job.id}
+                          onClick={() => {
+                            setRejectOpenId(rejectOpenId === job.id ? null : job.id);
+                            setRejectNote('');
+                            setRejectPromote(false);
+                          }}
+                        />
+                        <Button
+                          label="暂缓 7 天"
+                          variant="ghost"
+                          size="sm"
+                          icon={<Clock size={13} />}
+                          isDisabled={jobActionId === job.id}
+                          onClick={() => { void handleRuleDismiss(job, 'snooze'); }}
+                        />
+                        <Button
+                          label="忽略此类"
+                          variant="ghost"
+                          size="sm"
+                          icon={<EyeOff size={13} />}
+                          isDisabled={jobActionId === job.id}
+                          onClick={() => { void handleRuleDismiss(job, 'ignore'); }}
+                        />
+                      </div>
+                      {rejectOpenId === job.id && (
+                        <div className="wb-panel-section" style={{ gap: 6 }}>
+                          <TextInput
+                            label="打回原因 / 新红线"
+                            value={rejectNote}
+                            onChange={setRejectNote}
+                            placeholder="写下你否决的原因或必须遵守的约束..."
+                            size="sm"
+                          />
+                          <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              checked={rejectPromote}
+                              onChange={(e) => setRejectPromote(e.target.checked)}
+                            />
+                            同步写入本仓库维护红线
+                          </label>
+                          <div className="wb-card-actions">
+                            <Button
+                              label="取消打回"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setRejectOpenId(null)}
+                            />
+                            <Button
+                              label="确认打回"
+                              variant="destructive"
+                              size="sm"
+                              isLoading={jobActionId === job.id}
+                              onClick={() => { void handleReject(job); }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </Card>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {view === 'contracts' && (
         <div className="wb-scroll-list">
-          <Skeleton height={86} radius={3} />
-          <Skeleton height={86} radius={3} />
-          <Skeleton height={86} radius={3} />
-        </div>
-      ) : !report || report.findings.length === 0 ? (
-        <EmptyState
-          title={presentation.title}
-          description={presentation.description}
-          isCompact
-        />
-      ) : (
-        <div className="wb-scroll-list">
-          {report.findings.map((f) => (
-            <div key={f.id} className="wb-patrol-card">
-              <Card padding={3} variant="default">
+          <Card padding={3} variant="default">
+            <div className="wb-repo-card-inner">
+              <div className="wb-repo-head">
+                <span className="wb-panel-label">自动巡检频率</span>
+                <span className="wb-meta">L0 只读规划：只生成工单，不会自动改代码或写入 GitHub</span>
+              </div>
+              <SegmentedControl
+                value={String(autoPatrolHours)}
+                onChange={(v) => onUpdateAutoPatrol(Number(v))}
+                label="定时自动巡检频率"
+                size="sm"
+                layout="fill"
+              >
+                <SegmentedControlItem value="0" label="不定时（打开页扫描）" />
+                <SegmentedControlItem value="24" label="每天自动" />
+                <SegmentedControlItem value="168" label="每周自动" />
+              </SegmentedControl>
+            </div>
+          </Card>
+
+          {sortedContractRepos.length === 0 ? (
+            <EmptyState
+              title="当前账号没有可托管的个人仓库"
+              description="同步 GitHub 数据后，可在这里为每个仓库开启维护契约。"
+              isCompact
+            />
+          ) : sortedContractRepos.map((repo) => {
+            const repoKey = `repo:${repo.id}`;
+            const policy = policies[repoKey] || defaultPolicy();
+            const meta = repoMeta[repoKey] || {};
+            const status = meta.status as RepoStatus | undefined;
+            const isArchived = status === 'archived';
+            const verifyValue = verifyDrafts[repoKey] ?? policy.verifyCommands.join('; ');
+            return (
+              <Card key={repo.id} padding={3} variant="default">
                 <div className="wb-repo-card-inner">
                   <div className="wb-repo-head">
-                    <span className="wb-meta">{f.repo}</span>
-                    <Badge label={f.priority} variant={PRIORITY_VARIANT[f.priority]} />
-                  </div>
-                  <div className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
-                    {f.title}
-                  </div>
-                  <div className="wb-repo-desc">{f.reason}</div>
-                  <div className="wb-repo-memo">{f.suggestion}</div>
-                  <div className="wb-editor-row">
+                    <div className="wb-repo-title-wrap">
+                      <span className="wb-repo-title">{repo.name}</span>
+                      <Badge label={status ? REPO_STATUS_LABELS[status] : '未标注'} variant="neutral" />
+                      {isArchived && <Badge label="已归档不生成工单" variant="neutral" />}
+                    </div>
                     <Button
-                      label="打开仓库"
-                      variant="ghost"
+                      label={policy.enabled ? '已开启维护' : '开启维护'}
+                      variant={policy.enabled ? 'secondary' : 'primary'}
                       size="sm"
-                      icon={<ExternalLink size={13} />}
-                      onClick={() => onOpenUrl(f.targetUrl || f.repoUrl)}
+                      isDisabled={isArchived}
+                      onClick={() => { void savePolicyPatch(repoKey, { enabled: !policy.enabled }); }}
                     />
+                  </div>
+                  <div className="wb-meta">
+                    本地目录：{meta.localPath ? meta.localPath : '未绑定（只做规则巡检，不做本地扫描）'}
+                  </div>
+                  <div className="wb-panel-section" style={{ gap: 6 }}>
+                    <span className="wb-panel-label">维护范围</span>
+                    <div className="wb-chip-row">
+                      {ALL_SCOPES.map((scope) => {
+                        const selected = policy.scopes.includes(scope);
+                        return (
+                          <button
+                            key={scope}
+                            type="button"
+                            className={`wb-sort-chip${selected ? ' is-active' : ''}`}
+                            style={{ border: '1px solid var(--color-border)', height: 28 }}
+                            aria-pressed={selected}
+                            onClick={() => {
+                              const scopes = selected
+                                ? policy.scopes.filter((item) => item !== scope)
+                                : [...policy.scopes, scope];
+                              void savePolicyPatch(repoKey, { scopes });
+                            }}
+                          >
+                            {SCOPE_LABELS[scope]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="wb-editor-row" style={{ flexWrap: 'wrap' }}>
+                    <select
+                      className="wb-select"
+                      style={{ maxWidth: 220 }}
+                      value={policy.preferredProviderId || ''}
+                      onChange={(e) => {
+                        void savePolicyPatch(repoKey, { preferredProviderId: e.target.value || null });
+                      }}
+                    >
+                      <option value="">默认指派：跟随当前默认引擎</option>
+                      {providers.map((provider) => (
+                        <option key={provider.id} value={provider.id}>
+                          {provider.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="wb-select"
+                      style={{ maxWidth: 140 }}
+                      value={String(policy.cadenceDays)}
+                      onChange={(e) => {
+                        void savePolicyPatch(repoKey, { cadenceDays: Number(e.target.value) as PatrolCadenceDays });
+                      }}
+                    >
+                      <option value="0">手动维护</option>
+                      <option value="7">每 7 天</option>
+                      <option value="14">每 14 天</option>
+                      <option value="30">每 30 天</option>
+                    </select>
+                  </div>
+                  <div className="wb-editor-row" style={{ alignItems: 'flex-end' }}>
+                    <div style={{ flex: 1, minWidth: 180 }}>
+                      <TextInput
+                        label="验收命令（分号分隔，最多 6 条）"
+                        value={verifyValue}
+                        onChange={(value) => setVerifyDrafts((prev) => ({ ...prev, [repoKey]: value }))}
+                        placeholder="npm test"
+                        size="sm"
+                      />
+                    </div>
                     <Button
-                      label="只读 Beta：未启用建 Issue"
-                      isDisabled={true}
+                      label="保存验收命令"
                       variant="secondary"
                       size="sm"
-                      icon={<FilePlus2 size={13} />}
-                      isLoading={creatingId === f.id}
-                      onClick={() => handleCreateIssue(f)}
+                      onClick={async () => {
+                        const commands = verifyValue.split(/[\n;]+/).map((item) => item.trim()).filter(Boolean);
+                        const ok = await savePolicyPatch(repoKey, { verifyCommands: commands });
+                        if (ok) {
+                          setVerifyDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[repoKey];
+                            return next;
+                          });
+                        }
+                      }}
                     />
                   </div>
                 </div>
               </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {view === 'guardrails' && (
+        <div className="wb-scroll-list">
+          <div className="wb-panel-section" style={{ gap: 8 }}>
+            <div className="wb-panel-label">维护红线（越用越懂你的踩坑记录）</div>
+            <div className="wb-editor-row" style={{ alignItems: 'flex-end', flexWrap: 'wrap' }}>
+              <select
+                className="wb-select"
+                style={{ maxWidth: 200 }}
+                value={newGuardrailScope}
+                onChange={(e) => setNewGuardrailScope(e.target.value)}
+              >
+                {guardrailScopeOptions.map((scopeKey) => (
+                  <option key={scopeKey} value={scopeKey}>
+                    {scopeKey === 'global' ? '全局红线' : repoNameByKey(scopeKey)}
+                  </option>
+                ))}
+              </select>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <TextInput
+                  label="新增维护红线"
+                  value={newGuardrail}
+                  onChange={setNewGuardrail}
+                  placeholder="如：不要改动公开 API 或数据库 schema"
+                  size="sm"
+                />
+              </div>
+              <Button
+                label="添加红线"
+                variant="primary"
+                size="sm"
+                icon={<Plus size={13} />}
+                isLoading={guardrailBusy}
+                onClick={() => { void addGuardrail(); }}
+              />
             </div>
-          ))}
+            {renderGuardrailGroup('global', guardrails.global || [])}
+            {Object.entries(guardrails.byRepo || {}).map(([scopeKey, entries]) =>
+              renderGuardrailGroup(scopeKey, entries),
+            )}
+          </div>
+
+          <Divider variant="subtle" />
+
+          <div className="wb-panel-section" style={{ gap: 8 }}>
+            <div className="wb-panel-head">
+              <span className="wb-panel-label">已忽略 / 暂缓提醒（{rules.length}）</span>
+              <Shield size={14} />
+            </div>
+            {rules.length === 0 ? (
+              <span className="wb-meta">暂无降噪规则。对维护工单点「暂缓 7 天」或「忽略此类」后会出现在这里。</span>
+            ) : rules.map((rule) => (
+              <Card key={rule.id} padding={3} variant="default">
+                <div className="wb-repo-card-inner">
+                  <div className="wb-repo-head">
+                    <span className="wb-repo-title" style={{ whiteSpace: 'normal' }}>
+                      {rule.repoKey === '*' ? '全局' : repoNameByKey(rule.repoKey)} · {rule.category === '*' ? '全部类别' : CATEGORY_LABELS[rule.category]}
+                    </span>
+                    <Badge label={rule.action === 'ignore' ? '永久忽略' : '暂缓中'} variant={rule.action === 'ignore' ? 'neutral' : 'info'} />
+                  </div>
+                  <div className="wb-meta">
+                    {rule.action === 'snooze' && rule.until ? `暂缓至 ${new Date(rule.until).toLocaleString('zh-CN')}` : '已忽略此类提醒'}
+                    {rule.reason ? ` · ${rule.reason}` : ''}
+                  </div>
+                  <div className="wb-editor-row">
+                    <span className="wb-meta" style={{ overflowWrap: 'anywhere' }}>
+                      指纹：{rule.fingerprint === '*' ? '全部（此类）' : rule.fingerprint}
+                    </span>
+                    <Button
+                      label="恢复提醒"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => { void restoreRule(rule.id); }}
+                    />
+                  </div>
+                </div>
+              </Card>
+            ))}
+          </div>
         </div>
       )}
     </div>

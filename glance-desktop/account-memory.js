@@ -1,0 +1,432 @@
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { isRecord, readJson, writeJson, StorageReadError } = require('./guarded-json');
+
+const ACCOUNT_MEMORY_ROOT = 'workbench-memory-accounts';
+const MEMORY_VERSION = 1;
+const REPO_KEY_RE = /^repo:[1-9][0-9]*$/;
+const SCOPES = Object.freeze(['deps', 'bugfix', 'feature', 'hygiene']);
+const CADENCES = Object.freeze([0, 7, 14, 30]);
+const PRIORITIES = Object.freeze(['P0', 'P1', 'P2']);
+const JOB_STATUSES = Object.freeze(['ready', 'dispatched', 'accepted', 'rejected', 'dismissed']);
+const MAX_JOBS = 100;
+const isIso = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const isText = (value, max, min = 0) => typeof value === 'string' && value.length >= min && value.length <= max;
+const isStringArray = (value, maxItems, maxLen, minLen = 0) =>
+  Array.isArray(value) && value.length <= maxItems &&
+  value.every((item) => isText(item, maxLen, minLen));
+const hasOnlyKeys = (value, allowed) => Object.keys(value).every((key) => allowed.includes(key));
+const unique = (list) => new Set(list).size === list.length;
+
+function normalizeAccountId(accountId) {
+  const id = typeof accountId === 'string'
+    ? accountId
+    : Number.isSafeInteger(accountId) && accountId > 0
+      ? String(accountId)
+      : '';
+  if (!/^[1-9][0-9]*$/.test(id)) {
+    throw new Error('未验证 GitHub 账号 ID，无法读取或保存工作台记忆');
+  }
+  return id;
+}
+
+function accountMemoryDir(userDataDir, accountId) {
+  if (typeof userDataDir !== 'string' || !userDataDir) {
+    throw new Error('本地数据目录无效，无法读取或保存工作台记忆');
+  }
+  return path.join(userDataDir, ACCOUNT_MEMORY_ROOT, normalizeAccountId(accountId));
+}
+
+function validPolicy(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['enabled', 'scopes', 'cadenceDays', 'preferredProviderId', 'autonomyLevel', 'verifyCommands', 'notes']) &&
+    typeof value.enabled === 'boolean' &&
+    Array.isArray(value.scopes) && value.scopes.every((scope) => SCOPES.includes(scope)) &&
+    unique(value.scopes) &&
+    CADENCES.includes(value.cadenceDays) &&
+    (value.preferredProviderId === null || isText(value.preferredProviderId, 128, 1)) &&
+    value.autonomyLevel === 'L0' &&
+    isStringArray(value.verifyCommands, 6, 160, 1) &&
+    isText(value.notes, 2000);
+}
+
+function validPolicies(value) {
+  return isRecord(value) && hasOnlyKeys(value, ['version', 'byRepo']) &&
+    value.version === MEMORY_VERSION && isRecord(value.byRepo) &&
+    Object.entries(value.byRepo).every(([repoKey, policy]) => REPO_KEY_RE.test(repoKey) && validPolicy(policy));
+}
+
+function validBaseline(value) {
+  return isRecord(value) && hasOnlyKeys(value, ['version', 'capturedAt', 'findingFingerprints', 'openInboxIds']) &&
+    value.version === MEMORY_VERSION &&
+    (value.capturedAt === null || isIso(value.capturedAt)) &&
+    isRecord(value.findingFingerprints) &&
+    Object.entries(value.findingFingerprints).every(([fingerprint, meta]) =>
+      isText(fingerprint, 256, 1) && isRecord(meta) &&
+      hasOnlyKeys(meta, ['firstSeenAt', 'lastSeenAt', 'priority']) &&
+      isIso(meta.firstSeenAt) && isIso(meta.lastSeenAt) && PRIORITIES.includes(meta.priority)) &&
+    isStringArray(value.openInboxIds, 500, 160);
+}
+
+function validRule(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['id', 'repoKey', 'category', 'fingerprint', 'action', 'until', 'reason', 'createdAt']) &&
+    isText(value.id, 100, 1) &&
+    (value.repoKey === '*' || REPO_KEY_RE.test(value.repoKey)) &&
+    (value.category === '*' || SCOPES.includes(value.category)) &&
+    isText(value.fingerprint, 256, 1) &&
+    (value.action === 'ignore' || value.action === 'snooze') &&
+    (value.action === 'ignore' ? value.until === null : isIso(value.until)) &&
+    isText(value.reason, 500) &&
+    isIso(value.createdAt);
+}
+
+function validRules(value) {
+  return isRecord(value) && hasOnlyKeys(value, ['version', 'rules']) &&
+    value.version === MEMORY_VERSION &&
+    Array.isArray(value.rules) && value.rules.length <= 500 &&
+    value.rules.every(validRule) &&
+    unique(value.rules.map((rule) => rule.id));
+}
+
+function validGuardrailEntry(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['id', 'rule', 'source', 'active', 'createdAt']) &&
+    isText(value.id, 100, 1) &&
+    isText(value.rule, 500, 1) && value.rule.trim().length > 0 &&
+    isText(value.source, 64, 1) &&
+    typeof value.active === 'boolean' &&
+    isIso(value.createdAt);
+}
+
+function validGuardrailList(value) {
+  return Array.isArray(value) && value.length <= 100 && value.every(validGuardrailEntry) &&
+    unique(value.map((entry) => entry.id));
+}
+
+function validGuardrails(value) {
+  return isRecord(value) && hasOnlyKeys(value, ['version', 'byRepo', 'global']) &&
+    value.version === MEMORY_VERSION &&
+    validGuardrailList(value.global) &&
+    isRecord(value.byRepo) &&
+    Object.entries(value.byRepo).every(([repoKey, list]) => REPO_KEY_RE.test(repoKey) && validGuardrailList(list));
+}
+
+function validBrief(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['contextSummary', 'proposedSteps', 'guardrailsApplied', 'verifyCommands', 'handoffPrompt']) &&
+    isText(value.contextSummary, 4000) &&
+    isStringArray(value.proposedSteps, 12, 500) &&
+    isStringArray(value.guardrailsApplied, 20, 500) &&
+    isStringArray(value.verifyCommands, 6, 160) &&
+    isText(value.handoffPrompt, 12000);
+}
+
+function validJob(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, [
+      'id', 'fingerprint', 'repoKey', 'repoName', 'category', 'priority', 'delta',
+      'title', 'rationale', 'assignedProviderId', 'assignedProviderName', 'status',
+      'brief', 'feedback', 'createdAt', 'updatedAt',
+    ]) &&
+    isText(value.id, 100, 1) &&
+    isText(value.fingerprint, 256, 1) &&
+    REPO_KEY_RE.test(value.repoKey) &&
+    isText(value.repoName, 160, 1) &&
+    SCOPES.includes(value.category) &&
+    PRIORITIES.includes(value.priority) &&
+    (value.delta === 'new' || value.delta === 'recurring') &&
+    isText(value.title, 200, 1) &&
+    isText(value.rationale, 2000, 1) &&
+    (value.assignedProviderId === null || isText(value.assignedProviderId, 128, 1)) &&
+    (value.assignedProviderName === null || isText(value.assignedProviderName, 160, 1)) &&
+    JOB_STATUSES.includes(value.status) &&
+    validBrief(value.brief) &&
+    (value.feedback === null || (isRecord(value.feedback) &&
+      hasOnlyKeys(value.feedback, ['note', 'at']) && isText(value.feedback.note, 1000) && isIso(value.feedback.at))) &&
+    isIso(value.createdAt) && isIso(value.updatedAt);
+}
+
+function validJobs(value) {
+  return isRecord(value) && hasOnlyKeys(value, ['version', 'jobs']) &&
+    value.version === MEMORY_VERSION &&
+    Array.isArray(value.jobs) && value.jobs.length <= MAX_JOBS &&
+    value.jobs.every(validJob) &&
+    unique(value.jobs.map((job) => job.id));
+}
+
+const FILES = Object.freeze({
+  policies: {
+    file: 'patrol-policies.json',
+    fallback: () => ({ version: MEMORY_VERSION, byRepo: {} }),
+    valid: validPolicies,
+  },
+  baseline: {
+    file: 'patrol-baseline.json',
+    fallback: () => ({ version: MEMORY_VERSION, capturedAt: null, findingFingerprints: {}, openInboxIds: [] }),
+    valid: validBaseline,
+  },
+  rules: {
+    file: 'patrol-rules.json',
+    fallback: () => ({ version: MEMORY_VERSION, rules: [] }),
+    valid: validRules,
+  },
+  guardrails: {
+    file: 'repo-guardrails.json',
+    fallback: () => ({ version: MEMORY_VERSION, byRepo: {}, global: [] }),
+    valid: validGuardrails,
+  },
+  jobs: {
+    file: 'maintenance-jobs.json',
+    fallback: () => ({ version: MEMORY_VERSION, jobs: [] }),
+    valid: validJobs,
+  },
+});
+
+function memoryFilePath(userDataDir, accountId, kind) {
+  const spec = FILES[kind];
+  if (!spec) throw new Error('未知的工作台记忆类型');
+  return path.join(accountMemoryDir(userDataDir, accountId), spec.file);
+}
+
+function readMemoryFile(userDataDir, accountId, kind) {
+  const spec = FILES[kind];
+  if (!spec) throw new Error('未知的工作台记忆类型');
+  return readJson(memoryFilePath(userDataDir, accountId, kind), spec.fallback, spec.valid);
+}
+
+function writeMemoryFile(userDataDir, accountId, kind, value) {
+  const spec = FILES[kind];
+  if (!spec) throw new Error('未知的工作台记忆类型');
+  const file = memoryFilePath(userDataDir, accountId, kind);
+  writeJson(file, value, spec.valid);
+  return value;
+}
+
+function readAccountMemory(userDataDir, accountId) {
+  return {
+    policies: readMemoryFile(userDataDir, accountId, 'policies'),
+    baseline: readMemoryFile(userDataDir, accountId, 'baseline'),
+    rules: readMemoryFile(userDataDir, accountId, 'rules'),
+    guardrails: readMemoryFile(userDataDir, accountId, 'guardrails'),
+    jobs: readMemoryFile(userDataDir, accountId, 'jobs'),
+  };
+}
+
+function publicWorkspaceSnapshot(memory) {
+  return {
+    policies: memory.policies.byRepo,
+    rules: memory.rules.rules,
+    guardrails: { global: memory.guardrails.global, byRepo: memory.guardrails.byRepo },
+    jobs: memory.jobs.jobs,
+    baselineCapturedAt: memory.baseline.capturedAt,
+  };
+}
+
+function normalizePolicy(existing, patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('维护契约修改无效');
+  const allowed = ['enabled', 'scopes', 'cadenceDays', 'preferredProviderId', 'autonomyLevel', 'verifyCommands', 'notes'];
+  if (Object.keys(patch).some((key) => !allowed.includes(key))) throw new Error('维护契约包含不支持的字段');
+  const base = validPolicy(existing)
+    ? existing
+    : {
+        enabled: false,
+        scopes: ['deps', 'hygiene'],
+        cadenceDays: 7,
+        preferredProviderId: null,
+        autonomyLevel: 'L0',
+        verifyCommands: [],
+        notes: '',
+      };
+  const next = { ...base, autonomyLevel: 'L0' };
+  if (Object.hasOwn(patch, 'enabled')) {
+    if (typeof patch.enabled !== 'boolean') throw new Error('维护开关必须为布尔值');
+    next.enabled = patch.enabled;
+  }
+  if (Object.hasOwn(patch, 'scopes')) {
+    if (!Array.isArray(patch.scopes) || !patch.scopes.every((scope) => SCOPES.includes(scope)) ||
+        !unique(patch.scopes)) {
+      throw new Error('维护范围仅支持 deps、bugfix、feature、hygiene');
+    }
+    next.scopes = [...patch.scopes];
+  }
+  if (Object.hasOwn(patch, 'cadenceDays')) {
+    if (!CADENCES.includes(patch.cadenceDays)) throw new Error('维护周期仅支持 0、7、14、30 天');
+    next.cadenceDays = patch.cadenceDays;
+  }
+  if (Object.hasOwn(patch, 'preferredProviderId')) {
+    if (patch.preferredProviderId !== null && !isText(patch.preferredProviderId, 128, 1)) {
+      throw new Error('默认指派 Agent 无效');
+    }
+    next.preferredProviderId = patch.preferredProviderId;
+  }
+  if (Object.hasOwn(patch, 'verifyCommands')) {
+    if (!Array.isArray(patch.verifyCommands) || patch.verifyCommands.length > 6) {
+      throw new Error('验收命令最多 6 条');
+    }
+    const cleaned = patch.verifyCommands.map((command) => String(command || '').trim()).filter(Boolean);
+    if (cleaned.some((command) => command.length > 160)) throw new Error('单条验收命令不能超过 160 字');
+    next.verifyCommands = cleaned;
+  }
+  if (Object.hasOwn(patch, 'notes')) {
+    if (!isText(patch.notes, 2000)) throw new Error('维护备注不能超过 2000 字');
+    next.notes = patch.notes;
+  }
+  if (!validPolicy(next)) throw new Error('维护契约字段无效');
+  return next;
+}
+
+function isValidRepoKey(repoKey) {
+  return typeof repoKey === 'string' && REPO_KEY_RE.test(repoKey);
+}
+
+function isValidGuardrailKey(key) {
+  return key === 'global' || isValidRepoKey(key);
+}
+
+function savePatrolPolicy(userDataDir, accountId, repoKey, patch) {
+  if (!isValidRepoKey(repoKey)) throw new Error('无效的仓库 ID，无法保存维护契约');
+  const envelope = readMemoryFile(userDataDir, accountId, 'policies');
+  const nextPolicy = normalizePolicy(envelope.byRepo[repoKey], patch);
+  const nextEnvelope = {
+    version: MEMORY_VERSION,
+    byRepo: { ...envelope.byRepo, [repoKey]: nextPolicy },
+  };
+  writeMemoryFile(userDataDir, accountId, 'policies', nextEnvelope);
+  return nextEnvelope.byRepo;
+}
+
+function savePatrolRule(userDataDir, accountId, ruleInput) {
+  if (!isRecord(ruleInput)) throw new Error('降噪规则无效');
+  const envelope = readMemoryFile(userDataDir, accountId, 'rules');
+  if (Object.hasOwn(ruleInput, 'deleteId')) {
+    const deleteId = ruleInput.deleteId;
+    if (!isText(deleteId, 100, 1)) throw new Error('待恢复的降噪规则 ID 无效');
+    const nextRules = envelope.rules.filter((rule) => rule.id !== deleteId);
+    if (nextRules.length === envelope.rules.length) return envelope.rules;
+    writeMemoryFile(userDataDir, accountId, 'rules', { version: MEMORY_VERSION, rules: nextRules });
+    return nextRules;
+  }
+  const repoKey = ruleInput.repoKey === '*' ? '*' : ruleInput.repoKey;
+  if (repoKey !== '*' && !isValidRepoKey(repoKey)) throw new Error('降噪规则仓库范围无效');
+  const category = ruleInput.category === '*' ? '*' : ruleInput.category;
+  if (category !== '*' && !SCOPES.includes(category)) throw new Error('降噪规则类别无效');
+  const fingerprint = isText(ruleInput.fingerprint, 256, 1) ? ruleInput.fingerprint.trim() : '';
+  if (!fingerprint) throw new Error('降噪规则指纹不能为空');
+  if (ruleInput.action !== 'ignore' && ruleInput.action !== 'snooze') throw new Error('降噪动作无效');
+  const reason = ruleInput.reason == null ? '' : ruleInput.reason;
+  if (!isText(reason, 500)) throw new Error('降噪原因不能超过 500 字');
+  let until = null;
+  if (ruleInput.action === 'snooze') {
+    if (ruleInput.until == null) {
+      until = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    } else {
+      if (!isIso(ruleInput.until)) throw new Error('暂缓截止时间无效');
+      until = new Date(ruleInput.until).toISOString();
+    }
+  }
+  const existing = typeof ruleInput.id === 'string' ? envelope.rules.find((rule) => rule.id === ruleInput.id) : null;
+  const id = existing ? existing.id :
+    isText(ruleInput.id, 100, 1) && /^[A-Za-z0-9_.:-]+$/.test(ruleInput.id)
+      ? ruleInput.id
+      : `rule_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const nextRule = {
+    id,
+    repoKey,
+    category,
+    fingerprint,
+    action: ruleInput.action,
+    until,
+    reason,
+    createdAt: existing ? existing.createdAt : new Date().toISOString(),
+  };
+  if (!validRule(nextRule)) throw new Error('降噪规则字段无效');
+  const nextRules = existing
+    ? envelope.rules.map((rule) => (rule.id === id ? nextRule : rule))
+    : [...envelope.rules, nextRule];
+  if (nextRules.length > 500) throw new Error('降噪规则数量已达上限');
+  writeMemoryFile(userDataDir, accountId, 'rules', { version: MEMORY_VERSION, rules: nextRules });
+  return nextRules;
+}
+
+function saveRepoGuardrail(userDataDir, accountId, repoKey, guardrailInput) {
+  if (!isValidGuardrailKey(repoKey)) throw new Error('红线作用范围无效');
+  if (!isRecord(guardrailInput)) throw new Error('红线内容无效');
+  const envelope = readMemoryFile(userDataDir, accountId, 'guardrails');
+  const currentList = repoKey === 'global' ? envelope.global : (envelope.byRepo[repoKey] || []);
+  const deleteId = guardrailInput.delete === true ? guardrailInput.id :
+    (Object.hasOwn(guardrailInput, 'deleteId') ? guardrailInput.deleteId : undefined);
+  let nextList;
+  if (deleteId !== undefined) {
+    if (!isText(deleteId, 100, 1)) throw new Error('待删除红线 ID 无效');
+    nextList = currentList.filter((entry) => entry.id !== deleteId);
+  } else if (typeof guardrailInput.id === 'string' && currentList.some((entry) => entry.id === guardrailInput.id)) {
+    const existing = currentList.find((entry) => entry.id === guardrailInput.id);
+    const rule = Object.hasOwn(guardrailInput, 'rule') ? String(guardrailInput.rule || '').trim() : existing.rule;
+    if (!rule || rule.length > 500) throw new Error('红线内容不能为空且不超过 500 字');
+    const active = Object.hasOwn(guardrailInput, 'active') ? guardrailInput.active : existing.active;
+    if (typeof active !== 'boolean') throw new Error('红线启用状态无效');
+    const updated = { ...existing, rule, active };
+    if (!validGuardrailEntry(updated)) throw new Error('红线字段无效');
+    nextList = currentList.map((entry) => (entry.id === existing.id ? updated : entry));
+  } else {
+    const rule = String(guardrailInput.rule || '').trim();
+    if (!rule || rule.length > 500) throw new Error('红线内容不能为空且不超过 500 字');
+    const active = Object.hasOwn(guardrailInput, 'active') ? guardrailInput.active : true;
+    if (typeof active !== 'boolean') throw new Error('红线启用状态无效');
+    const source = isText(guardrailInput.source, 64, 1) ? guardrailInput.source : 'manual';
+    const id = isText(guardrailInput.id, 100, 1) && /^[A-Za-z0-9_.:-]+$/.test(guardrailInput.id)
+      ? guardrailInput.id
+      : `gr_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    if (currentList.some((entry) => entry.id === id)) throw new Error('红线 ID 已存在');
+    const entry = { id, rule, source, active, createdAt: new Date().toISOString() };
+    if (!validGuardrailEntry(entry)) throw new Error('红线字段无效');
+    nextList = [...currentList, entry];
+  }
+  if (nextList.length > 100) throw new Error('红线数量已达上限');
+  const byRepo = { ...envelope.byRepo };
+  if (repoKey === 'global') {
+    const nextEnvelope = { version: MEMORY_VERSION, byRepo, global: nextList };
+    writeMemoryFile(userDataDir, accountId, 'guardrails', nextEnvelope);
+    return { global: nextList, byRepo };
+  }
+  if (nextList.length) byRepo[repoKey] = nextList;
+  else delete byRepo[repoKey];
+  writeMemoryFile(userDataDir, accountId, 'guardrails', { version: MEMORY_VERSION, byRepo, global: envelope.global });
+  return { global: envelope.global, byRepo };
+}
+
+module.exports = {
+  ACCOUNT_MEMORY_ROOT,
+  MEMORY_VERSION,
+  REPO_KEY_RE,
+  SCOPES,
+  CADENCES,
+  PRIORITIES,
+  JOB_STATUSES,
+  MAX_JOBS,
+  FILES,
+  accountMemoryDir,
+  memoryFilePath,
+  readMemoryFile,
+  writeMemoryFile,
+  readAccountMemory,
+  publicWorkspaceSnapshot,
+  normalizePolicy,
+  savePatrolPolicy,
+  savePatrolRule,
+  saveRepoGuardrail,
+  normalizeAccountId,
+  isValidRepoKey,
+  isValidGuardrailKey,
+  validPolicy,
+  validPolicies,
+  validBaseline,
+  validRule,
+  validRules,
+  validGuardrailEntry,
+  validGuardrails,
+  validJob,
+  validJobs,
+  StorageReadError,
+};

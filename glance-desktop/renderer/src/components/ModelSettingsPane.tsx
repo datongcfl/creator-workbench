@@ -1,0 +1,541 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
+import { Divider } from '@astryxdesign/core/Divider';
+import { Heading } from '@astryxdesign/core/Heading';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { StatusDot } from '@astryxdesign/core/StatusDot';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Check, PlugZap, Plus, RefreshCw, Terminal, Trash2 } from 'lucide-react';
+import type { LocalCliCandidate, ModelConfigPublic } from '../types';
+
+interface ModelSettingsPaneProps {
+  config: ModelConfigPublic | null;
+  onConfigChange: (next: ModelConfigPublic) => void;
+  onNotify: (msg: string, type?: 'info' | 'error') => void;
+  boundaryContent?: React.ReactNode;
+}
+
+type AccessTab = 'api' | 'cli' | 'boundary';
+
+const DEFAULT_FORM = {
+  preset: 'deepseek',
+  name: 'DeepSeek',
+  baseUrl: 'https://api.deepseek.com/v1',
+  model: 'deepseek-chat',
+};
+
+export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
+  config,
+  onConfigChange,
+  onNotify,
+  boundaryContent,
+}) => {
+  const [subTab, setSubTab] = useState<AccessTab>('api');
+
+  const [preset, setPreset] = useState(DEFAULT_FORM.preset);
+  const [name, setName] = useState(DEFAULT_FORM.name);
+  const [baseUrl, setBaseUrl] = useState(DEFAULT_FORM.baseUrl);
+  const [model, setModel] = useState(DEFAULT_FORM.model);
+  const [apiKey, setApiKey] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+
+  const [cliCandidates, setCliCandidates] = useState<LocalCliCandidate[]>([]);
+  const [cliScanning, setCliScanning] = useState(false);
+  const [cliName, setCliName] = useState('');
+  const [cliCmd, setCliCmd] = useState('');
+  const [cliArgs, setCliArgs] = useState('');
+  const [cliError, setCliError] = useState<string | null>(null);
+
+  const presets = config?.presets || {};
+  const apiProviders = (config?.providers || []).filter((p) => p.kind !== 'cli');
+  const cliProviders = (config?.providers || []).filter((p) => p.kind === 'cli');
+
+  const scanLocalClis = useCallback(async () => {
+    setCliScanning(true);
+    setCliError(null);
+    try {
+      const list = await window.workbenchAPI.detectLocalClis();
+      setCliCandidates(list || []);
+    } catch (err) {
+      setCliError(err instanceof Error ? err.message : '本机 CLI 探测失败');
+    } finally {
+      setCliScanning(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subTab === 'cli') void scanLocalClis();
+  }, [scanLocalClis, subTab]);
+
+  const applyPreset = (key: string) => {
+    setPreset(key);
+    const hit = presets[key];
+    if (hit) {
+      setName(hit.label);
+      setBaseUrl(hit.baseUrl);
+      setModel(hit.model);
+    }
+  };
+
+  const handleSaveApiProvider = async () => {
+    setSaving(true);
+    try {
+      const next = await window.workbenchAPI.saveModelProvider({
+        kind: 'api',
+        name,
+        preset,
+        baseUrl,
+        model,
+        apiKey,
+      });
+      onConfigChange(next);
+      setApiKey('');
+      onNotify(`已保存云端模型「${name}」（仅存本机）`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存模型失败', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddDetectedCli = async (cand: LocalCliCandidate) => {
+    try {
+      const next = await window.workbenchAPI.saveModelProvider({
+        id: `cli_${cand.preset}`,
+        kind: 'cli',
+        name: cand.name,
+        preset: cand.preset,
+        command: cand.command,
+        args: cand.args,
+        model: cand.model,
+        setAsActive: true,
+      });
+      onConfigChange(next);
+      onNotify(`已接入并默认启用本机 ${cand.name}`);
+      return next;
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '接入本机 CLI 失败', 'error');
+      return null;
+    }
+  };
+
+  const handleSaveCustomCli = async () => {
+    setSaving(true);
+    try {
+      const next = await window.workbenchAPI.saveModelProvider({
+        kind: 'cli',
+        name: cliName || cliCmd,
+        preset: 'custom',
+        command: cliCmd,
+        args: cliArgs,
+        model: cliCmd,
+        setAsActive: true,
+      });
+      onConfigChange(next);
+      setCliName('');
+      setCliCmd('');
+      setCliArgs('');
+      onNotify('已保存自定义本机 CLI 并设为默认');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存 CLI 失败', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTest = async (id: string, label: string) => {
+    setTestingId(id);
+    try {
+      const res = await window.workbenchAPI.testModelProvider(id);
+      if (res.ok) {
+        onNotify(`${label} 连通正常（${res.latencyMs}ms）`);
+      } else {
+        onNotify(`${label} 连通失败：${res.error || '请检查配置'}`, 'error');
+      }
+      const latest = await window.workbenchAPI.getModelConfig();
+      onConfigChange(latest);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : `${label} 测通失败`, 'error');
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleTestCandidate = async (cand: LocalCliCandidate) => {
+    const id = `cli_${cand.preset}`;
+    if (!cliProviders.some((p) => p.id === id)) {
+      const added = await handleAddDetectedCli(cand);
+      if (!added) return;
+    }
+    await handleTest(id, cand.name);
+  };
+
+  const handleDelete = async (id: string, label: string) => {
+    try {
+      const next = await window.workbenchAPI.deleteModelProvider(id);
+      onConfigChange(next);
+      onNotify(`已移除「${label}」`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '移除模型失败', 'error');
+    }
+  };
+
+  const handleSetActive = async (id: string, label: string) => {
+    try {
+      const next = await window.workbenchAPI.setActiveModel(id);
+      onConfigChange(next);
+      onNotify(`已将「${label}」设为默认 AI 引擎`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '设置默认引擎失败', 'error');
+    }
+  };
+
+  const handleDailyLimit = async (limitStr: string) => {
+    try {
+      const next = await window.workbenchAPI.updateAgentSettings({
+        dailyLimit: Number(limitStr),
+      });
+      onConfigChange(next);
+      onNotify(`每日调用熔断上限已设为 ${limitStr} 次`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '每日上限保存失败', 'error');
+    }
+  };
+
+  const dailyLimitOptions = Array.from(
+    new Set([20, 40, 100, 200, Number(config?.dailyLimit || 40)]),
+  ).sort((a, b) => a - b);
+
+  return (
+    <div className="wb-pane wb-models-pane" style={{ overflowY: 'auto' }}>
+      <div className="wb-pane-head">
+        <div>
+          <Heading level={5} className="wb-section-heading">接入中心</Heading>
+          <span className="wb-meta">
+            云端 API 与本机免 Key CLI（含 Antigravity CLI）统一接入；GitHub 业务保持只读
+          </span>
+        </div>
+      </div>
+
+      {config?.readError && (
+        <Banner
+          status="error"
+          title="模型配置读取失败，原文件未改动"
+          description={config.readError}
+        />
+      )}
+
+      <SegmentedControl
+        value={subTab}
+        onChange={(v) => setSubTab(v as AccessTab)}
+        label="接入方式切换"
+        size="sm"
+        layout="fill"
+      >
+        <SegmentedControlItem value="api" label="云端 API" />
+        <SegmentedControlItem value="cli" label="本机 CLI" />
+        <SegmentedControlItem value="boundary" label="边界与数据" />
+      </SegmentedControl>
+
+      {subTab === 'api' && (
+        <>
+          <Banner
+            status="info"
+            title="本机隔离存储，绝不上传仓库数据"
+            description="API Key 与本机模型配置保存在系统用户目录；可用时经系统加密后落盘，与 Git 仓库完全隔离。"
+            collapsible={false}
+          />
+
+          <Card padding={3} variant="default">
+            <div className="wb-repo-card-inner">
+              <div className="wb-repo-head">
+                <span className="wb-panel-label">防刷爆熔断开关</span>
+                <Badge
+                  label={`今日已调用 ${config?.callsToday ?? 0} / ${config?.dailyLimit ?? 40} 次`}
+                  variant="neutral"
+                />
+              </div>
+              <SegmentedControl
+                value={String(config?.dailyLimit ?? 40)}
+                onChange={handleDailyLimit}
+                label="每日调用上限"
+                size="sm"
+                layout="fill"
+              >
+                {dailyLimitOptions.map((limit) => (
+                  <SegmentedControlItem key={limit} value={String(limit)} label={`${limit} 次/天`} />
+                ))}
+              </SegmentedControl>
+            </div>
+          </Card>
+
+          {apiProviders.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="wb-panel-label">已配置云端模型（{apiProviders.length}）</div>
+              {apiProviders.map((p) => {
+                const isActive = config?.activeId === p.id;
+                return (
+                  <Card key={p.id} padding={3} variant="default">
+                    <div className="wb-repo-card-inner">
+                      <div className="wb-repo-head">
+                        <div className="wb-repo-title-wrap">
+                          <StatusDot
+                            variant={isActive ? 'success' : 'neutral'}
+                            label={isActive ? '默认引擎' : '备用'}
+                          />
+                          <span className="wb-repo-title">{p.name}</span>
+                        </div>
+                        {isActive && <Badge label="当前默认" variant="success" />}
+                      </div>
+                      <div className="wb-meta">
+                        {p.model} · {p.apiKeyMasked}
+                      </div>
+                      <div className="wb-editor-row">
+                        {!isActive ? (
+                          <Button
+                            label="设为默认"
+                            variant="secondary"
+                            size="sm"
+                            icon={<Check size={13} />}
+                            onClick={() => handleSetActive(p.id, p.name)}
+                          />
+                        ) : (
+                          <span className="wb-meta">审片、巡检与维护单将优先调用它</span>
+                        )}
+                        <div className="wb-card-actions">
+                          <Button
+                            label="测通"
+                            variant="ghost"
+                            size="sm"
+                            icon={<PlugZap size={13} />}
+                            isLoading={testingId === p.id}
+                            onClick={() => handleTest(p.id, p.name)}
+                          />
+                          <Button
+                            label="删除"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Trash2 size={13} />}
+                            onClick={() => handleDelete(p.id, p.name)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+
+          <Divider variant="subtle" />
+
+          <div className="wb-panel-section">
+            <div className="wb-panel-label">添加云端模型（OpenAI 兼容接口）</div>
+            <div className="wb-preset-grid">
+              {Object.entries(presets).map(([key, item]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`wb-sort-chip${preset === key ? ' is-active' : ''}`}
+                  style={{ border: '1px solid var(--color-border)', height: 30 }}
+                  onClick={() => applyPreset(key)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            <TextInput label="显示名称" value={name} onChange={setName} placeholder="如：DeepSeek 主力" size="sm" />
+            <TextInput label="接口地址 (Base URL)" value={baseUrl} onChange={setBaseUrl} placeholder="https://api.deepseek.com/v1" size="sm" />
+            <TextInput label="模型名 (Model)" value={model} onChange={setModel} placeholder="deepseek-chat" size="sm" />
+            <TextInput type="password" label="API Key（仅存本机）" value={apiKey} onChange={setApiKey} placeholder="sk-..." size="sm" />
+
+            <Button
+              label="保存云端模型"
+              variant="primary"
+              size="sm"
+              icon={<Plus size={14} />}
+              isLoading={saving}
+              onClick={handleSaveApiProvider}
+            />
+          </div>
+        </>
+      )}
+
+      {subTab === 'cli' && (
+        <>
+          <div className="wb-pane-head">
+            <span className="wb-panel-label">自动探测当前电脑已安装的 AI CLI</span>
+            <Button
+              label="重新扫描"
+              variant="secondary"
+              size="sm"
+              icon={<RefreshCw size={13} />}
+              isLoading={cliScanning}
+              onClick={() => { void scanLocalClis(); }}
+            />
+          </div>
+
+          {cliError && <Banner status="error" title="本机 CLI 探测失败" description={cliError} />}
+
+          {cliCandidates.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {cliCandidates.map((c) => {
+                const existing = cliProviders.find((p) => p.id === `cli_${c.preset}` || p.command === c.command);
+                return (
+                  <div key={c.preset} className="wb-cli-candidate">
+                    <Card padding={3} variant="default">
+                      <div className="wb-repo-card-inner">
+                        <div className="wb-repo-head">
+                          <div className="wb-repo-title-wrap">
+                            <StatusDot variant="success" label="已安装" />
+                            <span className="wb-repo-title">{c.name}</span>
+                          </div>
+                          <Badge label={c.command} variant="info" />
+                        </div>
+                        <div className="wb-repo-desc">{c.desc}</div>
+                        <div className="wb-meta" title={c.resolvedPath}>
+                          路径：{c.resolvedPath}
+                        </div>
+                        <div className="wb-editor-row">
+                          <span className="wb-meta">走本机已登录订阅，无需额外 API Key</span>
+                          <div className="wb-card-actions">
+                            <Button
+                              label="测通"
+                              variant="secondary"
+                              size="sm"
+                              icon={<PlugZap size={13} />}
+                              isLoading={testingId === `cli_${c.preset}`}
+                              onClick={() => { void handleTestCandidate(c); }}
+                            />
+                            <Button
+                              label={existing ? '已接入（更新）' : '一键接入'}
+                              variant="primary"
+                              size="sm"
+                              icon={<Terminal size={13} />}
+                              onClick={() => { void handleAddDetectedCli(c); }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </Card>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <Banner
+              status="warning"
+              title={cliScanning ? '正在扫描本机 CLI…' : '未检测到预设 AI CLI'}
+              description="可点击重新扫描，或在下方手动填写你电脑里已安装的任意命令行 AI 工具。"
+              collapsible={false}
+            />
+          )}
+
+          {cliProviders.length > 0 && (
+            <>
+              <Divider variant="subtle" />
+              <div className="wb-panel-label">已接入的本机 CLI 引擎（{cliProviders.length}）</div>
+              {cliProviders.map((p) => {
+                const isActive = config?.activeId === p.id;
+                return (
+                  <Card key={p.id} padding={3} variant="default">
+                    <div className="wb-repo-card-inner">
+                      <div className="wb-repo-head">
+                        <div className="wb-repo-title-wrap">
+                          <StatusDot variant={isActive ? 'success' : 'neutral'} label={isActive ? '默认' : '备用'} />
+                          <span className="wb-repo-title">{p.name}</span>
+                        </div>
+                        {isActive && <Badge label="当前默认" variant="success" />}
+                      </div>
+                      <div className="wb-meta">
+                        命令：{p.command} {p.args.join(' ')}
+                      </div>
+                      <div className="wb-editor-row">
+                        {!isActive ? (
+                          <Button
+                            label="设为默认"
+                            variant="secondary"
+                            size="sm"
+                            icon={<Check size={13} />}
+                            onClick={() => handleSetActive(p.id, p.name)}
+                          />
+                        ) : (
+                          <span className="wb-meta">审片、巡检与维护单正由它驱动</span>
+                        )}
+                        <div className="wb-card-actions">
+                          <Button
+                            label="测通"
+                            variant="ghost"
+                            size="sm"
+                            icon={<PlugZap size={13} />}
+                            isLoading={testingId === p.id}
+                            onClick={() => handleTest(p.id, p.name)}
+                          />
+                          <Button
+                            label="删除"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Trash2 size={13} />}
+                            onClick={() => handleDelete(p.id, p.name)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </Card>
+                );
+              })}
+            </>
+          )}
+
+          <Divider variant="subtle" />
+
+          <div className="wb-panel-section">
+            <div className="wb-panel-label">手动接入其他本机 CLI</div>
+            <TextInput label="名称" value={cliName} onChange={setCliName} placeholder="如：Ollama Qwen2.5" size="sm" />
+            <TextInput label="命令" value={cliCmd} onChange={setCliCmd} placeholder="如：ollama 或 claude" size="sm" />
+            <TextInput label="参数（空格分隔）" value={cliArgs} onChange={setCliArgs} placeholder="如：run qwen2.5:7b" size="sm" />
+            <Button
+              label="保存自定义 CLI"
+              variant="secondary"
+              size="sm"
+              icon={<Plus size={14} />}
+              isLoading={saving}
+              onClick={handleSaveCustomCli}
+            />
+          </div>
+        </>
+      )}
+
+      {subTab === 'boundary' && (
+        <div className="wb-panel-section" style={{ gap: 10 }}>
+          <Banner
+            status="info"
+            title="只读 Beta 边界"
+            description="GitHub 业务写入保持只读；云模型与本机 CLI 已启用用于分析与规划；双门自动执行与 MCP 仍关闭（MCP 归入 M4 规划中）。工作台不会修改你的本地项目源码或远端仓库。"
+            collapsible={false}
+          />
+          <div data-testid="beta-policy-readonly" className="wb-meta" style={{ lineHeight: 1.7 }}>
+            只读 Beta：云模型与本机 CLI 已可接入；GitHub 业务写入、双门自动执行与 MCP 仍关闭。模型配置与记忆文件仅存本机用户目录并按账号隔离。
+          </div>
+          <Card padding={3} variant="default">
+            <div className="wb-repo-card-inner">
+              <div className="wb-repo-head">
+                <span className="wb-panel-label">MCP 连接</span>
+                <Badge label="M4 规划中" variant="neutral" />
+              </div>
+              <div className="wb-repo-desc">
+                对外 MCP 服务与外部 MCP 工具接入将在 M4 解冻；本轮不开放任何 MCP IPC 或独立进程。
+              </div>
+            </div>
+          </Card>
+          {boundaryContent}
+        </div>
+      )}
+    </div>
+  );
+};

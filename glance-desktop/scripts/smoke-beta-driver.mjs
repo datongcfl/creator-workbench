@@ -36,14 +36,15 @@ export async function runBetaSmoke(mainWindow, dir) {
   writeFileSync(stateFile(dir), 'empty');
   await waitFor(activate('重试同步'), 'retry after synthetic CLI login');
   await waitFor(condition('empty', 'CLI 账号个人名下没有仓库'), 'successful empty state after reconnect');
-  await waitFor(activate('Beta 边界'), 'Beta policy control');
+  await waitFor(activate('接入'), 'access center control');
+  await waitFor(activate('边界与数据'), 'boundary and data tab');
   await waitFor(`(() => {
     const policy = document.querySelector('[data-testid="beta-policy-readonly"]');
-    return Boolean(policy && /只读 Beta/.test(policy.textContent) && /GitHub 业务写入、云模型、本机 CLI、双门 AI、MCP 首发关闭/.test(policy.textContent));
-  })()`, 'read-only Beta policy');
+    return Boolean(policy && /只读 Beta/.test(policy.textContent) && /云模型与本机 CLI 已可接入/.test(policy.textContent) && /MCP 仍关闭/.test(policy.textContent));
+  })()`, 'read-only Beta boundary policy');
   await waitFor(`(() => {
-    const policy = document.querySelector('[data-testid="beta-policy-readonly"]');
-    return Boolean(policy && policy.textContent.includes('ai-models.json.bak'));
+    const pane = document.querySelector('.wb-models-pane');
+    return Boolean(pane && pane.textContent.includes('ai-models.json.bak'));
   })()`, 'damaged model settings recovery notice');
   assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(damagedModelMarker)})`), false, 'synthetic file content must not reach the screen');
   assert.equal(readFileSync(damagedModelFile(dir), 'utf8'), damagedModelContents);
@@ -87,7 +88,17 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('同步 GitHub 数据'), 'sync populated first account');
   await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(alphaRepo)})`, 'first CLI account repository');
   assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(legacyNoteMarker)})`), false);
-  await waitFor(activate('Beta 边界'), 'legacy recovery entry');
+  await waitFor(activate('巡检'), 'M2 patrol view');
+  await waitFor(`(() => {
+    const text = document.body.textContent;
+    return text.includes('维护工单') && text.includes('托管契约') && text.includes('红线与降噪')
+      && text.includes('立即扫描（规则）') && text.includes('AI 生成维护单') && text.includes('新增变化')
+      && !text.includes('本次巡检失败') && !text.includes('本地维护记忆读取失败')
+      && (text.includes('上次扫描：') || text.includes('缓存时间'));
+  })()`, 'M2 patrol workspace loaded without errors');
+  await waitFor(activate('仓库'), 'return to repository cards before access checks');
+  await waitFor(activate('接入'), 'legacy recovery entry');
+  await waitFor(activate('边界与数据'), 'boundary tab for legacy recovery');
   await waitFor(`document.querySelector('[aria-labelledby="beta-audit-title"]')?.textContent.includes('打开本地数据目录')`, 'separate audit archive entry');
   const confirmReady = `(() => { const button = document.querySelector('[data-testid="beta-legacy-confirm"]'); return Boolean(button && !button.disabled && button.getAttribute('aria-disabled') !== 'true'); })()`;
   const previewPanel = `document.querySelector('[data-testid="beta-legacy-preview"]')`;
@@ -133,7 +144,8 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(legacyNoteMarker)})`, 'restored note shown on its repository card');
 
   // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
-  await waitFor(activate('Beta 边界'), 'preview section before late old-account read');
+  await waitFor(activate('接入'), 'preview section before late old-account read');
+  await waitFor(activate('边界与数据'), 'boundary tab before late old-account read');
   writeFileSync(stateFile(dir), 'slow-owned');
   await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
   await sleep(220);

@@ -168,13 +168,21 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.match(savePrefsBlock, /prefsReadError = '界面设置保存失败，原文件未改动；请检查本地数据目录权限或磁盘空间。'/);
   assert.doesNotMatch(savePrefsBlock, /err\.message/);
   assert.doesNotMatch(preload, /openThemeMenu/);
-  assert.doesNotMatch(app, /gateShowGitHub|hasActiveModel/);
+  assert.doesNotMatch(app, /gateShowGitHub/);
+  assert.match(app, /hasActiveModel/);
   assert.doesNotMatch(app, /openThemeMenu/);
   assert.doesNotMatch(app, /useWideRightCanvas/);
   assert.doesNotMatch(app, /leftSection === 'gate'/);
   for (const name of [
     'saveModelProvider', 'deleteModelProvider', 'setActiveModel', 'testModelProvider',
-    'detectLocalClis', 'getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer',
+    'detectLocalClis', 'getPatrolWorkspace', 'savePatrolPolicy', 'savePatrolRule',
+    'saveRepoGuardrail', 'generatePatrolJobs', 'updateMaintenanceJob',
+  ]) {
+    assert.match(preload, new RegExp(name));
+    assert.match(read('renderer/src/types.ts'), new RegExp(name));
+  }
+  for (const name of [
+    'getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer',
     'callMcpTool', 'probeWorkbenchMcp', 'getRepoContext', 'getGateConfig', 'runGate',
     'abortGate', 'saveGateDecision', 'deleteGateHistory', 'onGateProgress',
   ]) {
@@ -184,6 +192,7 @@ test('dead code and legacy IPC are removed while lifecycle guards remain', () =>
   assert.match(preload, /updateAgentSettings/);
   assert.match(preload, /getAuditLog/);
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/ModelsPane.tsx', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('../../renderer/src/components/ModelSettingsPane.tsx', import.meta.url)), true);
   assert.equal(fs.existsSync(new URL('../../renderer/src/components/GatePane.tsx', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.mts', import.meta.url)), true);
   assert.equal(fs.existsSync(new URL('../../renderer/src/data-status.d.ts', import.meta.url)), true);

@@ -24,11 +24,13 @@ test('same existing desktop file retains strict sender and frame identity across
   mainFrame.url=pathToFileURL(file).href+'?other=1'; assert.equal(isTrustedRenderer({sender:webContents,senderFrame:mainFrame},window,file),false);
   mainFrame.url=pathToFileURL(path.join(dir,'missing.html')).href; assert.equal(isTrustedRenderer({sender:webContents,senderFrame:mainFrame},window,file),false);
 });
-test('current Beta IPC keeps local review settings but has no legacy model or decision mutators', () => {
-  for(const name of ['save-model-provider','delete-model-provider','set-active-model','test-model-provider','run-gate','abort-gate','save-gate-decision','delete-gate-history','detect-local-clis','call-mcp-tool','future-channel']) assert.equal(isBetaInvokeAllowed('workbench:'+name),false,name);
-  for(const name of ['get-model-config','update-agent-settings','save-repo-meta','get-audit-log','open-folder']) assert.equal(isBetaInvokeAllowed('workbench:'+name),true,name);
+test('current Beta IPC keeps local review and M1 access settings but has no legacy decision or MCP mutators', () => {
+  for(const name of ['run-gate','abort-gate','save-gate-decision','delete-gate-history','call-mcp-tool','save-mcp-server','delete-mcp-server','probe-mcp-server','future-channel']) assert.equal(isBetaInvokeAllowed('workbench:'+name),false,name);
+  for(const name of ['get-model-config','update-agent-settings','save-model-provider','delete-model-provider','set-active-model','test-model-provider','detect-local-clis','get-patrol-workspace','save-patrol-policy','save-patrol-rule','save-repo-guardrail','generate-patrol-jobs','update-maintenance-job','save-repo-meta','get-audit-log','open-folder']) assert.equal(isBetaInvokeAllowed('workbench:'+name),true,name);
   for(const hours of [0,24,168]) assert.deepEqual(betaSchedulePatch({autoPatrolHours:hours}),{autoPatrolHours:hours});
-  for(const patch of [{dailyLimit:20},{autoPatrolHours:0,providers:[]},{autoPatrolHours:2},null]) assert.throws(()=>betaSchedulePatch(patch));
+  for(const limit of [5,20,500]) assert.deepEqual(betaSchedulePatch({dailyLimit:limit}),{dailyLimit:limit});
+  assert.deepEqual(betaSchedulePatch({autoPatrolHours:24,dailyLimit:40}),{autoPatrolHours:24,dailyLimit:40});
+  for(const patch of [{autoPatrolHours:0,providers:[]},{autoPatrolHours:2},{dailyLimit:4},{dailyLimit:501},{dailyLimit:20.5},{dailyLimit:'20'},null,{}]) assert.throws(()=>betaSchedulePatch(patch));
 });
 test('editor open request succeeds only after OS accepts the direct executable spawn', async () => {
   let invoked; const folder=path.resolve(os.tmpdir(),'synthetic project');

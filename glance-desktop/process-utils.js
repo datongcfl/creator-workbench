@@ -35,7 +35,7 @@ function killProcessTree(child) {
 
 // Only known CLI / MCP command shims may be resolved through a wrapper file.
 const SAFE_WINDOWS_SHIMS = new Set([
-  'codex', 'claude', 'gemini', 'aider', 'ollama',
+  'agy', 'codex', 'claude', 'gemini', 'aider', 'ollama',
   'firecrawl', 'mcp-server-github', 'playwright-mcp', 'chrome-devtools-mcp', 'steppage-mcp',
 ]);
 

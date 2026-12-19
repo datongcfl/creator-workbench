@@ -14,6 +14,7 @@ import { createBridge, startBridgeServer } from '../../glance-github/github-brid
 // switching policy off to make historical success assertions pass.
 const require = createRequire(import.meta.url);
 const { AgentEngine } = require('../agent-engine.js');
+const betaPolicy = require('../beta-policy.js');
 const { DualGateEngine, enforceVerdictInvariant } = require('../dual-gate-engine.js');
 const { AuditLog } = require('../audit-log.js');
 const { WriteGateway, ALLOWED_WRITE_ACTIONS } = require('../write-guard.js');
@@ -47,15 +48,21 @@ const detail = { owner: 'owner', repo: 'demo', number: 12, kind: 'pr', title: 'S
   body: 'Synthetic text', state: 'OPEN', mergeable: 'MERGEABLE', additions: 2, deletions: 1,
   changedFiles: 1, comments: [], labels: [], files: [], author: 'sample', headRefOid: 'sha-one' };
 
-test('Beta model and CLI entry points reject without invoking either engine', async t => {
+test('M1 model entry points require real configuration and keep writes and MCP disabled', async t => {
+  assert.equal(betaPolicy.readOnly, true);
+  assert.equal(betaPolicy.allowModels, true);
+  assert.equal(betaPolicy.allowGitHubWrites, false);
+  assert.equal(betaPolicy.allowMcp, false);
   const engine = new AgentEngine(temp(t));
-  assert.deepEqual(engine.detectLocalClis(), []);
-  await assert.rejects(engine.callProvider({ kind: 'api', baseUrl: 'http://127.0.0.1:1' }, 'review', 'synthetic'), /只读 Beta/);
-  await assert.rejects(engine.callCliProvider({ command: 'not-a-real-cli' }, 'review', 'synthetic'), /只读 Beta/);
+  assert.ok(Array.isArray(engine.detectLocalClis()));
+  await assert.rejects(engine.callProvider({ kind: 'api', baseUrl: 'http://example.com/v1' }, 'review', 'synthetic'), /Base URL/);
+  await assert.rejects(engine.callCliProvider({ command: 'not-a-real-cli' }, 'review', 'synthetic'), /未找到可执行命令/);
   const ordinary = await engine.reviewInboxItem(detail, false);
   assert.equal(ordinary.mode, 'rule');
   const forced = await engine.reviewInboxItem(detail, true);
-  assert.equal(forced.mode, 'rule', 'forceAi cannot activate a model in this distribution');
+  assert.equal(forced.mode, 'rule', 'forceAi without a configured provider stays on local rules');
+  assert.match(forced.aiError, /未配置默认模型或本机 CLI/);
+  assert.throws(() => engine.getMcpConfig(), /未启用 MCP/);
 });
 
 test('current gate execution cannot authorize from disabled seats, including old special prompts', async t => {

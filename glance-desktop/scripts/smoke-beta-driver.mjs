@@ -207,11 +207,64 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(metaStatus('ready', false), 'mid-session retry returns metadata UI to ready');
   assert.equal(JSON.parse(readFileSync(scopedMetaFile(dir), 'utf8'))[smokeMetaKey].pinned, true);
 
-  writeFileSync(stateFile(dir), 'populated');
+  writeFileSync(stateFile(dir), 'empty');
   await waitFor(activate('全部'), 'owned repositories filter');
-  await waitFor(activate('同步 GitHub 数据'), 'sync populated first account');
-  await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(alphaRepo)})`, 'first CLI account repository');
+  await waitFor(activate('同步 GitHub 数据'), 'establish a verified empty snapshot before testing delayed refresh');
+  await waitFor(condition('empty', 'CLI 账号个人名下没有仓库'), 'verified empty baseline in the existing workflow');
+  writeFileSync(stateFile(dir), 'lagging-repositories');
+  await waitFor(activate('同步 GitHub 数据'), 'begin a delayed reload of the verified-empty repository list');
+  await waitFor(condition('loading', '上次快照没有可显示结果，本次数量尚未确认'), 'pending empty repository data is not new');
+  assert.equal(await webContents.executeJavaScript(condition('empty', 'CLI 账号个人名下没有仓库')), false);
+  await waitFor(`(() => {
+    const pane = document.querySelector('[data-testid="beta-first-sync"]');
+    return Boolean(pane && ['stale', 'unavailable'].includes(pane.dataset.state) &&
+      !pane.textContent.includes('本次已成功读取') && !pane.textContent.includes('CLI 账号个人名下没有仓库'));
+  })()`, 'failed delayed reload also does not state that the account has no repositories');
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('同步 GitHub 数据'), 'retry from the failure to verify live data');
+  await waitFor(condition('ready', alphaRepo), 'fresh recovery confirms the actual nonempty repository list');
   assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(legacyNoteMarker)})`), false);
+  // Exercise the same renderer, preload, main and bridge as the desktop UI.
+  const inboxSnapshot = (badge, titles, text) => `(() => {
+    const nav = [...document.querySelectorAll('[data-badge]')].find(el => el.textContent.trim() === '审片');
+    const rows = [...document.querySelectorAll('.wb-inbox-title-btn')].map(el => el.textContent.trim()).sort();
+    return nav?.dataset.badge === ${JSON.stringify(badge)} &&
+      JSON.stringify(rows) === JSON.stringify(${JSON.stringify(titles)}) &&
+      document.body.textContent.includes(${JSON.stringify(text)});
+  })()`;
+  const firstRow = ['synthetic queue item 21'];
+  const nextRows = ['synthetic queue item 31', 'synthetic queue item 32'];
+  writeFileSync(stateFile(dir), 'queue-one');
+  await waitFor(activate('同步 GitHub 数据'), 'synchronize one inbox item from the desktop bar');
+  await waitFor(activate('审片'), 'inspect one-row inbox from the authoritative batch');
+  await waitFor(inboxSnapshot('1', firstRow, '全部 (1)'), 'badge, list and count agree after global sync');
+  await waitFor(activate('synthetic queue item 21'), 'read the first synthetic inbox detail');
+  await waitFor(`document.querySelector('.wb-review-card')?.textContent.includes('提交 1234abc') === true`, 'details correspond to the first list row');
+  writeFileSync(stateFile(dir), 'queue-one-updated');
+  await waitFor(activate('synthetic queue item 21'), 'open the old row after the remote PR version has changed');
+  await waitFor(`document.querySelector('.wb-review-card')?.textContent.includes('请刷新审片队列后重试') === true`, 'newer detail never decorates the old list row');
+  assert.equal(await webContents.executeJavaScript(`document.querySelector('.wb-review-card')?.textContent.includes('提交 987abcd') === true`), false);
+  await waitFor(activate('刷新审片队列'), 'load the updated PR list row');
+  await waitFor(inboxSnapshot('1', ['synthetic queue item 21 updated'], '全部 (1)'), 'updated version appears after list refresh');
+  await waitFor(activate('synthetic queue item 21 updated'), 'open the matched updated row');
+  await waitFor(`document.querySelector('.wb-review-card')?.textContent.includes('提交 987abcd') === true`, 'matching new revision loads successfully');
+  writeFileSync(stateFile(dir), 'queue-two');
+  await waitFor(activate('刷新审片队列'), 'refresh from the inbox itself');
+  await waitFor(inboxSnapshot('2', nextRows, '全部 (2)'), 'refresh updates global badge with both new rows');
+  assert.equal(await webContents.executeJavaScript(`document.querySelector('.wb-review-card')?.textContent.includes('提交 1234abc') === true`), false);
+  const captureDir = process.env.WORKBENCH_BETA_SMOKE_CAPTURE_DIR;
+  if (captureDir) {
+    await waitFor(activate('概览'), 'overview mode for the sync screenshot');
+    await waitFor(`document.querySelector('.wb-overview-shell') != null`, 'overview renderer for the sync screenshot');
+    writeFileSync(join(captureDir, 'pr03-overview.png'), (await webContents.capturePage()).toPNG());
+  }
+  writeFileSync(stateFile(dir), 'inbox-offline');
+  await waitFor(activate('刷新审片队列'), 'retry during isolated inbox source outage');
+  await waitFor(inboxSnapshot('!', nextRows, '展示为历史缓存'), 'stale inbox rows cannot appear as current queue count');
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('刷新审片队列'), 'confirm recovery to truly empty inbox');
+  await waitFor(`document.body.textContent.includes('当前没有待审 PR 或 Issue')`, 'fresh empty state after recovery');
+  console.log('BETA_SYNC_SNAPSHOT_PASSED');
   await waitFor(activate('巡检'), 'M2 patrol view');
   await waitFor(`(() => {
     const bar = document.querySelector('[data-testid="ai-engine-bar"]');
@@ -231,6 +284,22 @@ export async function runBetaSmoke(mainWindow, dir) {
       && !text.includes('本次巡检失败') && !text.includes('本地维护记忆读取失败')
       && (text.includes('上次扫描：') || text.includes('缓存时间'));
   })()`, 'M2 patrol workspace loaded without errors');
+  const oldPatrolTime = await webContents.executeJavaScript(`document.querySelector('[data-testid="patrol-snapshot-time"]')?.dataset.checkedAt`);
+  assert.ok(oldPatrolTime, 'there is a prior patrol snapshot before the failed action');
+  writeFileSync(stateFile(dir), 'offline');
+  await waitFor(activate('立即扫描（规则）'), 'attempt rule scan with the CLI source offline');
+  await waitFor(`document.querySelector('[data-testid="patrol-operation-error"]')?.textContent.includes('手动规则扫描未完成') === true`, 'explicit failed scan is attributable to the rejected action');
+  writeFileSync(stateFile(dir), 'populated');
+  await waitFor(activate('同步 GitHub 数据'), 'recover from the top bar without leaving patrol');
+  await waitFor(`(() => {
+    const time = document.querySelector('[data-testid="patrol-snapshot-time"]')?.dataset.checkedAt;
+    return Boolean(time && time !== ${JSON.stringify(oldPatrolTime)} &&
+      document.body.textContent.includes('上次扫描：') &&
+      !document.querySelector('[data-testid="patrol-operation-error"]') &&
+      ![...document.querySelectorAll('.wb-pane [role="alert"]')].some(x => x.textContent.includes('本次巡检失败')));
+  })()`, 'new successful sync does not inherit the rejected patrol action');
+  console.log('BETA_SYNC_REVIEW_REGRESSIONS_PASSED');
+
 
   // The drawer check must run in the default split layout, not the overview layout
   // used above for repository metadata assertions.
@@ -241,6 +310,9 @@ export async function runBetaSmoke(mainWindow, dir) {
     return Boolean(body && splitter && !splitter.classList.contains('is-hidden')
       && body.getBoundingClientRect().width < window.innerWidth * 0.6);
   })()`, 'M4 split layout active before trace drawer check');
+  if (captureDir) {
+    writeFileSync(join(captureDir, 'pr03-split.png'), (await webContents.capturePage()).toPNG());
+  }
 
   // Blocker 1 regression: in default split mode the native githubView covers the right
   // side of the window, so the trace drawer must stay inside the left .wb-pane.

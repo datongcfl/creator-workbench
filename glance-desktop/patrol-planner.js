@@ -254,9 +254,7 @@ function buildAiUserPrompt({ nowIso, nowMs = Date.parse(nowIso) || Date.now(), r
   for (const ctx of repoContexts) {
     const scan = ctx.scan;
     const depText = scan?.dependencies?.length ? scan.dependencies.slice(0, 20).join('、') : '无';
-    const gitText = scan?.git?.available
-      ? `git 工作树 ${scan.git.dirtyCount} 项未提交；最近提交：${(scan.git.commits || []).slice(0, 3).join(' | ') || '无'}`
-      : 'git 摘要不可用';
+    const gitText = localGitSummary(scan?.git);
     lines.push(
       `- ${ctx.repoKey} | ${ctx.repoName} | 状态:${ctx.status || '未标注'} | 本地目录:${ctx.localPath ? '已绑定' : '未绑定'} | 范围:${ctx.policy.scopes.join(',')} | 验收命令:${ctx.policy.verifyCommands.join(' ; ') || '未配置'}`,
       `  依赖摘要(${scan?.manifests?.join(',') || '无清单'}): ${depText}`,
@@ -987,6 +985,13 @@ function assignedProviderFor({ preferredId = null, provider = null, providers = 
   return { id: null, name: null };
 }
 
+function localGitSummary(git) {
+  const worktree = git?.available && Number.isSafeInteger(git.dirtyCount)
+    ? `git 工作树 ${git.dirtyCount} 项未提交` : 'git 工作树状态：未知';
+  const history = git?.historyAvailable ?? Boolean(git?.commits?.length);
+  return `${worktree}；最近提交：${history ? (git.commits || []).slice(0, 3).join(' | ') || '无' : '未知'}`;
+}
+
 function localScanSummary(scan, scanError) {
   if (scanError) return `本地扫描提示：${clip(scanError, 200)}`;
   if (!scan) return '未绑定本地目录，未执行本地依赖扫描。';
@@ -998,9 +1003,7 @@ function localScanSummary(scan, scanError) {
     `本地清单：${manifests}`,
     `依赖摘要（${deps.length} 项）：${deps.slice(0, 30).join('、') || '无'}`,
   ];
-  if (scan.git?.available) {
-    lines.push(`git 工作树 ${scan.git.dirtyCount} 项未提交；最近提交：${(scan.git.commits || []).slice(0, 3).join(' | ') || '无'}`);
-  }
+  lines.push(localGitSummary(scan.git));
   return lines.join('\n');
 }
 

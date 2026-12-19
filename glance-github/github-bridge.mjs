@@ -14,6 +14,7 @@ const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessag
 const { AuditLog, safeAppendAudit } = require('../glance-desktop/audit-log.js');
 const { timingSafeMatch } = require('../glance-desktop/crypto-utils.js');
 const partsSearchCore = require('../glance-desktop/parts-search-core.js');
+const { buildPatrolSnapshot } = require('../glance-desktop/patrol-report.js');
 
 const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 3 * 60 * 1000;
@@ -271,12 +272,6 @@ export function createBridge(options = {}) {
     return `${Math.floor(days / 30)} 个月前`;
   }
 
-  function daysSince(iso) {
-    const ms = parseIsoMs(iso);
-    if (!Number.isFinite(ms)) return 999;
-    return Math.max(0, Math.floor((now() - ms) / 86400000));
-  }
-
   async function resolveOwner() {
     account.assertActive();
     if (cachedOwner) return cachedOwner;
@@ -510,21 +505,22 @@ export function createBridge(options = {}) {
     return { repo, action, timeText, url };
   }
 
-  async function loadActivityMeta({ forceRefresh = false } = {}) {
+  async function fetchRecentActivity(owner) {
+    const raw = await runGhJson(['api', `users/${owner}/events?per_page=15`]);
+    if (!Array.isArray(raw)) throw new Error('GitHub 动态列表格式错误');
+    return raw.slice(0, 10).map((ev) => mapEventZh(ev, owner));
+  }
+
+  async function loadActivityMeta({ forceRefresh = false, includeFeatured = true } = {}) {
     const owner = await resolveOwner();
+    if (!includeFeatured) return getCachedWithMeta('activity-events',
+      async () => ({ featured: [], events: await fetchRecentActivity(owner) }), { forceRefresh });
     return getCachedWithMeta(
       'activity',
       async () => {
-        const [repos, rawEvents] = await Promise.all([
-          loadAllReposMeta({ forceRefresh }),
-          runGhJson(['api', `users/${owner}/events?per_page=15`]),
-        ]);
+        const [repos, events] = await Promise.all([loadAllReposMeta({ forceRefresh }), fetchRecentActivity(owner)]);
         if (repos.stale) throw new Error(repos.staleError || '仓库回源失败，动态保留历史缓存');
         const featured = repos.data.items.slice(0, 5);
-        if (!Array.isArray(rawEvents)) throw new Error('GitHub 动态列表格式错误');
-        const events = rawEvents
-          .slice(0, 10)
-          .map((ev) => mapEventZh(ev, owner));
         return { featured, events, truncated: repos.data.truncated, truncationWarning: repos.data.truncationWarning };
       },
       { forceRefresh },
@@ -638,6 +634,7 @@ export function createBridge(options = {}) {
             createdAt,
             updatedAt,
             updatedText: formatRelativeZh(updatedAt),
+            ...(kind === 'pr' && typeof item.pull_request?.head?.sha === 'string' ? { headRefOid: item.pull_request.head.sha } : {}),
             commentsCount: Number(item.comments ?? item.commentsCount) || 0,
           };
         };
@@ -838,105 +835,7 @@ export function createBridge(options = {}) {
       loadAllReposMeta({ forceRefresh }),
       loadInboxMeta({ forceRefresh }),
     ]);
-    const repos = reposMeta.data.items;
-    const inbox = inboxMeta.data;
-    const findings = [];
-
-    for (const item of inbox.items) {
-      const age = daysSince(item.updatedAt);
-      const isSecurity = /安全|p0|漏洞|security|audit/i.test(item.title);
-      if (isSecurity || (item.kind === 'pr' && age >= 5)) {
-        findings.push({
-          id: `p0-${item.id}`,
-          priority: 'P0',
-          repo: item.repo,
-          repoUrl: `https://github.com/${owner}/${item.repo}`,
-          targetUrl: item.url,
-          title: `${item.kind === 'pr' ? '长期未合 PR' : '高优安全/审计'}：#${item.number} ${item.title}`,
-          reason: isSecurity
-            ? '标题命中安全或 P0 优先级关键词，建议优先处置。'
-            : `已等待 ${age} 天未合并，容易与后续提交产生冲突。`,
-          suggestion: item.kind === 'pr' ? '前往审片收件箱查看改动并决定合并或打回。' : '查看问题详情并安排修复。',
-        });
-      } else {
-        findings.push({
-          id: `p1-${item.id}`,
-          priority: 'P1',
-          repo: item.repo,
-          repoUrl: `https://github.com/${owner}/${item.repo}`,
-          targetUrl: item.url,
-          title: `待处理 ${item.kind === 'pr' ? 'PR' : 'Issue'}：#${item.number} ${item.title}`,
-          reason: `${item.updatedText}更新 · 评论 ${item.commentsCount} 条。`,
-          suggestion: '点进审片收件箱确认意见后一键同意或打回。',
-        });
-      }
-    }
-
-    for (const r of repos) {
-      const age = daysSince(r.updatedAt);
-      if (r.description === '暂无简介') {
-        findings.push({
-          id: `p1-desc-${r.name}`,
-          priority: 'P1',
-          repo: r.name,
-          repoUrl: r.url,
-          targetUrl: r.url,
-          title: `${r.name} 缺少中文简介`,
-          reason: `${r.visibilityLabel}仓库，目前 GitHub About 为空，AI 助理和外部访客难以快速理解用途。`,
-          suggestion: '补充一句清晰的项目定位说明，方便后续检索与 AI 协同。',
-        });
-      } else if (!r.isPrivate && age >= 14) {
-        findings.push({
-          id: `p2-stale-${r.name}`,
-          priority: 'P2',
-          repo: r.name,
-          repoUrl: r.url,
-          targetUrl: r.url,
-          title: `公开仓库 ${r.name} 已 ${age} 天未更新`,
-          reason: `当前语言 ${r.language}，近期无新提交。`,
-          suggestion: '决定是继续迭代打磨成代表作，还是在 README 标注维护状态。',
-        });
-      }
-    }
-
-    const stale = Boolean(reposMeta.stale || inboxMeta.stale);
-    const staleError =
-      [reposMeta.staleError, inboxMeta.staleError].filter(Boolean).join('；') || null;
-    const staleTimes = [
-      reposMeta.stale ? reposMeta.fetchedAt : null,
-      inboxMeta.stale ? inboxMeta.fetchedAt : null,
-    ]
-      .filter(Boolean)
-      .sort();
-    const freshTimes = [reposMeta.fetchedAt, inboxMeta.fetchedAt].filter(Boolean).sort();
-    const checkedAt = stale
-      ? staleTimes[0] || freshTimes[0]
-      : freshTimes[freshTimes.length - 1] || new Date(now()).toISOString();
-
-    const sourceTruncated = Boolean(reposMeta.data.truncated || inbox.truncated);
-    const findingsTruncated = findings.length > 24;
-    const truncated = Boolean(sourceTruncated || findingsTruncated);
-    const truncationWarning =
-      [inbox.truncationWarning, reposMeta.data.truncationWarning,
-        findingsTruncated ? `巡检仅展示前 24 条（共 ${findings.length} 条）` : null].filter(Boolean).join('；') || null;
-
-    const urgentCount = findings.filter((f) => f.priority === 'P0').length;
-    return {
-      checkedAt,
-      stale,
-      staleError,
-      truncated,
-      sourceTruncated,
-      findingsTruncated,
-      truncationWarning,
-      totalRepos: repos.length,
-      openPrs: inbox.prTotalCount ?? inbox.prCount,
-      openIssues: inbox.issueTotalCount ?? inbox.issueCount,
-      urgentCount,
-      totalFindingsCount: findings.length,
-      returnedFindingsCount: Math.min(24, findings.length),
-      findings: findings.slice(0, 24),
-    };
+    return buildPatrolSnapshot(owner, reposMeta, inboxMeta, now);
   }
 
   async function searchParts({ query, searchTerms, language, minStars }) {
@@ -1243,10 +1142,9 @@ export function startBridgeServer(
           payload = { owner: identity.login, accountId: identity.id, truncated: data.truncated,
             items: data.items.map(({ id, name }) => ({ id, name })) };
         } else if (reqUrl.pathname === '/api/summary') {
-          payload = await bridge.loadSummary({
-            forceRefresh,
-            includeStars: reqUrl.searchParams.get('includeStars') !== '0',
-          });
+          payload = reqUrl.searchParams.get('identityOnly') === '1'
+            ? { owner: identity.login, identityOnly: true, totalRepos: null, publicCount: null, privateCount: null, recentStarsCount: null, latestUpdate: '未知' }
+            : await bridge.loadSummary({ forceRefresh, includeStars: reqUrl.searchParams.get('includeStars') !== '0' });
         } else if (reqUrl.pathname === '/api/repos') {
           const scope = reqUrl.searchParams.get('scope') || 'all';
           const reposMeta = await bridge.loadAllReposMeta({ forceRefresh });
@@ -1279,7 +1177,7 @@ export function startBridgeServer(
             staleError: starsMeta.staleError,
           };
         } else if (reqUrl.pathname === '/api/activity') {
-          const actMeta = await bridge.loadActivityMeta({ forceRefresh });
+          const actMeta = await bridge.loadActivityMeta({ forceRefresh, includeFeatured: reqUrl.searchParams.get('includeFeatured') !== '0' });
           payload = {
             ...actMeta.data,
             fetchedAt: actMeta.fetchedAt,

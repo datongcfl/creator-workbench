@@ -52,6 +52,7 @@ interface WorkspacePaneProps {
   currentUrl: string;
   dataError: string | null;
   sourceStates: DashboardSourceStates;
+  syncing?: boolean;
   connectionNotice: FirstRunNotice | null;
   searchInputRef: React.RefObject<HTMLDivElement | null>;
   onTabChange: (tab: FilterTab) => void;
@@ -94,6 +95,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   currentUrl,
   dataError,
   sourceStates,
+  syncing = false,
   connectionNotice,
   searchInputRef,
   onTabChange,
@@ -240,14 +242,20 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
   const sourceStatus = sourceStates[activeSource];
   const sourceLabel = { repos: '仓库', stars: '星标', activity: '动态' }[activeSource];
   const hasSourceItems = (activeSource === 'activity' ? events : activeSource === 'stars' ? stars : repos).length > 0;
-  const confirmedEmpty = sourceStatus === 'complete' && !hasSourceItems && !query;
+  const confirmedEmpty = !syncing && sourceStatus === 'complete' && !hasSourceItems && !query;
   const noReliableSnapshot = sourceStatus === 'failed' && !hasSourceItems;
-  const viewState = sourceStatus === 'loading' ? 'loading'
+  const viewState = syncing || sourceStatus === 'loading' ? 'loading'
     : sourceStatus === 'complete' ? (hasSourceItems ? 'ready' : 'empty')
     : noReliableSnapshot ? 'unavailable' : sourceStatus === 'failed' ? 'stale' : sourceStatus;
   const showConnectionNotice = noReliableSnapshot && (activeSource === 'repos' ||
     Object.values(sourceStates).every(status => status === 'failed'));
   const sourceNotice = showConnectionNotice ? connectionNotice : null;
+
+  const repoKpi = (count: number) => syncing ? '—' : sourceStates.repos === 'complete' ? count
+    : sourceStates.repos === 'partial' ? `${count}+` : '—';
+  const starsKpi = syncing ? '—' : sourceStates.stars === 'complete' ? stars.length
+    : sourceStates.stars === 'partial' ? `${stars.length}+` : '—';
+  const repoKpiLabel = sourceStates.repos === 'partial' ? '（已返回）' : '';
 
   const renderKpiGrid = (nested = false) => (
     <div className={`wb-kpi-grid${nested ? ' is-nested' : ''}`}>
@@ -256,32 +264,32 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         className={`wb-kpi-btn${activeTab === 'all' ? ' is-active' : ''}`}
         onClick={() => onTabChange('all')}
       >
-        <span className="wb-kpi-num">{summary?.totalRepos ?? '—'}</span>
-        <span className="wb-kpi-label">全部</span>
+        <span className="wb-kpi-num">{repoKpi(repos.length)}</span>
+        <span className="wb-kpi-label">全部{repoKpiLabel}</span>
       </button>
       <button
         type="button"
         className={`wb-kpi-btn${activeTab === 'public' ? ' is-active' : ''}`}
         onClick={() => onTabChange('public')}
       >
-        <span className="wb-kpi-num">{summary?.publicCount ?? '—'}</span>
-        <span className="wb-kpi-label">公开</span>
+        <span className="wb-kpi-num">{repoKpi(repos.filter(repo => !repo.isPrivate).length)}</span>
+        <span className="wb-kpi-label">公开{repoKpiLabel}</span>
       </button>
       <button
         type="button"
         className={`wb-kpi-btn${activeTab === 'private' ? ' is-active' : ''}`}
         onClick={() => onTabChange('private')}
       >
-        <span className="wb-kpi-num">{summary?.privateCount ?? '—'}</span>
-        <span className="wb-kpi-label">私有</span>
+        <span className="wb-kpi-num">{repoKpi(repos.filter(repo => repo.isPrivate).length)}</span>
+        <span className="wb-kpi-label">私有{repoKpiLabel}</span>
       </button>
       <button
         type="button"
         className={`wb-kpi-btn${activeTab === 'stars' ? ' is-active' : ''}`}
         onClick={() => onTabChange('stars')}
       >
-        <span className="wb-kpi-num">{summary?.recentStarsCount ?? '—'}{summary?.starsTruncated ? '+' : ''}</span>
-        <span className="wb-kpi-label">{summary?.starsTruncated ? '近期星标（部分）' : '星标'}</span>
+        <span className="wb-kpi-num">{starsKpi}</span>
+        <span className="wb-kpi-label">{sourceStates.stars === 'partial' ? '近期星标（部分）' : '星标'}</span>
       </button>
     </div>
   );
@@ -334,8 +342,11 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
           )}
         </div>
         <span className="wb-meta wb-source-status">
-          {sourceStatus === 'loading' ? '正在读取'
-            : sourceStatus !== 'complete' ? sourceLabel + '数量未确认'
+          {syncing ? '正在同步 · 暂显示上次快照'
+            : sourceStatus === 'loading' ? '正在读取'
+            : sourceStatus === 'failed' ? sourceLabel + '读取失败'
+            : sourceStatus === 'stale' ? '历史缓存 · ' + sourceLabel + '数量未确认'
+            : sourceStatus === 'partial' ? `部分返回 · 当前 ${activeSource === 'activity' ? visibleEvents.length : allSortedCards.length} 项`
             : activeSource === 'activity' ? visibleEvents.length + ' 条动态'
             : allSortedCards.length + ' 项'}
         </span>
@@ -352,6 +363,18 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
     </div>
   );
   const renderMainList = (useGridInOverview = false) => {
+    if (syncing && (activeSource === 'activity' ? visibleEvents.length === 0 : allSortedCards.length === 0)) {
+      return (
+        <EmptyState
+          title={`正在同步${sourceLabel}`}
+          description={hasSourceItems
+            ? '上次快照没有符合当前筛选的条目，本次结果尚未确认。'
+            : '上次快照没有可显示结果，本次数量尚未确认。'}
+          isCompact
+        />
+      );
+    }
+
     if (sourceStatus === 'loading' && !hasSourceItems) {
       return (
         <div className="wb-scroll-list">

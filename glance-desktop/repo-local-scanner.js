@@ -158,7 +158,7 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
   }
   const uniqueDeps = [...new Set(dependencies)];
 
-  const git = { available: false, dirtyCount: 0, statusLines: [], commits: [], error: null };
+  const git = { available: false, dirtyCount: null, statusLines: [], commits: [], error: null, historyAvailable: false, historyError: null };
   try {
     const statusOut = await gitRunner(['status', '--porcelain'], localPath);
     const lines = String(statusOut || '').split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
@@ -171,13 +171,10 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
   try {
     const logOut = await gitRunner(['log', '-n', String(MAX_COMMITS), '--oneline'], localPath);
     const commits = String(logOut || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    git.available = true;
+    git.historyAvailable = true;
     git.commits = commits.slice(0, MAX_COMMITS).map((line) => line.slice(0, 200));
-    if (git.error) git.error = null;
   } catch (err) {
-    if (!git.available) {
-      git.error = typeof err?.message === 'string' ? err.message.slice(0, 200) : 'git 摘要不可用';
-    }
+    git.historyError = typeof err?.message === 'string' ? err.message.slice(0, 200) : 'git 提交历史不可用';
   }
 
   return {

@@ -38,9 +38,9 @@ export interface UiPrefs {
 
 export interface SummaryData {
   owner: string;
-  totalRepos: number;
-  publicCount: number;
-  privateCount: number;
+  totalRepos: number | null;
+  publicCount: number | null;
+  privateCount: number | null;
   recentStarsCount: number | null;
   starsTruncated?: boolean;
   latestUpdate: string;
@@ -125,6 +125,7 @@ export interface InboxItem {
   updatedAt: string;
   updatedText: string;
   commentsCount: number;
+  headRefOid?: string;
 }
 
 export interface InboxDetail {
@@ -342,6 +343,7 @@ export interface PatrolDeltaSummary {
 }
 
 export interface GeneratePatrolJobsResult {
+  snapshot?: DashboardDataResponse;
   report: PatrolReport;
   deltaSummary: PatrolDeltaSummary;
   jobs: MaintenanceJob[];
@@ -383,7 +385,8 @@ export interface PartCandidate {
   caution?: string | null;
 }
 
-export interface PartsHuntResult {
+export interface PartsHuntResult extends SourceMeta {
+  scope: { query: string; repoKey: string | null };
   mode: 'rule' | 'ai';
   providerId?: string | null;
   providerName?: string | null;
@@ -584,6 +587,14 @@ export interface SourceMeta {
 export type DashboardSourceStatus = 'loading' | 'complete' | 'partial' | 'stale' | 'failed';
 export type DashboardSourceStates = Record<'repos' | 'stars' | 'activity', DashboardSourceStatus>;
 export interface FirstRunNotice { code: string; title: string; message: string; command?: string; }
+export interface InboxSnapshot extends SourceMeta {
+  items: InboxItem[];
+  totalCount: number;
+  returnedCount: number;
+  prCount: number;
+  issueCount: number;
+}
+
 export interface DashboardDataResponse {
   refreshFailed: boolean; refreshError: string | null;
   state: 'complete' | 'partial' | 'stale' | 'failed'; dataError: string | null;
@@ -592,8 +603,10 @@ export interface DashboardDataResponse {
   repos: ({ items: RepoItem[] } & SourceMeta) | null;
   stars: ({ items: StarItem[] } & SourceMeta) | null;
   activity: ({ featured: RepoItem[]; events: ActivityEvent[] } & SourceMeta) | null;
-  inbox: ({ totalCount: number } & SourceMeta) | null;
+  inbox: InboxSnapshot | null;
   inboxError: string | null;
+  patrol: PatrolReport | null;
+  patrolError: string | null;
 }
 
 export interface WorkbenchAPI {
@@ -639,7 +652,10 @@ export interface WorkbenchAPI {
     items: InboxItem[];
   }>;
   getInboxDetail: (params: { repo: string; number: number; kind: 'pr' | 'issue' }) => Promise<InboxDetail>;
-  reviewInboxItem: (params: { repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
+  reviewInboxItem: (params: {
+    repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null;
+    rowVersion: Pick<InboxItem, 'title' | 'updatedAt' | 'headRefOid'>;
+  }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
   runPatrol: (deep?: boolean, forceRefresh?: boolean) => Promise<PatrolReport>;
   huntParts: (params: {
     query: string;

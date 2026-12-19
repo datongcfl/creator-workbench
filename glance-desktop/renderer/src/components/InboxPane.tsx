@@ -10,7 +10,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
-import type { AiActivityPayload, AuditLogEntry, InboxDetail, InboxItem, ModelConfigPublic, ReviewCard } from '../types';
+import type { AiActivityPayload, AuditLogEntry, DashboardSourceStatus, InboxDetail, InboxItem, InboxSnapshot, ModelConfigPublic, ReviewCard } from '../types';
 
 interface InboxPaneProps {
   aiActivity?: AiActivityPayload;
@@ -19,7 +19,11 @@ interface InboxPaneProps {
   onConfigChange?: (next: ModelConfigPublic) => void;
   onOpenAccess?: () => void;
   onOpenUrl: (url: string) => void;
-  onCountChange: (count: number | null) => void;
+  source: InboxSnapshot | null;
+  sourceStatus: DashboardSourceStatus;
+  sourceError: string | null;
+  syncing: boolean;
+  onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
 }
 
@@ -42,17 +46,26 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   onConfigChange,
   onOpenAccess,
   onOpenUrl,
-  onCountChange,
+  source,
+  sourceStatus,
+  sourceError,
+  syncing,
+  onRefresh,
   onNotify,
 }) => {
-  const [items, setItems] = useState<InboxItem[]>([]);
-  const [prCount, setPrCount] = useState<number | null>(null);
-  const [issueCount, setIssueCount] = useState<number | null>(null);
+  const items = source?.items ?? [];
+  const prCount = source?.prCount ?? null;
+  const issueCount = source?.issueCount ?? null;
+  const loading = sourceStatus === 'loading' || syncing;
+  const error = sourceStatus === 'failed' ? sourceError || '无法获取待审动态' : null;
   const [filterKind, setFilterKind] = useState<'all' | 'pr' | 'issue'>('all');
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ id: string; source: InboxSnapshot } | null>(null);
+  const selectedId = !syncing && selection?.source === source ? selection.id : null;
+  const reviewRequest = useRef(0);
+  const currentSource = useRef({ source, syncing });
+  currentSource.current = { source, syncing };
+  const reviewIsCurrent = (requestId: number, boundSource: InboxSnapshot) =>
+    requestId === reviewRequest.current && !currentSource.current.syncing && currentSource.current.source === boundSource;
   const [reviewLoading, setReviewLoading] = useState(false);
   const [detail, setDetail] = useState<InboxDetail | null>(null);
   const [review, setReview] = useState<ReviewCard | null>(null);
@@ -62,27 +75,15 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
     if (!traceId) return;
     setTraceFocus((prev) => ({ id: traceId, token: prev.token + 1 }));
   };
-  const reviewRequest = useRef(0);
-  const inboxRequest = useRef(0);
   const auditRequest = useRef(0);
 
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditItems, setAuditItems] = useState<AuditLogEntry[]>([]);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [auditNotice, setAuditNotice] = useState('仅显示当前账号绑定的本地记录；不是防篡改日志。');
-  const [inboxMeta, setInboxMeta] = useState<{
-    stale?: boolean;
-    staleError?: string | null;
-    fetchedAt?: string;
-    truncated?: boolean;
-    truncationWarning?: string | null;
-    returnedCount?: number;
-    totalCount?: number;
-  }>({});
-
   const resetReview = useCallback(() => {
     reviewRequest.current++;
-    setSelectedId(null);
+    setSelection(null);
     setDetail(null);
     setReview(null);
     setReviewError(null);
@@ -104,48 +105,24 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
   }, []);
 
   const loadInbox = useCallback(async () => {
-    const requestId = ++inboxRequest.current;
     resetReview();
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await window.workbenchAPI.getInbox();
-      if (requestId !== inboxRequest.current) return;
-      setItems(res.items || []);
-      setPrCount(res.prCount || 0);
-      setIssueCount(res.issueCount || 0);
-      setInboxMeta({
-        stale: Boolean(res.stale),
-        staleError: res.staleError || null,
-        fetchedAt: res.fetchedAt,
-        truncated: Boolean(res.truncated),
-        truncationWarning: res.truncationWarning || null,
-        returnedCount: res.returnedCount ?? (res.items || []).length,
-        totalCount: res.totalCount ?? (res.items || []).length,
-      });
-      onCountChange(res.stale || res.truncated ? null : res.totalCount);
-    } catch (err) {
-      if (requestId !== inboxRequest.current) return;
-      onCountChange(null);
-      setError(err instanceof Error ? err.message : '无法获取待审动态');
-    } finally {
-      if (requestId === inboxRequest.current) setLoading(false);
-    }
-  }, [onCountChange, resetReview]);
+    await onRefresh();
+  }, [onRefresh, resetReview]);
 
   useEffect(() => {
-    loadInbox();
     loadAuditLog();
-    return () => { inboxRequest.current++; reviewRequest.current++; auditRequest.current++; };
-  }, [loadAuditLog, loadInbox]);
+    return () => { reviewRequest.current++; auditRequest.current++; };
+  }, [loadAuditLog]);
 
   useEffect(() => {
-    if (selectedId && !items.some(item => item.id === selectedId)) resetReview();
-  }, [items, selectedId, resetReview]);
+    resetReview();
+  }, [source, syncing, resetReview]);
 
   const handleSelectItem = async (item: InboxItem, forceAi = false) => {
+    const boundSource = source;
+    if (!boundSource || syncing) return;
     const requestId = ++reviewRequest.current;
-    setSelectedId(item.id);
+    setSelection({ id: item.id, source: boundSource });
     setDetail(null);
     setReview(null);
     setReviewError(null);
@@ -158,20 +135,23 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         number: item.number,
         kind: item.kind,
         forceAi,
+        rowVersion: { title: item.title, updatedAt: item.updatedAt, headRefOid: item.headRefOid },
       });
-      if (requestId !== reviewRequest.current) return;
+      if (!reviewIsCurrent(requestId, boundSource)) return;
       if (res.detail.repo !== item.repo || res.detail.number !== item.number || res.detail.kind !== item.kind) {
         throw new Error('审片详情与当前条目不一致，请重试。');
       }
       setDetail(res.detail);
       setReview(res.review);
     } catch (err) {
-      if (requestId !== reviewRequest.current) return;
-      const message = err instanceof Error ? err.message : '读取审片详情失败';
+      if (!reviewIsCurrent(requestId, boundSource)) return;
+      const message = err instanceof Error
+        ? err.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+        : '读取审片详情失败';
       setReviewError(message);
       onNotify(message, 'error');
     } finally {
-      if (requestId === reviewRequest.current) setReviewLoading(false);
+      if (reviewIsCurrent(requestId, boundSource)) setReviewLoading(false);
     }
   };
 
@@ -187,7 +167,7 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         <div>
           <Heading level={5} className="wb-section-heading">审片收件箱</Heading>
           <span className="wb-meta">
-            待审 PR {error ? '未知' : prCount ?? '—'} 个 · 待办 Issue {error ? '未知' : issueCount ?? '—'} 个
+            {sourceStatus === 'complete' && !syncing ? '待审' : sourceStatus === 'stale' ? '历史缓存' : '当前已返回'} PR {prCount ?? '未知'} 个 · Issue {issueCount ?? '未知'} 个
           </span>
         </div>
         <div className="wb-card-actions">
@@ -265,28 +245,29 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         size="sm"
         layout="fill"
       >
-        <SegmentedControlItem value="all" label={`全部 (${error ? '未知' : items.length})`} />
+        <SegmentedControlItem value="all" label={`全部 (${source ? items.length : '未知'})`} />
         <SegmentedControlItem value="pr" label={`PR (${error ? '未知' : prCount ?? '—'})`} />
         <SegmentedControlItem value="issue" label={`Issue (${error ? '未知' : issueCount ?? '—'})`} />
       </SegmentedControl>
 
-      {inboxMeta.stale && (
+      {syncing && source && <Banner status="info" title="正在同步，暂显示上次审片队列" />}
+      {source?.stale && (
         <Banner
           status="warning"
           title="GitHub 回源失败，当前展示为历史缓存"
           description={
-            inboxMeta.fetchedAt
-              ? `缓存时间：${new Date(inboxMeta.fetchedAt).toLocaleString('zh-CN')} · ${inboxMeta.staleError || '请稍后重试'}`
-              : inboxMeta.staleError || '请检查网络或 gh 登录状态后重试'
+            source.fetchedAt
+              ? `缓存时间：${new Date(source.fetchedAt).toLocaleString('zh-CN')} · ${source.staleError || '请稍后重试'}`
+              : source.staleError || '请检查网络或 gh 登录状态后重试'
           }
         />
       )}
 
-      {inboxMeta.truncated && inboxMeta.truncationWarning && (
+      {(source?.truncated || source?.partial) && (
         <Banner
           status="warning"
-          title="待审列表已分页截断"
-          description={inboxMeta.truncationWarning}
+          title="待审列表只返回部分结果"
+          description={source.truncationWarning || source.partialError || `已返回 ${items.length} 条；其余结果尚未核对。`}
         />
       )}
 
@@ -305,8 +286,10 @@ export const InboxPane: React.FC<InboxPaneProps> = ({
         </div>
       ) : visibleItems.length === 0 ? (
         <EmptyState
-          title="当前没有待审 PR 或 Issue"
-          description="所有仓库都很干净，无需你拍板。"
+          title={sourceStatus !== 'complete' || syncing ? '未能确认当前审片队列为空'
+            : items.length ? '当前筛选没有匹配条目' : '当前没有待审 PR 或 Issue'}
+          description={sourceStatus !== 'complete' || syncing ? '空的历史缓存或部分结果不能代表当前队列。'
+            : items.length ? '当前快照在其他筛选条件下有记录。' : '本次成功读取，未返回待审 PR 或 Issue。'}
           isCompact
         />
       ) : (

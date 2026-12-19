@@ -26,6 +26,7 @@ export interface PartsPaneState {
   targetRepoKey: string;
   query: string;
   result: PartsHuntResult | null;
+  ruleResult?: PartsHuntResult | null;
 }
 
 interface PartsHunterPaneProps {
@@ -130,31 +131,22 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   onNotify,
 }) => {
   const [view, setView] = useState<PartsView>('find');
-  const [localTargetRepoKey, setLocalTargetRepoKey] = useState('');
-  const [localQuery, setLocalQuery] = useState('');
-  const [localResult, setLocalResult] = useState<PartsHuntResult | null>(null);
-  const targetRepoKey = paneState ? paneState.targetRepoKey : localTargetRepoKey;
-  const query = paneState ? paneState.query : localQuery;
-  const result = paneState ? paneState.result : localResult;
+  const [localPane, setLocalPane] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
+  const { targetRepoKey, query, result: savedResult, ruleResult = null } = paneState ?? localPane;
+  const targetRepo = repos.find((repo) => `repo:${repo.id}` === targetRepoKey);
+  const missingTarget = Boolean(targetRepoKey && !targetRepo);
+  const inputRef = useRef({ query, targetRepoKey, missingTarget });
+  inputRef.current = { query, targetRepoKey, missingTarget };
+  const belongsTo = (value: PartsHuntResult | null, q: string, repoKey: string | null) =>
+    Boolean(value?.scope && value.scope.query === q && value.scope.repoKey === repoKey);
+  const result = !missingTarget && belongsTo(savedResult, query.trim(), targetRepoKey || null) ? savedResult : null;
   const updatePane = (patch: Partial<PartsPaneState>) => {
     if (onPaneStateChange) onPaneStateChange(patch);
-    if (!paneState) {
-      if (Object.hasOwn(patch, 'targetRepoKey')) setLocalTargetRepoKey(patch.targetRepoKey ?? '');
-      if (Object.hasOwn(patch, 'query')) setLocalQuery(patch.query ?? '');
-      if (Object.hasOwn(patch, 'result')) setLocalResult(patch.result ?? null);
-    }
+    if (!paneState) setLocalPane(previous => ({ ...previous, ...patch }));
   };
-  const setTargetRepoKey = (value: string) => updatePane({ targetRepoKey: value });
-  const setQuery = (value: string) => updatePane({ query: value });
   const [loadingMode, setLoadingMode] = useState<'rule' | 'ai' | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [aiFailure, setAiFailure] = useState<string | null>(null);
-  const ruleBaseRef = useRef<{ key: string; result: PartsHuntResult } | null>(null);
-  const resultKeyRef = useRef('');
-  const initialPaneRef = useRef({ query: paneState?.query ?? '', targetRepoKey: paneState?.targetRepoKey ?? '', hasResult: Boolean(paneState?.result) });
-  if (!resultKeyRef.current && initialPaneRef.current.hasResult) {
-    resultKeyRef.current = `${initialPaneRef.current.query.trim()}|${initialPaneRef.current.targetRepoKey}`;
-  }
   const [traceFocus, setTraceFocus] = useState<{ id: string | null; token: number }>({ id: null, token: 0 });
   const openTraceDetail = (traceId?: string | null) => {
     if (!traceId) return;
@@ -179,9 +171,36 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const mountedRef = useRef(true);
   const requestSeq = useRef(0);
   const catalogRequest = useRef(0);
-  const loading = loadingMode !== null;
+
+  const changeInputs = (patch: Partial<Pick<PartsPaneState, 'targetRepoKey' | 'query'>>) => {
+    const previous = inputRef.current;
+    const next = { ...previous, ...patch };
+    next.missingTarget = Boolean(next.targetRepoKey && !repos.some(repo => `repo:${repo.id}` === next.targetRepoKey));
+    inputRef.current = next;
+    if (next.query.trim() !== previous.query.trim() || next.targetRepoKey !== previous.targetRepoKey) {
+      requestSeq.current++;
+      setLoadingMode(null);
+      setSearchError(null);
+      setAiFailure(null);
+      setJobForm(null);
+      setJobCreated(false);
+      updatePane({ ...patch, result: null, ruleResult: null });
+    } else updatePane(patch);
+  };
+  const setTargetRepoKey = (value: string) => changeInputs({ targetRepoKey: value });
+  const setQuery = (value: string) => changeInputs({ query: value });
 
   const activeRepos = repos.filter((repo) => repoMeta[`repo:${repo.id}`]?.status !== 'archived');
+
+  const applySavedCatalog = (items: PartCatalogEntry[]) => {
+    if (!mountedRef.current) return;
+    if (!Array.isArray(items)) throw new Error('无法确认配件库保存后的状态，请重新读取。');
+    // The mutation is authoritative over any refresh that started before it completed.
+    catalogRequest.current++;
+    setCatalog(items);
+    setCatalogLoading(false);
+    setCatalogError(null);
+  };
 
   const refreshCatalog = async () => {
     if (typeof window.workbenchAPI.getPartsCatalog !== 'function') return;
@@ -191,7 +210,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     try {
       const items = await window.workbenchAPI.getPartsCatalog();
       if (!mountedRef.current || requestId !== catalogRequest.current) return;
-      setCatalog(Array.isArray(items) ? items : []);
+      if (!Array.isArray(items)) throw new Error('配件库读取结果无效。');
+      setCatalog(items);
     } catch (err) {
       if (!mountedRef.current || requestId !== catalogRequest.current) return;
       const message = friendlyError(err, '个人配件库读取失败');
@@ -221,92 +241,67 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   }, [refreshToken]);
 
   const handleHunt = async (customQuery?: string, useAi = false) => {
-    const q = (customQuery ?? query).trim();
+    if (customQuery !== undefined) setQuery(customQuery);
+    const q = inputRef.current.query.trim();
     if (!q) return;
+    if (inputRef.current.missingTarget) {
+      setSearchError('已选仓库不在当前可核对的列表里，请重新选择目标；未改为全局搜索。');
+      return;
+    }
     if (useAi && !hasActiveModel) {
       onNotify('请先在「接入」页配置云端模型或本机 CLI，再使用 AI 选型推荐', 'info');
       if (onOpenAccess) onOpenAccess();
       return;
     }
-    if (customQuery !== undefined) setQuery(customQuery);
-    const targetRepo = repos.find((r) => `repo:${r.id}` === targetRepoKey);
-    const repoKey = targetRepo ? `repo:${targetRepo.id}` : null;
-    const repoContext = targetRepo
-      ? {
-          name: targetRepo.name,
-          language: targetRepo.language,
-          description: targetRepo.description,
-        }
-      : null;
-    const key = `${q}|${repoKey || ''}`;
-    const existingResult = result;
+    const repoKey = inputRef.current.targetRepoKey || null;
+    const requestId = ++requestSeq.current;
+    const isCurrent = () => mountedRef.current && requestId === requestSeq.current
+      && inputRef.current.query.trim() === q && (inputRef.current.targetRepoKey || null) === repoKey
+      && !inputRef.current.missingTarget;
+    let base = belongsTo(ruleResult, q, repoKey) ? ruleResult : null;
     setJobCreated(false);
+    setJobForm(null);
+    setSearchError(null);
     setAiFailure(null);
 
-    const runOne = async (ai: boolean, preserveExisting: boolean): Promise<PartsHuntResult | null> => {
-      const requestId = ++requestSeq.current;
+    const runOne = async (ai: boolean): Promise<PartsHuntResult | null> => {
       setLoadingMode(ai ? 'ai' : 'rule');
-      if (!ai) setSearchError(null);
       try {
-        const res = await window.workbenchAPI.huntParts({
-          query: q,
-          repoContext,
-          useAi: ai,
-          repoKey,
-        });
-        if (!mountedRef.current || requestId !== requestSeq.current) return null;
-        if (!ai) {
-          ruleBaseRef.current = { key, result: res };
-          resultKeyRef.current = key;
-          updatePane({ result: res });
-          return res;
+        const answer = await window.workbenchAPI.huntParts({ query: q, useAi: ai, repoKey });
+        if (!isCurrent()) return null;
+        if (!belongsTo(answer, q, repoKey)) throw new Error('返回结果与本次关键词或目标仓库不一致。');
+        if (ai && answer.mode === 'ai' && base?.items.length) {
+          const baseByName = new Map(base.items.map(item => [item.fullName.toLowerCase(), item]));
+          const aiNames = new Set(answer.items.map(item => item.fullName.toLowerCase()));
+          return { ...answer, items: [
+            ...answer.items.map(item => ({ ...baseByName.get(item.fullName.toLowerCase()), ...item })),
+            ...base.items.filter(item => !aiNames.has(item.fullName.toLowerCase())),
+          ] };
         }
-        const base = ruleBaseRef.current?.key === key
-          ? ruleBaseRef.current.result
-          : (preserveExisting ? existingResult : null);
-        let merged: PartsHuntResult = res;
-        if (res.mode === 'ai' && base && Array.isArray(base.items) && base.items.length > 0) {
-          const baseByName = new Map(base.items.map((item) => [item.fullName.toLowerCase(), item]));
-          const aiNames = new Set(res.items.map((item) => item.fullName.toLowerCase()));
-          const aiItems = res.items.map((item) => {
-            const baseItem = baseByName.get(item.fullName.toLowerCase());
-            return baseItem ? { ...baseItem, ...item } : item;
-          });
-          const ruleOnly = base.items.filter((item) => !aiNames.has(item.fullName.toLowerCase()));
-          merged = { ...res, items: [...aiItems, ...ruleOnly] };
-        }
-        if (!ruleBaseRef.current || ruleBaseRef.current.key !== key) {
-          ruleBaseRef.current = { key, result: merged };
-        }
-        resultKeyRef.current = key;
-        updatePane({ result: merged });
-        return merged;
+        return answer;
       } catch (err) {
-        if (!mountedRef.current || requestId !== requestSeq.current) return null;
+        if (!isCurrent()) return null;
         const message = friendlyError(err, ai ? 'AI 选型推荐失败' : '搜索开源配件失败');
-        if (ai && (ruleBaseRef.current?.key === key || preserveExisting)) {
-          setAiFailure(message);
-        } else {
-          setSearchError(message);
-        }
+        if (ai && base) setAiFailure(message);
+        else setSearchError(message);
         onNotify(message, 'error');
         return null;
-      } finally {
-        if (mountedRef.current && requestId === requestSeq.current) setLoadingMode(null);
       }
     };
 
-    if (!useAi) {
-      await runOne(false, false);
-      return;
+    try {
+      if (!useAi || !base) {
+        base = await runOne(false);
+        if (!base || !isCurrent()) return;
+        updatePane({ result: base, ruleResult: base });
+      }
+      if (useAi && isCurrent()) {
+        const answer = await runOne(true);
+        if (answer && isCurrent()) updatePane({ result: answer });
+      }
+    } finally {
+      if (mountedRef.current && requestId === requestSeq.current) setLoadingMode(null);
     }
-
-    const hasCurrentResult = resultKeyRef.current === key && Boolean(existingResult);
-    if (!hasCurrentResult) {
-      const ruleRes = await runOne(false, false);
-      if (!ruleRes) return;
-    }
-    await runOne(true, true);
   };
 
   const saveStanceForItem = async (item: PartCandidate, stance: PartStance) => {
@@ -326,8 +321,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         stance,
       });
       if (!mountedRef.current) return;
-      const nextCatalog = Array.isArray(items) ? items : [];
-      setCatalog(nextCatalog);
+      applySavedCatalog(items);
       onNotify(`已将 ${item.fullName} 记为${STANCE_META[stance].label}`);
     } catch (err) {
       if (mountedRef.current) onNotify(friendlyError(err, '保存个人配件库失败'), 'error');
@@ -406,7 +400,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         tags: parseTagsInput(editTags),
       });
       if (!mountedRef.current) return;
-      setCatalog(Array.isArray(items) ? items : []);
+      applySavedCatalog(items);
       setEditingFullName(null);
       onNotify(`已更新 ${entry.fullName} 的配件库记录`);
     } catch (err) {
@@ -425,7 +419,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     try {
       const items = await window.workbenchAPI.savePartCatalogItem({ deleteFullName: entry.fullName });
       if (!mountedRef.current) return;
-      setCatalog(Array.isArray(items) ? items : []);
+      applySavedCatalog(items);
       if (editingFullName === entry.fullName) setEditingFullName(null);
       if (jobForm?.fullName === entry.fullName) setJobForm(null);
       onNotify(`已从个人配件库删除 ${entry.fullName}`);
@@ -442,7 +436,6 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     return repo ? repo.name : repoKey;
   };
 
-  const targetRepo = repos.find((r) => `repo:${r.id}` === targetRepoKey);
   const targetMeta = targetRepoKey ? repoMeta[targetRepoKey] : undefined;
   const filteredCatalog = catalog
     .filter((entry) => catalogFilter === 'all' || entry.stance === catalogFilter)
@@ -563,6 +556,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             onChange={(e) => setTargetRepoKey(e.target.value)}
           >
             <option value="">不限仓库（自由搜 GitHub 开源配件）</option>
+            {missingTarget && <option value={targetRepoKey} disabled>已选仓库暂无法核对</option>}
             {repos.map((r) => (
               <option key={r.id} value={`repo:${r.id}`}>
                 给 {r.name} 找配件（{r.language}）
@@ -691,8 +685,8 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               <Skeleton height={96} radius={3} />
               <Skeleton height={96} radius={3} />
             </div>
-          ) : searchError ? (
-            <EmptyState title="配件搜索未完成" description={searchError} isCompact />
+          ) : searchError || missingTarget ? (
+            <EmptyState title="配件搜索未完成" description={searchError || '已选仓库暂无法核对，请重新选择目标。'} isCompact />
           ) : !result ? (
             <EmptyState
               title="搜索现成的开源配件"
@@ -701,22 +695,24 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             />
           ) : result.items.length === 0 ? (
             <EmptyState
-              title="没找到匹配的开源配件"
-              description={`关键词「${result.effectiveQuery}」没有返回结果，换个说法试试。`}
+              title={result.stale || result.partial || result.truncated ? '配件结果不完整，不能确认没有匹配' : '没找到匹配的开源配件'}
+              description={result.stale || result.partial || result.truncated
+                ? result.truncationWarning || result.partialError || '本次没有可显示的候选，请重试。'
+                : `关键词「${result.effectiveQuery}」没有返回结果，换个说法试试。`}
               isCompact
             />
           ) : (
             <div className="wb-scroll-list">
               <div className="wb-meta wb-source-status">
-                检索词：{result.effectiveQuery} · 已返回 {result.items.length} 个候选
+                目标：{targetRepo?.name ?? '不限仓库'} · 检索词：{result.effectiveQuery} · 已返回 {result.items.length} 个候选
                 {typeof result.evaluatedCount === 'number' ? ` · AI 已评估 ${result.evaluatedCount} 个` : ''}
                 {result.mode === 'ai' ? ` · AI 选型推荐${result.providerName ? `（${result.providerName}）` : ''}` : ' · 规则检索'}
               </div>
-              {result.truncated && (
+              {(result.stale || result.partial || result.truncated) && (
                 <Banner
                   status="warning"
-                  title="结果未完整核验"
-                  description={result.truncationWarning || '仅展示已返回的候选与收藏状态。'}
+                  title={result.stale ? '当前展示历史缓存' : '结果未完整核验'}
+                  description={result.truncationWarning || result.partialError || '仅展示已返回的候选与收藏状态。'}
                 />
               )}
               {result.localContextSummary && (
@@ -869,13 +865,15 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             size="sm"
           />
           {catalogError && (
-            <Banner status="error" title="个人配件库读取失败" description={catalogError} />
+            <Banner status="error" title={catalog.length ? '个人配件库读取失败，显示上次结果' : '个人配件库读取失败'} description={catalogError} />
           )}
           {catalogLoading && catalog.length === 0 ? (
             <div className="wb-scroll-list">
               <Skeleton height={96} radius={3} />
               <Skeleton height={96} radius={3} />
             </div>
+          ) : catalogError && catalog.length === 0 ? (
+            <EmptyState title="无法确认配件库内容" description="不是空库，请重试读取。" isCompact />
           ) : filteredCatalog.length === 0 ? (
             <EmptyState
               title={catalog.length === 0 ? '个人配件库还是空的' : '没有符合筛选条件的配件'}

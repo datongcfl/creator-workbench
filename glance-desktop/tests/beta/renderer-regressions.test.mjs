@@ -13,6 +13,13 @@ const esbuild = require('esbuild-wasm'); // Already locked via the existing Astr
 // Exercise the checked-in TSX callbacks and JSX, not a second implementation of the UI.
 // This host supplies deterministic hooks and in-memory IPC; it is not a browser/Windows test.
 function component(name, api = {}) {
+  if (name === 'PartsHunterPane' && api.huntParts) {
+    const reply = api.huntParts;
+    // Legacy fixtures supply result contents; the real IPC always echoes this scope.
+    api = { ...api, huntParts: async (input) => ({
+      scope: { query: input.query, repoKey: input.repoKey }, ...await reply(input),
+    }) };
+  }
   let cursor = 0;
   const slots = [];
   const pending = [];
@@ -99,14 +106,18 @@ async function inbox() {
   const waits = new Map();
   const notices = [];
   const api = {
-    getInbox: async () => ({
-      items: ['A', 'B'].map((id, i) => ({ id, title: id, kind: 'pr', repo: id, number: i + 1, url: 'https://example.invalid/' + id })),
-      prCount: 2, issueCount: 0, totalCount: 2,
-    }),
     getAuditLog: async () => ({ items: [] }),
     reviewInboxItem: ({ repo }) => { const d = deferred(); waits.set(repo, d); return d.promise; },
   };
-  const props = { onOpenUrl: noop, onCountChange: noop, onNotify: (...args) => notices.push(args) };
+  const props = {
+    source: {
+      items: ['A', 'B'].map((id, i) => ({ id, title: id, kind: 'pr', repo: id, number: i + 1, url: 'https://example.invalid/' + id })),
+      prCount: 2, issueCount: 0, totalCount: 2, returnedCount: 2,
+    },
+    sourceStatus: 'complete', sourceError: null, syncing: false,
+    onOpenUrl: noop, onRefresh: async () => {},
+    onNotify: (...args) => notices.push(args),
+  };
   const view = component('InboxPane', api);
   view.render(props); await view.effects();
   return { view, props, waits, notices, api };
@@ -171,9 +182,12 @@ test('inbox unmount invalidates pending detail callbacks', async () => {
 });
 
 test('inbox refresh closes pending detail and mismatched result identity fails visibly', async () => {
-  const { view, props, waits, api } = await inbox();
+  const { view, props, waits } = await inbox();
   const pending = inboxRows(view.render(props))[0].props.onClick();
-  api.getInbox = async () => ({ items: [], totalCount: 0, prCount: 0, issueCount: 0 });
+  props.onRefresh = async () => {
+    props.source = { items: [], totalCount: 0, returnedCount: 0, prCount: 0, issueCount: 0 };
+    view.render(props);
+  };
   await button(view.render(props), '刷新审片队列').props.onClick();
   await view.effects();
   waits.get('A').resolve(response('A')); await pending;
@@ -355,7 +369,7 @@ test('App preserves source-specific read results after aggregate failure, stale 
   repoListener({ requestId: request - 1, data: { items: [], truncated: true } });
   assert.deepEqual(states(), { repos: 'complete', stars: 'failed', activity: 'failed' });
   repoListener({ requestId: request, data: { items: [], partial: true } });
-  assert.deepEqual(states(), { repos: 'partial', stars: 'failed', activity: 'failed' });
+  assert.deepEqual(states(), { repos: 'complete', stars: 'failed', activity: 'failed' }, 'late progressive event cannot mutate a committed snapshot');
 });
 
 test('App reports failed patrol settings reads without exposing internal error content', async () => {
@@ -374,11 +388,12 @@ test('App reports failed patrol settings reads without exposing internal error c
 
 test('partial star count and command remain explicit without being joined into prose', () => {
   const tree = component('WorkspacePane').render(workspaceProps({
-    summary: { recentStarsCount: 60, starsTruncated: true }, activeTab: 'stars',
-    sourceStates: { repos: 'failed', stars: 'failed', activity: 'failed' },
+    activeTab: 'all',
+    stars: Array.from({ length: 60 }, (_, i) => starred(`synthetic-${i}`, String(i + 1), 1, '1')),
+    sourceStates: { repos: 'failed', stars: 'partial', activity: 'failed' },
     connectionNotice: { title: '未找到 CLI', message: '请先安装', command: 'winget install --id GitHub.cli -e' },
   }));
-  assert.match(text(tree), /60 \+/);
+  assert.match(text(tree), /60\s*\+/);
   assert.match(text(tree), /近期星标（部分）/);
   const empty = nodes(tree).find(n => n.type === 'EmptyState');
   assert.equal(empty.props.description, '请先安装');
@@ -563,7 +578,8 @@ test('parts and legacy preview ignore late responses after unmount', async () =>
 test('inbox has no dormant write UI and keyboard scrolling stays in an effect', () => {
   const inbox = readFileSync(new URL('../../renderer/src/components/InboxPane.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(inbox, /approveInboxItem|rejectInboxItem|只读 Beta：未启用写入|打回 \/ 留言/);
-  assert.match(inbox, /return \(\) => \{ inboxRequest\.current\+\+; reviewRequest\.current\+\+; auditRequest\.current\+\+; \};/);
+  assert.match(inbox, /return \(\) => \{ reviewRequest\.current\+\+; auditRequest\.current\+\+; \};/);
+  assert.doesNotMatch(inbox, /workbenchAPI\.getInbox\(/, 'the App snapshot owns queue loads, not the pane');
   const workspace = readFileSync(new URL('../../renderer/src/components/WorkspacePane.tsx', import.meta.url), 'utf8');
   assert.match(workspace, /useEffect\(\(\) => \{\s*if \(kbdIndex < 0\) return;[\s\S]*?scrollIntoView\(\{ block: 'nearest' \}\)[\s\S]*?\}, \[kbdIndex\]\);/);
 });
@@ -887,4 +903,135 @@ test('model settings strips Electron IPC prefix and ignores late results after u
   await tick();
   assert.equal(configs.length, 0);
   assert.equal(lateNotices.length, 0);
+});
+
+test('App shares one snapshot across the inbox badge, inbox rows, repository list and patrol, and ignores out-of-order refreshes', async () => {
+  const waits = [];
+  let repoListener;
+  const unsub = () => noop;
+  const view = component('App', {
+    loadDashboardData: (_force, requestId) => { const d = deferred(); waits.push({ ...d, requestId }); return d.promise; },
+    onDashboardRepos: fn => { repoListener = fn; return noop; },
+    onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getRepoMeta: async () => ({}), getModelConfig: async () => null,
+  });
+  const nav = (value) => nodes(view.render()).find(n => n.props.label === '工作台功能区').props.onChange(value);
+  const section = name => nodes(view.render()).find(n => n.type === name).props;
+  const badge = () => nodes(view.render()).find(n => n.props.value === 'inbox' && n.props.label === '审片').props['data-badge'];
+  const repo = id => ({ id: String(id), name: 'synthetic-' + id });
+  const snapshot = ids => {
+    const items = ids.map(id => ({ id: String(id), title: 'test-' + id, kind: 'pr' }));
+    return { repos: { items: ids.map(repo) }, summary: { totalRepos: ids.length }, stars: { items: [] },
+      activity: { featured: [], events: [] }, inbox: { items, prCount: items.length, issueCount: 0,
+        totalCount: items.length, returnedCount: items.length },
+      patrol: { totalRepos: ids.length, openPrs: items.length }, state: 'complete', dataError: null, inboxError: null };
+  };
+  view.render(); await view.effects();
+  repoListener({ requestId: waits[0].requestId, data: { items: [repo(1)] } });
+  assert.equal(section('WorkspacePane').repos[0].id, '1', 'first repository group can appear before auxiliary sources');
+  waits[0].resolve(snapshot([1])); await tick();
+  assert.equal(badge(), '1');
+  nav('inbox');
+  assert.equal(section('InboxPane').source.items[0].id, '1');
+  const first = section('InboxPane').onRefresh();
+  const second = section('TopBar').onRefreshData();
+  repoListener({ requestId: waits[2].requestId, data: { items: [repo(2), repo(3)] } });
+  assert.equal(section('InboxPane').source.items[0].id, '1', 'no mixed snapshot during refresh');
+  assert.equal(badge(), '1');
+  waits[2].resolve(snapshot([2, 3])); await second;
+  waits[1].resolve(snapshot([9])); await first;
+  assert.equal(badge(), '2');
+  assert.deepEqual(section('InboxPane').source.items.map(row => row.id), ['2', '3']);
+  nav('patrol');
+  assert.equal(section('PatrolPane').dashboardSource.report.openPrs, 2);
+  nav('parts');
+  assert.deepEqual(section('PartsHunterPane').repos.map(row => row.id), ['2', '3']);
+  nav('repos');
+  assert.deepEqual(section('WorkspacePane').repos.map(row => row.id), ['2', '3']);
+  repoListener({ requestId: waits[2].requestId, data: { items: [repo(9)] } });
+  assert.deepEqual(section('WorkspacePane').repos.map(row => row.id), ['2', '3'], 'late IPC cannot modify the committed batch');
+});
+
+test('inbox distinguishes verified empty, filter empty, history, partial, and failed', async () => {
+  const { view, props } = await inbox();
+  const state = overrides => nodes(view.render({ ...props, ...overrides })).find(n => n.type === 'EmptyState');
+  const empty = { items: [], totalCount: 0, returnedCount: 0, prCount: 0, issueCount: 0 };
+  assert.equal(state({ source: empty }).props.title, '当前没有待审 PR 或 Issue');
+  assert.match(state({ source: { ...empty, stale: true }, sourceStatus: 'stale' }).props.title, /未能确认/);
+  assert.match(state({ source: { ...empty, partial: true }, sourceStatus: 'partial' }).props.title, /未能确认/);
+  assert.match(state({ source: null, sourceStatus: 'failed' }).props.title, /加载失败/);
+  nodes(view.render(props)).find(n => n.props.label === '审片类型筛选').props.onChange('issue');
+  assert.equal(state({}).props.title, '当前筛选没有匹配条目');
+});
+
+test('parts never attaches a delayed result, error or restored page draft to a changed query or target', async () => {
+  const waits = [];
+  const notices = [];
+  const fields = { targetRepoKey: 'repo:1', query: 'old', result: null };
+  const view = component('PartsHunterPane', { huntParts: input => {
+    const d = deferred(); waits.push({ ...d, input }); return d.promise;
+  } });
+  const props = {
+    repos: [{ id: '1', name: 'Old Repo' }, { id: '2', name: 'New Repo' }],
+    onPaneStateChange: patch => Object.assign(fields, patch),
+    onOpenUrl: noop, onNotify: (...args) => notices.push(args),
+  };
+  const render = (overrides = {}) => view.render({ ...props, ...overrides, paneState: { ...fields } });
+  const target = tree => nodes(tree).find(n => n.props['data-testid'] === 'parts-repo-select');
+  const input = tree => nodes(tree).find(n => n.props.label === '搜索开源配件');
+  const candidate = name => ({ fullName: name, description: 'synthetic', url: 'https://github.com/test/part' });
+  const answer = (term, item) => ({ mode: 'rule', effectiveQuery: term, items: [candidate(item)] });
+  render(); await view.effects();
+  const old = button(render(), '找配件').props.onClick();
+  target(render()).props.onChange({ target: { value: 'repo:2' } });
+  input(render()).props.onChange('new');
+  const fresh = button(render(), '找配件').props.onClick();
+  waits[1].resolve(answer('new', 'test/new')); await fresh;
+  waits[0].reject(new Error('delayed old failure')); await old;
+  assert.deepEqual(waits.map(({ input }) => [input.query, input.repoKey]), [['old', 'repo:1'], ['new', 'repo:2']]);
+  assert.match(text(render()), /New Repo.*test\/new/);
+  assert.deepEqual(notices, []);
+  input(render()).props.onChange('changed without search');
+  assert.doesNotMatch(text(render()), /test\/new/);
+  const mismatch = button(render(), '找配件').props.onClick();
+  waits[2].resolve({ ...answer('old', 'test/wrong'), scope: { query: 'old', repoKey: 'repo:1' } });
+  await mismatch;
+  assert.doesNotMatch(text(render()), /test\/wrong/);
+  assert.match(nodes(render()).find(n => n.type === 'EmptyState').props.description, /不一致/);
+  await button(render({ repos: [] }), '找配件').props.onClick();
+  assert.equal(waits.length, 3, 'unavailable target cannot turn into a global search');
+});
+
+test('a pending refresh never promotes a previous empty repository, star or activity list to a new confirmed zero', () => {
+  for (const mode of ['split', 'overview']) {
+    for (const activeTab of ['all', 'public', 'private', 'stars', 'activity']) {
+      const props = workspaceProps({ mode, activeTab, syncing: true });
+      const view = component('WorkspacePane');
+      const tree = view.render(props);
+      const pane = nodes(tree).find(n => n.props['data-testid'] === 'beta-first-sync');
+      const empty = nodes(pane).find(n => n.type === 'EmptyState');
+      assert.equal(pane.props['data-state'], 'loading', `${mode}/${activeTab}`);
+      assert.match(empty.props.description, /上次.*本次.*未确认/);
+      assert.doesNotMatch(`${empty.props.title}${empty.props.description}`, /本次已成功|当前账号没有|个人名下没有|暂无 GitHub/);
+      assert.equal(nodes(view.render({ ...props, syncing: false })).find(n => n.props['data-testid'] === 'beta-first-sync').props['data-state'], 'empty');
+    }
+  }
+});
+
+test('a manual patrol failure cannot describe a newly committed healthy global snapshot as failed', async () => {
+  const report = { checkedAt: '2026-12-19T04:03:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 };
+  const first = { patrol: report };
+  const second = { patrol: { ...report, checkedAt: '2026-12-19T04:04:00Z' } };
+  const props = {
+    autoPatrolHours: 0, onNotify: noop, onOpenUrl: noop, onUpdateAutoPatrol: noop,
+    dashboardSource: { batch: first, report, error: null, pending: false },
+    onGenerate: async () => { throw new Error('synthetic scan could not read its source'); },
+  };
+  const view = component('PatrolPane');
+  view.render(props); await view.effects();
+  await button(view.render(props), '立即扫描（规则）').props.onClick();
+  assert.ok(nodes(view.render(props)).some(n => n.props.description === 'synthetic scan could not read its source'), 'the failed action is visible before recovery');
+  const recovered = view.render({ ...props, dashboardSource: { batch: second, report: second.patrol, error: null, pending: false } });
+  assert.equal(nodes(recovered).some(n => typeof n.props.description === 'string' && /synthetic scan could not read its source/.test(n.props.description)), false);
+  assert.equal(nodes(recovered).some(n => n.props.title === '本次巡检失败'), false);
 });

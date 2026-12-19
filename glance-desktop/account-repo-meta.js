@@ -1,5 +1,5 @@
 const path = require('node:path');
-const { isRecord, readJson, writeJson } = require('./guarded-json');
+const { isRecord, readJson, writeJson, withFileLock } = require('./guarded-json');
 const { validRepoMeta } = require('./storage-schema');
 
 const stableRepoKey = /^repo:[1-9][0-9]*$/;
@@ -18,8 +18,7 @@ function readAccountRepoMeta(userDataDir, accountId) {
   return readJson(accountFile(userDataDir, accountId), {}, validAccountMeta);
 }
 
-function saveAccountRepoMeta(userDataDir, accountId, repoKey, nextMeta) {
-  const file = accountFile(userDataDir, accountId);
+function validatePatch(repoKey, nextMeta) {
   if (typeof repoKey !== 'string' || !stableRepoKey.test(repoKey)) throw new Error('无效的稳定仓库 ID');
   if (!isRecord(nextMeta)) throw new Error('无效的仓库备注修改');
   const entries = Object.entries(nextMeta);
@@ -29,6 +28,12 @@ function saveAccountRepoMeta(userDataDir, accountId, repoKey, nextMeta) {
       stringFields.has(key) && (value === null || typeof value === 'string');
     if (!valid) throw new Error('无效的仓库备注修改字段');
   }
+  return entries;
+}
+
+function saveAccountRepoMeta(userDataDir, accountId, repoKey, nextMeta) {
+  const file = accountFile(userDataDir, accountId);
+  const entries = validatePatch(repoKey, nextMeta);
   const map = readJson(file, {}, validAccountMeta);
   if (!entries.length) return map;
   const next = { ...map[repoKey] };
@@ -56,4 +61,12 @@ function commitLegacyRepoMeta(userDataDir, accountId, rows) {
   return map;
 }
 
+const serialized = (writer) => (dir, id, ...args) =>
+  withFileLock(accountFile(dir, id), () => writer(dir, id, ...args));
 module.exports = { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta };
+module.exports.saveAccountRepoMeta = (dir, id, repoKey, patch) => {
+  accountFile(dir, id);
+  validatePatch(repoKey, patch);
+  return serialized(saveAccountRepoMeta)(dir, id, repoKey, patch);
+};
+module.exports.commitLegacyRepoMeta = serialized(commitLegacyRepoMeta);

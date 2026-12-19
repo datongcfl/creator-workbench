@@ -1,14 +1,21 @@
 const path = require('node:path');
-const { readJson, writeJson } = require('./guarded-json');
+const { readJson, writeJson, withFileLock } = require('./guarded-json');
 const hours = (value) => [0, 24, 168].includes(value);
 const valid = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
   hours(value.autoPatrolHours) &&
   (!Object.hasOwn(value, 'mcpLocalActionsEnabled') || typeof value.mcpLocalActionsEnabled === 'boolean') &&
   Object.keys(value).every((key) => key === 'autoPatrolHours' || key === 'mcpLocalActionsEnabled'));
-function readBetaSettings(dir, legacyHours = 0) {
+function readBetaSettings(dir, legacyHours) {
   const stored = readJson(
     path.join(dir, 'beta-settings.json'),
-    { autoPatrolHours: hours(legacyHours) ? legacyHours : 0, mcpLocalActionsEnabled: false },
+    () => {
+      if (legacyHours === undefined) {
+        // Read only the cadence; never rewrite or copy legacy credentials.
+        const legacy = readJson(path.join(dir, 'ai-models.json'), {}, require('./storage-schema').validModels);
+        legacyHours = legacy.autoPatrolHours ?? 0;
+      }
+      return { autoPatrolHours: hours(legacyHours) ? legacyHours : 0, mcpLocalActionsEnabled: false };
+    },
     valid,
   );
   return {
@@ -41,3 +48,4 @@ function saveBetaSettings(dir, settings) {
   return next;
 }
 module.exports = { readBetaSettings, saveBetaSettings };
+module.exports.saveBetaSettings = (dir, settings) => withFileLock(path.join(dir, 'beta-settings.json'), () => saveBetaSettings(dir, settings));

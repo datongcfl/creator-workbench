@@ -1,4 +1,4 @@
-const { isRecord, readJson, writeJson } = require('./guarded-json');
+const { isRecord, readJson, writeJson, withFileLock } = require('./guarded-json');
 const validRepoMeta = (v) => isRecord(v) && Object.values(v).every((row) =>
   isRecord(row) && ['note', 'localPath', 'status'].every((key) => !(key in row) || typeof row[key] === 'string') &&
   (!('pinned' in row) || typeof row.pinned === 'boolean'));
@@ -14,3 +14,4 @@ function storeRepoMeta(file, repoKey, nextMeta) {
   return map;
 }
 module.exports = { validRepoMeta, validModels, storeRepoMeta };
+module.exports.storeRepoMeta = (file, key, meta) => withFileLock(file, () => storeRepoMeta(file, key, meta));

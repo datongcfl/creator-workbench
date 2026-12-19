@@ -1,6 +1,6 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { isRecord, readJson, writeJson, StorageReadError } = require('./guarded-json');
+const { isRecord, readJson, writeJson, withFileLock, StorageReadError } = require('./guarded-json');
 const { isGitHubUrl } = require('./url-policy');
 
 const ACCOUNT_MEMORY_ROOT = 'workbench-memory-accounts';
@@ -262,7 +262,7 @@ function normalizeJobDefaults(job) {
 function validJobs(value) {
   return isRecord(value) && hasOnlyKeys(value, ['version', 'jobs']) &&
     value.version === MEMORY_VERSION &&
-    Array.isArray(value.jobs) && value.jobs.length <= MAX_JOBS &&
+    Array.isArray(value.jobs) &&
     value.jobs.every(validJob) &&
     unique(value.jobs.map((job) => job.id));
 }
@@ -309,6 +309,13 @@ function memoryFilePath(userDataDir, accountId, kind) {
   const spec = FILES[kind];
   if (!spec) throw new Error('未知的工作台记忆类型');
   return path.join(accountMemoryDir(userDataDir, accountId), spec.file);
+}
+
+function withAccountMemoryWrite(userDataDir, accountId, mutate) {
+  return withFileLock(path.join(accountMemoryDir(userDataDir, accountId), '.transaction'), mutate);
+}
+function serializedMemoryWriter(writer) {
+  return (...args) => withAccountMemoryWrite(args[0], args[1], () => writer(...args));
 }
 
 function readMemoryFile(userDataDir, accountId, kind) {
@@ -372,7 +379,7 @@ function publicWorkspaceSnapshot(memory) {
     policies: memory.policies.byRepo,
     rules: memory.rules.rules,
     guardrails: { global: memory.guardrails.global, byRepo: memory.guardrails.byRepo },
-    jobs: memory.jobs.jobs,
+    jobs: memory.jobs.jobs.slice(-MAX_JOBS),
     baselineCapturedAt: memory.baseline.capturedAt,
   };
 }
@@ -664,6 +671,7 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
 }
 
 module.exports = {
+  withAccountMemoryWrite,
   ACCOUNT_MEMORY_ROOT,
   MEMORY_VERSION,
   REPO_KEY_RE,
@@ -715,3 +723,15 @@ module.exports = {
   normalizeJobDefaults,
   StorageReadError,
 };
+
+module.exports.writeMemoryFile = serializedMemoryWriter(writeMemoryFile);
+
+module.exports.savePatrolPolicy = serializedMemoryWriter(savePatrolPolicy);
+
+module.exports.savePatrolRule = serializedMemoryWriter(savePatrolRule);
+
+module.exports.saveRepoGuardrail = serializedMemoryWriter(saveRepoGuardrail);
+
+module.exports.savePartCatalogItem = serializedMemoryWriter(savePartCatalogItem);
+
+module.exports.writeReposIndex = serializedMemoryWriter(writeReposIndex);

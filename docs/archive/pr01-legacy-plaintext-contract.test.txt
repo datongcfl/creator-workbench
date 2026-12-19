@@ -1,0 +1,10 @@
+test('updating valid old model settings retains provider and unknown fields', (t) => {
+  const dir = scratch(t), file = path.join(dir, 'ai-models.json');
+  const before = { activeId: 'demo', providers: [{ id: 'demo', kind: 'api', apiKey: 'synthetic-key', model: 'synthetic-model' }], oldExtension: { keep: true } };
+  fs.writeFileSync(file, JSON.stringify(before));
+  new AgentEngine(dir).updateAgentSettings({ dailyLimit: 20 });
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(after.providers, before.providers);
+  assert.deepEqual(after.oldExtension, before.oldExtension);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8'), JSON.stringify(before));
+});

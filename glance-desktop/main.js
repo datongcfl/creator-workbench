@@ -650,7 +650,9 @@ function toSerializableIpcError(error, fallbackCode = 'MEMORY_OPERATION_FAILED')
     ? 'CONFIG_READ_FAILED'
     : error?.code === 'UNSAFE_LOCAL_PATH'
       ? 'UNSAFE_LOCAL_PATH'
-      : fallbackCode;
+      : ['STORAGE_BUSY', 'STORAGE_COMMITTED_LOCK_ERROR', 'STORAGE_LOCK_ERROR', 'STORAGE_WRITE_UNCERTAIN'].includes(error?.code)
+        ? error.code
+        : fallbackCode;
   const wrapped = new Error(`${code}|${raw}`);
   wrapped.code = code;
   return wrapped;

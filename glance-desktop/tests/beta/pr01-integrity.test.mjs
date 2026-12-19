@@ -248,3 +248,90 @@ require('./guarded-json').writeJson(process.argv[1],{replacement:true});`,[file]
   assert.equal(fs.readFileSync(file,'utf8'),'{"original":true}');
   assert.equal(fs.existsSync(file+'.write-lock.gate'),true);
 });
+
+for (const stage of ['commit complete', 'before commit', 'commit uncertain']) {
+  test(`PR01 crashed waiting writer does not misreport ${stage} during owner cleanup`, { timeout: 20000 }, async t => {
+    const dir = scratch(t), file = path.join(dir, 'state.json');
+    fs.writeFileSync(file, '{"original":true}');
+    const owner = worker(`
+const fs = require('node:fs');
+const { withFileLock, writeJson } = require('./guarded-json');
+const [file, barrier, stage] = process.argv.slice(1);
+const sleep = new Int32Array(new SharedArrayBuffer(4));
+const rename = fs.renameSync;
+function waitForCrashedWaiter() {
+  process.send('ready');
+  const end = Date.now() + 10000;
+  while (!fs.existsSync(barrier) && Date.now() < end) Atomics.wait(sleep, 0, 0, 10);
+  if (!fs.existsSync(barrier)) throw new Error('fixture synchronization timed out');
+}
+try {
+  withFileLock(file, () => {
+    if (stage === 'before commit') { waitForCrashedWaiter(); throw new Error('synthetic validation error'); }
+    if (stage === 'commit uncertain') {
+      fs.renameSync = (...args) => {
+        rename(...args); waitForCrashedWaiter();
+        throw Object.assign(new Error('synthetic indeterminate rename'), { code: 'EIO' });
+      };
+      writeJson(file, { updated: true });
+    } else {
+      writeJson(file, { updated: true });
+      waitForCrashedWaiter();
+    }
+  }, { timeoutMs: 2000 });
+  process.send({ code: 'UNEXPECTED_SUCCESS' });
+} catch (e) { process.send({ code: e.code, message: e.message }); }
+process.disconnect();`, [file, path.join(dir, 'waiter-exited'), stage]);
+    await awaitReady(owner.child);
+    const answer = awaitReady(owner.child);
+    const waiter = worker(`
+const fs = require('node:fs');
+const original = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  if (String(file).endsWith('owner.json')) {
+    process.send('ready');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+  }
+  return original(file, ...args);
+};
+require('./guarded-json').writeJson(process.argv[1], { unexpected: true });`, [file]);
+    waiter.done.catch(() => {});
+    await awaitReady(waiter.child);
+    const exit = new Promise(resolve => waiter.child.once('exit', resolve));
+    waiter.child.kill('SIGKILL');
+    await exit;
+    fs.writeFileSync(path.join(dir, 'waiter-exited'), 'done');
+    const outcome = await answer;
+    await owner.done;
+    assert.equal(fs.existsSync(file + '.write-lock.gate'), true);
+    assert.equal(fs.existsSync(file + '.write-lock'), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), stage === 'before commit' ? { original: true } : { updated: true });
+    if (stage === 'commit complete') {
+      assert.equal(outcome.code, 'STORAGE_COMMITTED_LOCK_ERROR');
+      assert.match(outcome.message, /已保存/);
+      assert.doesNotMatch(outcome.message, /未改动|请重试/);
+    } else if (stage === 'before commit') {
+      assert.equal(outcome.code, 'STORAGE_LOCK_ERROR');
+      assert.match(outcome.message, /未提交/);
+      assert.doesNotMatch(outcome.message, /已保存/);
+    } else {
+      assert.equal(outcome.code, 'STORAGE_WRITE_UNCERTAIN');
+      assert.match(outcome.message, /无法确认/);
+      assert.doesNotMatch(outcome.message, /已保存|未改动/);
+    }
+    assert.match(outcome.message, /核对/);
+  });
+}
+
+test('PR01 desktop IPC serializer preserves distinct storage outcomes for the renderer', () => {
+  const main = fs.readFileSync(path.join(desktop, 'main.js'), 'utf8');
+  const helper = main.slice(main.indexOf('function toSerializableIpcError'), main.indexOf('async function bridgeJsonRaw'));
+  const { StorageReadError } = require('../../guarded-json');
+  const serialize = new Function('StorageReadError', `${helper}\nreturn toSerializableIpcError;`)(StorageReadError);
+  for (const code of ['STORAGE_BUSY', 'STORAGE_COMMITTED_LOCK_ERROR', 'STORAGE_LOCK_ERROR', 'STORAGE_WRITE_UNCERTAIN']) {
+    const message = '合成写入阶段证据';
+    const wrapped = serialize(Object.assign(new Error(message), { code }), 'PARTS_SAVE_FAILED');
+    assert.equal(wrapped.code, code);
+    assert.equal(wrapped.message, `${code}|${message}`);
+  }
+});

@@ -461,6 +461,79 @@ function abortAllAiRuns() {
   activeAiControllers.clear();
 }
 
+function runTrackedAiTask(options, task) {
+  const {
+    taskType,
+    taskLabel,
+    provider = null,
+    accountId = null,
+    repoKey = null,
+    repoName = '',
+    fallbackCode = 'AI_TASK_FAILED',
+    fallbackError = 'AI 任务失败',
+    trace = true,
+    resolveLatestTrace = null,
+    onError = null,
+  } = options;
+  const traceRec = trace ? makeTraceRecorder({ taskType, taskLabel, provider, accountId, repoKey, repoName }) : null;
+  const run = beginAiRun({ taskType, taskLabel, provider, accountId, repoKey, repoName });
+  const startedAt = new Date().toISOString();
+  const accountStopError = (err) => Boolean(accountStopped || err?.code === 'GH_ACCOUNT_CHANGED');
+  const userCancelError = (err) => Boolean(err?.code === 'AI_RUN_CANCELLED');
+  const resolveTrace = async (result, err) => {
+    if (typeof resolveLatestTrace === 'function') {
+      try {
+        return await resolveLatestTrace(result, err);
+      } catch {
+        return traceRec ? traceRec.getLatest() : null;
+      }
+    }
+    return traceRec ? traceRec.getLatest() : null;
+  };
+  const finish = (latest = null) => {
+    finishAiRun(run.id, latest);
+    refreshRuntimeDiagnostics();
+  };
+  return (async () => {
+    try {
+      const result = await task({
+        run,
+        signal: run.controller.signal,
+        isCancelled: () => Boolean(accountStopped || quitting),
+        updateStep: (label) => updateAiRunStep(run.id, label),
+        traceRec,
+        record: traceRec ? traceRec.record : null,
+      });
+      if (accountStopped || quitting) throw accountChangedError();
+      finish(await resolveTrace(result, null));
+      return result;
+    } catch (err) {
+      if (typeof onError === 'function') {
+        try { onError(err); } catch { /* ignore */ }
+      }
+      if (traceRec && !traceRec.getLatest()) {
+        try {
+          await traceRec.record({
+            taskType,
+            taskLabel,
+            status: accountStopError(err) || userCancelError(err) ? 'aborted' : 'error',
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            durationMs: 0,
+            error: redactSensitiveText(err?.message || fallbackError, 1000),
+          });
+        } catch { /* ignore */ }
+      }
+      finish(await resolveTrace(undefined, err));
+      if (accountStopError(err)) {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), fallbackCode);
+      }
+      throw toSerializableIpcError(err, fallbackCode);
+    }
+  })();
+}
+
 function refreshReposIndex(accountId, repos) {
   if (!accountId || accountStopped || quitting) return;
   try {
@@ -1118,51 +1191,25 @@ function registerIpc() {
       const provider = resolveAiProvider(providerId);
       const taskLabel = `AI 审片 #${detail?.number ?? number ?? ''}`;
       const repoName = String(detail?.repo || repo || '').slice(0, 160);
-      const traceRec = makeTraceRecorder({
+      return await runTrackedAiTask({
         taskType: 'inbox_review',
         taskLabel,
-        accountId,
-        repoKey: null,
-        repoName,
         provider,
-      });
-      const aiRun = beginAiRun({ taskType: 'inbox_review', taskLabel, provider, accountId, repoName });
-      const startedAt = new Date().toISOString();
-      try {
+        accountId,
+        repoName,
+        fallbackCode: 'INBOX_REVIEW_FAILED',
+        fallbackError: 'AI 审片失败',
+      }, async ({ signal, isCancelled, record }) => {
         const review = await agentEngine.reviewInboxItem(detail, true, {
           provider,
           accountId,
           repoName,
-          onTrace: traceRec.record,
-          signal: aiRun.controller.signal,
-          isCancelled: () => Boolean(accountStopped || quitting),
+          onTrace: record,
+          signal,
+          isCancelled,
         });
-        if (accountStopped || quitting) throw accountChangedError();
-        finishAiRun(aiRun.id, traceRec.getLatest());
-        refreshRuntimeDiagnostics();
         return { detail, review };
-      } catch (err) {
-        if (!traceRec.getLatest()) {
-          try {
-            await traceRec.record({
-              taskType: 'inbox_review',
-              taskLabel,
-              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED' ? 'aborted' : 'error',
-              startedAt,
-              finishedAt: new Date().toISOString(),
-              durationMs: 0,
-              error: redactSensitiveText(err?.message || 'AI 审片失败', 1000),
-            });
-          } catch { /* ignore */ }
-        }
-        finishAiRun(aiRun.id, traceRec.getLatest());
-        refreshRuntimeDiagnostics();
-        if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
-          stopForAccountChange();
-          throw toSerializableIpcError(accountChangedError(), 'INBOX_REVIEW_FAILED');
-        }
-        throw toSerializableIpcError(err, 'INBOX_REVIEW_FAILED');
-      }
+      });
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1182,37 +1229,31 @@ function registerIpc() {
       if (!isDeep) return agentEngine.runDeepPatrol(patrolData, false);
       const accountId = await checkedAccountId();
       const provider = resolveAiProvider();
-      const aiRun = beginAiRun({
+      const userDataDir = app.getPath('userData');
+      return await runTrackedAiTask({
         taskType: 'patrol_summary',
         taskLabel: 'AI 巡检总结',
         provider,
         accountId,
-      });
-      try {
-        const result = await agentEngine.runDeepPatrol(patrolData, true, {
-          accountId,
-          provider,
-          signal: aiRun.controller.signal,
-          isCancelled: () => Boolean(accountStopped || quitting),
-        });
-        if (accountStopped || quitting) throw accountChangedError();
-        let latest = null;
-        if (result.traceId) {
+        fallbackCode: 'PATROL_DEEP_FAILED',
+        trace: false,
+        resolveLatestTrace: async (result) => {
+          if (!result?.traceId) return null;
           try {
-            latest = AiTraceStore.getTraceDetail(app.getPath('userData'), result.traceId, {
+            return AiTraceStore.getTraceDetail(userDataDir, result.traceId, {
               accountId,
               includeMachine: true,
             });
-          } catch { /* ignore */ }
-        }
-        finishAiRun(aiRun.id, latest);
-        refreshRuntimeDiagnostics();
-        return result;
-      } catch (err) {
-        finishAiRun(aiRun.id, null);
-        refreshRuntimeDiagnostics();
-        throw err;
-      }
+          } catch {
+            return null;
+          }
+        },
+      }, ({ signal, isCancelled }) => agentEngine.runDeepPatrol(patrolData, true, {
+        accountId,
+        provider,
+        signal,
+        isCancelled,
+      }));
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1270,74 +1311,54 @@ function registerIpc() {
       const provider = useAi ? resolveAiProvider(params.providerId) : null;
       const repoName = String(repoContext?.name || '').slice(0, 160);
       const firstStepLabel = '步骤 1/2：提炼 GitHub 检索词';
-      const traceRec = useAi
-        ? makeTraceRecorder({
-            taskType: 'parts_search_terms',
-            taskLabel: firstStepLabel,
-            accountId,
-            repoKey,
-            repoName,
-            provider,
-          })
-        : null;
-      const aiRun = useAi
-        ? beginAiRun({ taskType: 'parts_search_terms', taskLabel: firstStepLabel, provider, accountId, repoKey, repoName })
-        : null;
-      try {
-        const result = await huntPartsWithMemory({
-          userDataDir,
-          accountId,
-          query: params.query.trim(),
-          repoKey,
-          repoContext,
-          repoMeta,
-          useAi,
-          provider,
-          callProvider: useAi
-            ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
-                agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
-            : null,
-          onStep: useAi ? (label) => updateAiRunStep(aiRun.id, label) : null,
-          onTrace: traceRec ? traceRec.record : null,
-          signal: aiRun ? aiRun.controller.signal : null,
-          searchBridge: async ({ query, searchTerms, language }) => {
-            const cacheKey = partsSearchCacheKey(accountId, query, searchTerms, language);
-            const cached = getCachedPartsSearch(cacheKey);
-            if (cached) return cached;
-            const raw = await bridgeJson('/api/parts/search', 'POST', {
-              query,
-              searchTerms,
-              ...(language ? { language } : {}),
-            }, { signal: AbortSignal.timeout(25000) });
-            if (accountStopped || quitting) throw accountChangedError();
-            const validated = validateBridgePayload('parts', raw);
-            setCachedPartsSearch(cacheKey, validated);
-            return validated;
-          },
-          isCancelled: () => Boolean(accountStopped || quitting),
-        });
+      const runHunt = (ai = null) => huntPartsWithMemory({
+        userDataDir,
+        accountId,
+        query: params.query.trim(),
+        repoKey,
+        repoContext,
+        repoMeta,
+        useAi,
+        provider,
+        callProvider: useAi
+          ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
+              agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
+          : null,
+        onStep: useAi && ai ? (label) => ai.updateStep(label) : null,
+        onTrace: ai ? ai.record : null,
+        signal: ai ? ai.signal : null,
+        searchBridge: async ({ query, searchTerms, language }) => {
+          const cacheKey = partsSearchCacheKey(accountId, query, searchTerms, language);
+          const cached = getCachedPartsSearch(cacheKey);
+          if (cached) return cached;
+          const raw = await bridgeJson('/api/parts/search', 'POST', {
+            query,
+            searchTerms,
+            ...(language ? { language } : {}),
+          }, { signal: AbortSignal.timeout(25000) });
+          if (accountStopped || quitting) throw accountChangedError();
+          const validated = validateBridgePayload('parts', raw);
+          setCachedPartsSearch(cacheKey, validated);
+          return validated;
+        },
+        isCancelled: ai ? ai.isCancelled : () => Boolean(accountStopped || quitting),
+      });
+      if (!useAi) {
+        const result = await runHunt();
         if (accountStopped || quitting) throw accountChangedError();
-        if (useAi) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
         refreshRuntimeDiagnostics();
         return result;
-      } catch (err) {
-        if (useAi && traceRec && !traceRec.getLatest()) {
-          try {
-            await traceRec.record({
-              taskType: 'parts_search_terms',
-              taskLabel: firstStepLabel,
-              status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED' ? 'aborted' : 'error',
-              startedAt: new Date().toISOString(),
-              finishedAt: new Date().toISOString(),
-              durationMs: 0,
-              error: redactSensitiveText(err?.message || '配件 AI 选型失败', 1000),
-            });
-          } catch { /* ignore */ }
-        }
-        if (useAi) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
-        refreshRuntimeDiagnostics();
-        throw err;
       }
+      return await runTrackedAiTask({
+        taskType: 'parts_search_terms',
+        taskLabel: firstStepLabel,
+        provider,
+        accountId,
+        repoKey,
+        repoName,
+        fallbackCode: 'PARTS_HUNT_FAILED',
+        fallbackError: '配件 AI 选型失败',
+      }, (ai) => runHunt(ai));
     } catch (err) {
       if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
         stopForAccountChange();
@@ -1526,31 +1547,32 @@ function registerIpc() {
 
   handle('workbench:test-model-provider', async (_ev, id) => {
     const provider = typeof id === 'string' ? agentEngine.getProviderById(id) : null;
-    const aiRun = beginAiRun({
-      taskType: 'model_test',
-      taskLabel: provider ? `测通模型：${provider.name}` : '模型测通',
-      provider,
-    });
+    const userDataDir = app.getPath('userData');
     try {
-      const result = await agentEngine.testProvider(id, { signal: aiRun.controller.signal });
-      let latest = null;
-      if (result.traceId) {
-        try {
-          const detail = AiTraceStore.getTraceDetail(app.getPath('userData'), result.traceId, {
-            accountId: null,
-            includeMachine: true,
-          });
-          if (detail) latest = detail;
-        } catch { /* ignore */ }
-      }
-      if (!result.ok) addRecentRuntimeError('model_test', result.error || '模型测通失败');
-      finishAiRun(aiRun.id, latest);
-      refreshRuntimeDiagnostics();
-      return result;
+      return await runTrackedAiTask({
+        taskType: 'model_test',
+        taskLabel: provider ? `测通模型：${provider.name}` : '模型测通',
+        provider,
+        fallbackCode: 'MODEL_TEST_FAILED',
+        trace: false,
+        onError: (err) => addRecentRuntimeError('model_test', err?.message || '模型测通失败'),
+        resolveLatestTrace: async (result) => {
+          if (!result?.traceId) return null;
+          try {
+            return AiTraceStore.getTraceDetail(userDataDir, result.traceId, {
+              accountId: null,
+              includeMachine: true,
+            });
+          } catch {
+            return null;
+          }
+        },
+      }, async ({ signal }) => {
+        const result = await agentEngine.testProvider(id, { signal });
+        if (!result.ok) addRecentRuntimeError('model_test', result.error || '模型测通失败');
+        return result;
+      });
     } catch (err) {
-      addRecentRuntimeError('model_test', err?.message || '模型测通失败');
-      finishAiRun(aiRun.id, null);
-      refreshRuntimeDiagnostics();
       throw toSerializableIpcError(err, 'MODEL_TEST_FAILED');
     }
   });
@@ -1629,9 +1651,6 @@ function registerIpc() {
   });
 
   handle('workbench:generate-patrol-jobs', async (_ev, params) => {
-    let traceRec = null;
-    let aiRun = null;
-    let runStarted = false;
     try {
       const options = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
       const allowed = new Set(['forceRefresh', 'useAi', 'repoKey', 'providerId']);
@@ -1677,19 +1696,16 @@ function registerIpc() {
         ? (reposPayload.items || []).find((item) => `repo:${String(item?.id ?? '')}` === policyRepoKey)
         : null;
       const repoName = String(targetRepo?.name || '').slice(0, 160);
-      if (useAi) {
-        traceRec = makeTraceRecorder({
-          taskType: 'patrol_plan',
-          taskLabel: 'AI 维护规划',
-          accountId,
-          repoKey: policyRepoKey,
-          repoName,
-          provider,
-        });
-        aiRun = beginAiRun({ taskType: 'patrol_plan', taskLabel: 'AI 维护规划', provider, accountId, repoKey: policyRepoKey, repoName });
-        runStarted = true;
-      }
-      const result = await generatePatrolJobs({
+      const recordPatrolTime = (result) => {
+        if (!policyRepoKey && !result.report.stale && !(result.report.sourceTruncated ?? result.report.truncated)) {
+          try {
+            agentEngine.recordPatrolTime();
+          } catch (err) {
+            console.error('记录巡检时间失败:', err?.message || err);
+          }
+        }
+      };
+      const runGenerate = (ai = null) => generatePatrolJobs({
         userDataDir,
         accountId,
         report,
@@ -1701,22 +1717,32 @@ function registerIpc() {
         getProviderById: (providerId) => agentEngine.getProviderById(providerId),
         callProvider: (p, systemPrompt, userPrompt, maxTokens, signal) =>
           agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal),
-        onTrace: traceRec ? traceRec.record : null,
-        signal: aiRun ? aiRun.controller.signal : null,
-        isCancelled: () => Boolean(accountStopped || quitting),
+        onTrace: ai ? ai.record : null,
+        signal: ai ? ai.signal : null,
+        isCancelled: ai ? ai.isCancelled : () => Boolean(accountStopped || quitting),
       });
-      if (accountStopped || quitting) {
-        throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
+      const runAndRecord = async (ai) => {
+        const out = await runGenerate(ai);
+        if (accountStopped || quitting) throw accountChangedError();
+        recordPatrolTime(out);
+        return out;
+      };
+      let result;
+      if (useAi) {
+        result = await runTrackedAiTask({
+          taskType: 'patrol_plan',
+          taskLabel: 'AI 维护规划',
+          provider,
+          accountId,
+          repoKey: policyRepoKey,
+          repoName,
+          fallbackCode: 'PATROL_GENERATE_FAILED',
+          fallbackError: 'AI 维护规划失败',
+        }, runAndRecord);
+      } else {
+        result = await runAndRecord(null);
+        refreshRuntimeDiagnostics();
       }
-      if (!policyRepoKey && !result.report.stale && !(result.report.sourceTruncated ?? result.report.truncated)) {
-        try {
-          agentEngine.recordPatrolTime();
-        } catch (err) {
-          console.error('记录巡检时间失败:', err?.message || err);
-        }
-      }
-      if (runStarted) finishAiRun(aiRun.id, traceRec.getLatest());
-      refreshRuntimeDiagnostics();
       return {
         report: result.report,
         deltaSummary: result.deltaSummary,
@@ -1728,25 +1754,10 @@ function registerIpc() {
         aiSummary: result.aiSummary ?? null,
         aiRawReply: result.aiRawReply ?? null,
         durationMs: result.durationMs ?? 0,
-        traceId: result.traceId ?? traceRec?.getLatest()?.id ?? null,
+        traceId: result.traceId ?? null,
         aiError: result.aiError,
       };
     } catch (err) {
-      if (runStarted && traceRec && !traceRec.getLatest()) {
-        try {
-          await traceRec.record({
-            taskType: 'patrol_plan',
-            taskLabel: 'AI 维护规划',
-            status: accountStopped || err?.code === 'GH_ACCOUNT_CHANGED' || err?.code === 'AI_RUN_CANCELLED' ? 'aborted' : 'error',
-            startedAt: new Date().toISOString(),
-            finishedAt: new Date().toISOString(),
-            durationMs: 0,
-            error: redactSensitiveText(err?.message || 'AI 维护规划失败', 1000),
-          });
-        } catch { /* ignore */ }
-      }
-      if (runStarted) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
-      refreshRuntimeDiagnostics();
       throw toSerializableIpcError(err, 'PATROL_GENERATE_FAILED');
     }
   });

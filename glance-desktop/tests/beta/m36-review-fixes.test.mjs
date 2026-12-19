@@ -195,7 +195,7 @@ test('M3.6 planner persists optional generatedBy in one write and keeps dispatch
   assert.deepEqual(stored.generatedBy, mcpByB);
 });
 
-test('M3.6 main wiring keeps account cancellation separate from user cancel signals', () => {
+test('M3.6 main wiring centralizes AI cancellation, account stop and trace contract in runTrackedAiTask', () => {
   const main = fs.readFileSync(new URL('../../main.js', import.meta.url), 'utf8');
   const block = (start, end) => {
     const from = main.indexOf(start);
@@ -203,22 +203,31 @@ test('M3.6 main wiring keeps account cancellation separate from user cancel sign
     assert.ok(from >= 0 && to > from, `missing block ${start}`);
     return main.slice(from, to);
   };
+  const tracked = block('function runTrackedAiTask(', 'function refreshReposIndex(');
+  assert.match(tracked, /isCancelled: \(\) => Boolean\(accountStopped \|\| quitting\)/);
+  assert.match(tracked, /signal: run\.controller\.signal/);
+  assert.doesNotMatch(tracked, /isCancelled: \(\) => Boolean\([^)]*(?:signal|controller)/);
+  assert.match(tracked, /finishAiRun\(run\.id, latest\)/);
+  assert.match(tracked, /refreshRuntimeDiagnostics\(\)/);
+  assert.match(tracked, /status: accountStopError\(err\) \|\| userCancelError\(err\) \? 'aborted' : 'error'/);
+  assert.doesNotMatch(tracked, /AI_RUN_CANCELLED[^\n]*\n[^\n]*stopForAccountChange/);
+  assert.doesNotMatch(tracked, /stopForAccountChange\(\)[^\n]*AI_RUN_CANCELLED/);
   const hunt = block("handle('workbench:hunt-parts'", "handle('workbench:get-parts-catalog'");
   const review = block("handle('workbench:review-inbox-item'", "handle('workbench:run-patrol'");
   const patrol = block("handle('workbench:run-patrol'", "handle('workbench:hunt-parts'");
   const generate = block("handle('workbench:generate-patrol-jobs'", "handle('workbench:update-maintenance-job'");
-
   for (const [name, source] of [['hunt', hunt], ['review', review], ['patrol', patrol], ['generate', generate]]) {
-    assert.match(source, /isCancelled: \(\) => Boolean\(accountStopped \|\| quitting\)/, `${name} must scope isCancelled to account stop/quit`);
+    assert.match(source, /runTrackedAiTask\(/, `${name} must use runTrackedAiTask`);
+    assert.doesNotMatch(source, /beginAiRun\(|finishAiRun\(|makeTraceRecorder\(|updateAiRunStep\(/, `${name} must not manage AI lifecycle directly`);
     assert.doesNotMatch(source, /isCancelled: \(\) => Boolean\([^)]*(?:signal|controller)/, `${name} must not mix user signal into isCancelled`);
     assert.doesNotMatch(source, /AI_RUN_CANCELLED[^\n]*\n[^\n]*stopForAccountChange/, `${name} must not stop for user cancellation`);
     assert.doesNotMatch(source, /stopForAccountChange\(\)[^\n]*AI_RUN_CANCELLED/, `${name} must not stop for user cancellation`);
   }
-  assert.match(review, /signal: aiRun\.controller\.signal/);
-  assert.match(patrol, /signal: aiRun\.controller\.signal/);
-  assert.match(hunt, /signal: aiRun \? aiRun\.controller\.signal : null/);
-  assert.match(generate, /signal: aiRun \? aiRun\.controller\.signal : null/);
   assert.match(hunt, /AbortSignal\.timeout\(25000\)/);
+  assert.match(review, /fallbackCode: 'INBOX_REVIEW_FAILED'/);
+  assert.match(patrol, /fallbackCode: 'PATROL_DEEP_FAILED'/);
+  assert.match(hunt, /fallbackCode: 'PARTS_HUNT_FAILED'/);
+  assert.match(generate, /fallbackCode: 'PATROL_GENERATE_FAILED'/);
 });
 
 test('M3.6 reviewInboxItem and runDeepPatrol distinguish user signal cancellation from account switch', async (t) => {

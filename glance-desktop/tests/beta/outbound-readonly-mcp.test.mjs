@@ -597,6 +597,7 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
   const baseDiagnostics = {
     ...emptyRuntimeDiagnostics('1.2.5-beta.3'),
     appVersion: '1.2.5-beta.3',
+    appPid: process.pid,
     appRunning: true,
     policy: emptyPolicy(),
     account: { bound: true, accountId: '101', owner: 'octocat', stopped: false },
@@ -629,6 +630,7 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
     assert.equal(fs.existsSync(logPath), false, 'disabled attempts must not write action audit entries');
 
     // Enable at runtime without restarting the MCP process.
+    require('../../beta-settings').saveBoundMcpAuthorization(dir, '101', true);
     writeRuntimeDiagnostics(dir, { ...baseDiagnostics, mcpLocalActionsEnabled: true });
     const enabledDiag = await callTool(client, 'workbench_get_diagnostics');
     assert.equal(enabledDiag.error, undefined);
@@ -798,6 +800,18 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
     assert.equal(stored.jobs.jobs.length, 2);
     assert.equal(fs.existsSync(path.join(dir, '.bridge-session-token')), false);
     const countBeforeStop = logLines.length;
+
+    // Revocation on disk is effective even before the derived snapshot is republished.
+    require('../../beta-settings').saveBoundMcpAuthorization(dir, '101', false);
+    const revoked = await callTool(client, 'workbench_get_diagnostics');
+    assert.equal(revoked.data.mcpLocalActionsEnabled, false);
+    assert.equal(revoked.data.mcp.readOnly, true);
+    const rejectedAfterRevocation = await client.request('tools/call', {
+      name: 'workbench_add_guardrail', arguments: { scope: 'global', rule: 'must not be added after revocation' },
+    });
+    assert.equal(rejectedAfterRevocation.error?.message, LOCAL_DISABLED);
+    assert.equal(fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).length, countBeforeStop);
+    require('../../beta-settings').saveBoundMcpAuthorization(dir, '101', true);
 
     // Account switch stop rejects every account-scoped read and local action.
     writeRuntimeDiagnostics(dir, {

@@ -7,7 +7,7 @@
 1. 安装 Node.js 24 LTS 和 GitHub CLI（`winget install --id GitHub.cli -e`）。在新开的 PowerShell 中运行 `node --version`、`gh --version`，确认 PATH 可见。Electron 已随 ZIP 提供。需能访问 GitHub，不要同时启用其他桥接实例。
 2. 用自己的 Windows 账号运行 `gh auth login --hostname github.com`，再用 `gh auth status --hostname github.com` 确认 CLI 账号。内嵌网页的登录状态与 CLI 分开；ZIP 不包含账号或令牌。
 3. 从可信构建来源同时取得 ZIP 和 `manifest.json`。用 `Get-FileHash -Algorithm SHA256 -LiteralPath '<包.zip>'` 比对清单的 `sha256`，确认版本和完整提交号符合预期。解压整个目录，核对包内 `build-info.json` 与外部 `manifest.json` 的 `version`、`commit`、`electronVersion`、`platform` 四个共有字段；外部清单另有 `archive` 和 `sha256`，两份 JSON 不应逐字节比较。四项和 ZIP 哈希都相符后，再运行其中的 `electron.exe`，不要直接从 ZIP 内打开。
-4. GitHub 业务操作只读；本地数据保存在 `%APPDATA%\glance-github-workbench`。关闭应用再备份，不要外传备注、目录路径或旧配置。
+4. 左栏与配件检索对 GitHub 只读；右栏官网使用独立账号，手动操作由该账号发起。本地数据保存在 `%APPDATA%\glance-github-workbench`。关闭应用再备份，不要外传备注、目录路径或旧配置。
 
 首次启动如果提示找不到 Node.js 或 GitHub CLI，按提示安装，再从新的 PowerShell 确认命令可用后重开应用。只在明确判断 CLI 未登录时提示运行 `gh auth login --hostname github.com`；单纯的 HTTP 403 也可能是权限、限流或网络策略，不等同于没有登录。同步失败后可重试；失败、历史缓存和成功同步后确实为空会分别显示。
 
@@ -26,6 +26,13 @@ foreach ($field in 'version', 'commit', 'electronVersion', 'platform') {
 ```
 
 故意不匹配的验收只在合成清单上做：复制清单后改变其中一个共有字段或 SHA，以上命令必须停止。不要改变真实分发包后仍继续启动。散列能核对文件一致性，不能取代可信来源和签名。
+
+## 核对账号与授权
+
+- 左栏在「接入 → 边界与数据」显示核验后的 GitHub CLI 账号；右栏官网可能登录另一账号，需在官网自身查看。切换 CLI 账号后旧会话会停止并清除左栏旧账号状态；退出并重启，核验新账号后只显示这个账号的本地记录。不要拿日常账号进行切换验收。
+- 对外 MCP 默认只读。开启后只允许写本地配件、待审 L0 工单和红线，不授予远端 GitHub 写权限；关闭开关撤销本地授权。同一 CLI 账号重新核验后可恢复已保存授权，另一个账号不会继承；旧版未绑定授权不自动迁移。应用退出或 CLI 无法确认时不能执行本地动作，界面保持「正在确认」或提示未确认。
+- 云端 API 与本机 AI CLI 是独立的分析入口；接入页标记当前引擎和请求去向。用规则功能不会向模型发送数据。AI 测通、审片、巡检规划或配件辅助仅在明确选择运行时发相关任务数据；本机 CLI 可能仍使用供应商联网服务。先用合成数据验，不要放入实际凭据。
+- 验收时连续切换仓库/审片/巡检/配件/接入、切换合成引擎、开启后退出并重启再撤销；核对页面、运行态诊断和受控 MCP 工具结果一致。旧版索引在成功读取完整仓库后按当前账号更新，未更新前不要把未知可见性当公开。
 
 ## 升级或移除
 

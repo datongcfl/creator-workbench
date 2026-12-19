@@ -51,6 +51,13 @@ export async function runBetaSmoke(mainWindow, dir) {
 
   await waitFor(condition('unavailable', 'GitHub 数据暂不可用'), 'first-use offline status and actionable message');
   assert.equal(await webContents.executeJavaScript(condition('empty', 'CLI 账号个人名下没有仓库')), false);
+  await waitFor(activate('接入'), 'open access while CLI account is still unconfirmed');
+  await waitFor(activate('边界与数据'), 'open boundary while CLI account is still unconfirmed');
+  await waitFor(`(() => {
+    const box = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    return box?.disabled && document.querySelector('[data-testid="mcp-local-actions-panel"]')?.textContent.includes('正在确认');
+  })()`, 'unconfirmed authorization is pending and cannot be toggled');
+  await waitFor(activate('仓库'), 'return to offline repositories');
   writeFileSync(stateFile(dir), 'not-logged-in');
   await waitFor(activate('重试同步'), 'retry control');
   await waitFor(condition('unavailable', 'gh auth login --hostname github.com'), 'CLI login command after an explicit unauthenticated response');
@@ -844,6 +851,28 @@ export async function runBetaSmoke(mainWindow, dir) {
   // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
   await waitFor(activate('接入'), 'preview section before late old-account read');
   await waitFor(activate('边界与数据'), 'boundary tab before late old-account read');
+
+  const accessText = '(document.querySelector(\'[data-testid="access-boundaries"]\')?.textContent || "")';
+  await waitFor(accessText + '.includes("synthetic-beta（账号 101）")', 'verified CLI account beside independent website');
+  const toggleEnabled = 'document.querySelector(\'[data-testid="mcp-local-actions-toggle"]\')';
+  await waitFor(`(() => {
+    const box = ${toggleEnabled};
+    if (!box || box.checked || box.disabled) return false;
+    box.click();
+    return ${activate('巡检')};
+  })()`, 'leave access in the same renderer turn as authorizing');
+  await waitFor(activate('仓库'), 'switch to repositories');
+  await waitFor(activate('审片'), 'switch to inbox');
+  await waitFor(activate('接入'), 'return to access after page churn');
+  await waitFor(activate('边界与数据'), 'return to boundary after page churn');
+  await waitFor(toggleEnabled + '?.checked === true', 'grant survives leaving settings');
+  const fixtureCli = id => ({ id, name: id, kind: 'cli', command: 'synthetic-no-network', model: id, args: [] });
+  writeFileSync(damagedModelFile(dir), JSON.stringify({ activeId: 'engine-a', providers: [fixtureCli('engine-a'), fixtureCli('engine-b')] }));
+  const selected = await webContents.executeJavaScript('window.workbenchAPI.setActiveModel("engine-b").then(next => next.activeId)');
+  assert.equal(selected, 'engine-b');
+  await waitFor(accessText + '.includes("engine-b")', 'default engine change reaches the boundary page');
+  await waitForDisk(() => readJsonFile(diagnosticsFile).models.activeId === 'engine-b' &&
+    readJsonFile(join(dir,'beta-settings.json')).mcpAccountId === '101', 'engine and bound authorization persisted');
   writeFileSync(stateFile(dir), 'slow-owned');
   await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
   await sleep(220);
@@ -870,4 +899,38 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);
   console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3.6 parts catalog state retention, P-004 bottom/tag layout, P-005/P-006 reject+avoid note preservation and adoption cleanup, P-007 history view with feedback notes, MCP local-actions toggle and 12-tool self-check verified; M4 policy text, AiEngineBar, expanded job brief and runtime diagnostics stop clearing verified');
+}
+
+export async function runAccessRestartSmoke(mainWindow, dir, account) {
+  const { webContents } = mainWindow;
+  const check = async (js, description) => {
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      if (!webContents.isLoadingMainFrame() && await webContents.executeJavaScript(js)) return;
+      await sleep(75);
+    }
+    throw new Error('Access restart: ' + description);
+  };
+  await check(activate('接入'), 'open access');
+  await check(activate('边界与数据'), 'open permissions');
+  await check(`(() => {
+    const panel = document.querySelector('[data-testid="access-boundaries"]');
+    const box = document.querySelector('[data-testid="mcp-local-actions-toggle"]');
+    return Boolean(panel?.textContent.includes('账号 ${account}'))
+      && panel.textContent.includes('独立登录') && panel.textContent.includes('engine-b')
+      && box?.checked === ${account === '101'} && !box.disabled;
+  })()`, 'grant, account, independent website and default engine after actual restart');
+  const diagnosticsPath = join(dir, 'runtime-diagnostics.json');
+  const accountData = JSON.parse(readFileSync(diagnosticsPath, 'utf8'));
+  assert.equal(accountData.account.accountId, account);
+  assert.equal(accountData.mcpLocalActionsEnabled, account === '101');
+  const settingsPath = join(dir, 'beta-settings.json');
+  assert.equal(JSON.parse(readFileSync(settingsPath, 'utf8')).mcpAccountId, '101');
+  if (account === '101') {
+    await check(`document.querySelector('[data-testid="mcp-local-actions-toggle"]')?.click() || true`, 'revoke mapped grant');
+    await check(`(() => { const box=document.querySelector('[data-testid="mcp-local-actions-toggle"]'); return Boolean(box && !box.checked && !box.disabled); })()`, 'revoke visible after confirmation');
+    assert.equal(JSON.parse(readFileSync(settingsPath, 'utf8')).mcpLocalActionsEnabled, false);
+    assert.equal(JSON.parse(readFileSync(diagnosticsPath, 'utf8')).mcpLocalActionsEnabled, false);
+  }
+  console.log('BETA_ACCESS_RESTART_PASSED:' + account);
 }

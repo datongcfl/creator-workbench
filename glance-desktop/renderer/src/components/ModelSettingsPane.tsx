@@ -40,6 +40,8 @@ interface ModelSettingsPaneProps {
   onConfigChange: (next: ModelConfigPublic) => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
   boundaryContent?: React.ReactNode;
+  mcpSaving?: boolean;
+  onMcpAuthorization?: (enabled: boolean) => Promise<void>;
 }
 
 type AccessTab = 'api' | 'cli' | 'boundary';
@@ -63,6 +65,8 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   onConfigChange,
   onNotify,
   boundaryContent,
+  mcpSaving = false,
+  onMcpAuthorization,
 }) => {
   const [subTab, setSubTab] = useState<AccessTab>('api');
 
@@ -79,8 +83,15 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
   const [outboundError, setOutboundError] = useState<string | null>(null);
   const [mcpProbe, setMcpProbe] = useState<McpProbeResult | null>(null);
   const [mcpProbing, setMcpProbing] = useState(false);
-  const [mcpSaving, setMcpSaving] = useState(false);
-  const mcpLocalActionsEnabled = config?.mcpLocalActionsEnabled === true;
+  const authorizationStatus = config?.mcpAuthorizationStatus || 'pending';
+  const mcpLocalActionsEnabled = authorizationStatus === 'authorized';
+  const authorizationPending = mcpSaving || authorizationStatus === 'pending';
+  const authorizationUnknown = authorizationStatus === 'unavailable' || authorizationStatus === 'stopped';
+  const active = config?.providers.find(p => p.id === config.activeId);
+  let aiDestination = '';
+  if (active?.kind === 'api') {
+    try { aiDestination = new URL(active.baseUrl).origin; } catch { aiDestination = '端点待确认'; }
+  } else if (active?.kind === 'cli') aiDestination = active.command;
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
 
@@ -321,25 +332,6 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
       onNotify(mcpLocalActionsEnabled ? '已复制 12 工具 MCP 配置（已授权受控本地动作）' : '已复制只读 12 工具 MCP 配置');
     } catch (err) {
       onNotify(friendlyModelError(err, '复制 MCP 配置失败'), 'error');
-    }
-  };
-
-  const handleToggleMcpLocalActions = async () => {
-    const nextValue = !mcpLocalActionsEnabled;
-    setMcpSaving(true);
-    try {
-      const next = await window.workbenchAPI.updateAgentSettings({ mcpLocalActionsEnabled: nextValue });
-      if (!mountedRef.current) return;
-      onConfigChange(next);
-      setMcpProbe(null);
-      onNotify(nextValue
-        ? '已开启 MCP 受控本地动作：仅允许写入个人配件库、创建待审 L0 工单与新增维护红线'
-        : '已关闭 MCP 受控本地动作，当前恢复纯只读模式');
-    } catch (err) {
-      if (!mountedRef.current) return;
-      onNotify(friendlyModelError(err, 'MCP 本地动作授权保存失败'), 'error');
-    } finally {
-      if (mountedRef.current) setMcpSaving(false);
     }
   };
 
@@ -686,7 +678,7 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
               <div className="wb-repo-head">
                 <span className="wb-panel-label">对外诊断与受控本地协作 MCP</span>
                 <Badge
-                  label={mcpLocalActionsEnabled ? '本地动作已授权 · 12 工具' : '纯只读 · 12 工具'}
+                  label={authorizationPending ? '正在确认' : authorizationUnknown ? '授权状态未确认' : mcpLocalActionsEnabled ? '本地动作已授权 · 12 工具' : '纯只读 · 12 工具'}
                   variant={mcpLocalActionsEnabled ? 'warning' : 'success'}
                 />
               </div>
@@ -696,13 +688,16 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     type="checkbox"
                     data-testid="mcp-local-actions-toggle"
                     checked={mcpLocalActionsEnabled}
-                    disabled={mcpSaving}
-                    onChange={() => { void handleToggleMcpLocalActions(); }}
+                    disabled={authorizationPending || authorizationUnknown || !onMcpAuthorization}
+                    onChange={() => {
+                      setMcpProbe(null);
+                      void onMcpAuthorization?.(!mcpLocalActionsEnabled);
+                    }}
                   />
                   <span>允许外部 MCP 执行受控本地动作</span>
                 </label>
                 <div className="wb-meta-wrap">
-                  当前模式：{mcpLocalActionsEnabled ? '已授权受控本地动作（可一键撤销）' : '纯只读'}
+                  当前模式：{authorizationPending ? '正在确认' : authorizationUnknown ? '授权未确认，本地动作不可用' : mcpLocalActionsEnabled ? '已授权受控本地动作（可一键撤销）' : '纯只读'}
                 </div>
                 {mcpLocalActionsEnabled && (
                   <Banner
@@ -712,6 +707,11 @@ export const ModelSettingsPane: React.FC<ModelSettingsPaneProps> = ({
                     collapsible={false}
                   />
                 )}
+              </div>
+              <div className="wb-meta-wrap" data-testid="access-boundaries">
+                <div>GitHub CLI：{config?.cliOwner ? `${config.cliOwner}（账号 ${config.cliAccountId}）` : '正在确认'}；左栏远端只读，备注与目录关联按 CLI 账号保存在本机。</div>
+                <div>GitHub 官方网页：独立登录，账号可能与 CLI 不同；网页内手动操作不是工作台代写。</div>
+                <div>AI：{active ? `${active.name}（${active.kind === 'cli' ? '本机 CLI' : 'API'}：${aiDestination}）` : '未接入可选引擎'}。仅显式发起的 AI 分析会把该任务必要上下文发给所选引擎；CLI 仍遵循自身服务的数据政策。</div>
               </div>
               {outboundError && (
                 <Banner status="error" title="对外只读 MCP 配置读取失败" description={outboundError} collapsible={false} />

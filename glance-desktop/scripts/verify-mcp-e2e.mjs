@@ -188,6 +188,7 @@ async function main() {
   const baseDiagnostics = {
     ...emptyRuntimeDiagnostics(pkg.version),
     appVersion: pkg.version,
+    appPid: process.pid,
     appRunning: true,
     policy: emptyPolicy(),
     account: { bound: true, accountId: '101', owner: 'octocat', stopped: false },
@@ -257,6 +258,7 @@ async function main() {
   assert.equal(fs.existsSync(logPath), false);
 
   step('Enable local actions at runtime without restarting the MCP process');
+  require('../beta-settings').saveBoundMcpAuthorization(userDataDir, '101', true);
   writeRuntimeDiagnostics(userDataDir, { ...baseDiagnostics, mcpLocalActionsEnabled: true });
   const enabledDiag = await callTool(client, 'workbench_get_diagnostics');
   assert.equal(enabledDiag.data.mcpLocalActionsEnabled, true);

@@ -25,12 +25,13 @@ const { isTrustedRenderer } = require('./ipc-session');
 const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
 const {
   AiTraceStore, redactSensitiveText, toTraceSummary, writeRuntimeDiagnostics,
-  emptyPolicy, emptyMemorySummary, TASK_TYPES, TRACE_STATUSES,
+  emptyPolicy, emptyMemorySummary, TASK_TYPES, TRACE_STATUSES, readRuntimeDiagnostics,
 } = require('./ai-trace');
 const APP_VERSION = app.getVersion();
 const { launchVSCode, isSafeLocalDirectory } = require('./local-launch');
 const { isGitHubUrl, isOAuthPopupUrl, isSafeExternalUrl, resolveNavigationAction } = require('./url-policy');
-const { readBetaSettings, readBetaLocalActions, saveBetaSettings } = require('./beta-settings');
+const { readBetaSettings, readBoundMcpAuthorization, saveBoundMcpAuthorization, saveBetaSettings } = require('./beta-settings');
+const { effectiveMcpAuthorization } = require('./access-boundary');
 const { createDebouncedTask } = require('./debounced-task');
 const { createPatrolScheduler } = require('./patrol-scheduler');
 const {
@@ -378,7 +379,7 @@ function buildRuntimeDiagnostics(overrides = {}) {
 
   let mcpLocalActionsEnabled = false;
   try {
-    mcpLocalActionsEnabled = readBetaLocalActions(userDataDir);
+    mcpLocalActionsEnabled = readBoundMcpAuthorization(userDataDir, accountId);
   } catch (err) {
     errors.push({
       at: new Date().toISOString(),
@@ -389,6 +390,7 @@ function buildRuntimeDiagnostics(overrides = {}) {
 
   return {
     appVersion: APP_VERSION,
+    appPid: process.pid,
     appRunning: overrides.appRunning !== undefined ? overrides.appRunning : !quitting,
     policy: { ...emptyPolicy(), ...beta },
     mcpLocalActionsEnabled: stopped ? false : mcpLocalActionsEnabled,
@@ -678,6 +680,10 @@ async function checkedAccountId() {
   const session = await bridgeJson('/api/whoami');
   const id = canonicalId(session?.accountId);
   if (accountStopped || !id) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
+  if (currentAccountId && currentAccountId !== id) {
+    stopForAccountChange();
+    throw new Error('GH_ACCOUNT_CHANGED|GitHub CLI 账号已变更，已停止同步');
+  }
   updateBridgeOwner(session.owner);
   const changed = currentAccountId !== id;
   currentAccountId = id;
@@ -686,6 +692,7 @@ async function checkedAccountId() {
     if (cachedRepos.accountId !== id) cachedRepos = { accountId: null, byKey: new Map() };
   }
   if (changed || !accountStopped) refreshRuntimeDiagnostics();
+  if (changed) pushState();
   return id;
 }
 
@@ -734,6 +741,7 @@ function layoutViews() {
   }
 }
 
+let accessEpoch = 0;
 function pushState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const wc = githubView && !githubView.webContents.isDestroyed() ? githubView.webContents : null;
@@ -752,6 +760,8 @@ function pushState() {
     sortBy: prefs.sortBy,
     overviewCols: prefs.overviewCols,
     owner: currentOwner,
+    accountId: accountStopped ? null : currentAccountId,
+    accessEpoch,
     accountNotice: accountStopped ? firstRunNotice('GH_ACCOUNT_CHANGED') : null,
     prefsReadError,
     githubHome,
@@ -957,7 +967,7 @@ function registerIpc() {
     const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all'));
     if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
     cacheAccountRepos(accountId, reposPayload.items);
-    refreshReposIndex(accountId, reposPayload.items);
+    if (!reposPayload.stale && !reposPayload.partial && !reposPayload.truncated) refreshReposIndex(accountId, reposPayload.items);
     const repo = reposPayload.items.find((item) => `repo:${item.id}` === repoKey);
     if (!repo) throw new Error('目标仓库不属于当前账号');
     return repo;
@@ -1156,7 +1166,7 @@ function registerIpc() {
         const accountId = currentAccountId || await checkedAccountId();
         if (!accountStopped && accountId) {
           cacheAccountRepos(accountId, dashboardRepos);
-          refreshReposIndex(accountId, dashboardRepos);
+          if (!data.repos?.stale && !data.repos?.partial && !data.repos?.truncated) refreshReposIndex(accountId, dashboardRepos);
         }
       } catch {
         // Identity verification failures surface through the regular bridge error path.
@@ -1498,6 +1508,7 @@ function registerIpc() {
     }
   });
 
+  let accessRevision = 0;
   const currentBetaConfig = () => {
     const config = agentEngine.getPublicModelConfig();
     let betaSettings = null;
@@ -1507,13 +1518,35 @@ function registerIpc() {
     } catch (err) {
       betaError = err?.message || '本地巡检设置读取失败，原文件未改动';
     }
+    const dir = app.getPath('userData');
+    const accountId = accountStopped ? null : currentAccountId;
+    let mcpAuthorizationStatus = accountStopped ? 'stopped' : accountId ? 'off' : 'pending';
+    if (accountId) {
+      try {
+        const diskGrant = readBoundMcpAuthorization(dir, accountId);
+        const diagnostics = readRuntimeDiagnostics(dir);
+        const liveGrant = diagnostics?.appPid === process.pid && diagnostics?.account?.accountId === accountId &&
+          effectiveMcpAuthorization(dir, diagnostics, beta);
+        mcpAuthorizationStatus = liveGrant ? 'authorized' : diskGrant ? 'unavailable' : 'off';
+      } catch {
+        mcpAuthorizationStatus = 'unavailable';
+      }
+    }
     return {
       ...config,
+      accessRevision: ++accessRevision,
+      cliAccountId: accountId,
+      cliOwner: accountId ? currentOwner : null,
+      mcpAuthorizationStatus,
       autoPatrolHours: betaSettings ? betaSettings.autoPatrolHours : config.autoPatrolHours,
-      mcpLocalActionsEnabled: betaSettings ? betaSettings.mcpLocalActionsEnabled === true : false,
+      mcpLocalActionsEnabled: mcpAuthorizationStatus === 'authorized',
       ...(beta.allowModels ? {} : { providers: [], activeId: null }),
       readError: [config.readError, betaError].filter(Boolean).join('；') || null,
     };
+  };
+  const publishAccessChange = () => {
+    accessEpoch++;
+    pushState();
   };
   handle('workbench:get-model-config', currentBetaConfig);
 
@@ -1521,6 +1554,7 @@ function registerIpc() {
     try {
       agentEngine.saveModelProvider(provider);
       refreshRuntimeDiagnostics();
+      publishAccessChange();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1531,6 +1565,7 @@ function registerIpc() {
     try {
       agentEngine.deleteModelProvider(id);
       refreshRuntimeDiagnostics();
+      publishAccessChange();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1541,6 +1576,7 @@ function registerIpc() {
     try {
       agentEngine.setActiveModel(id);
       refreshRuntimeDiagnostics();
+      publishAccessChange();
       return currentBetaConfig();
     } catch (err) {
       throw toSerializableIpcError(err, 'MODEL_CONFIG_FAILED');
@@ -1579,18 +1615,18 @@ function registerIpc() {
     }
   });
 
-  handle('workbench:update-agent-settings', (_ev, patch) => {
+  handle('workbench:update-agent-settings', async (_ev, patch) => {
     const next = betaSchedulePatch(patch);
-    const betaPatch = {};
-    if (Object.hasOwn(next, 'autoPatrolHours')) betaPatch.autoPatrolHours = next.autoPatrolHours;
-    if (Object.hasOwn(next, 'mcpLocalActionsEnabled')) betaPatch.mcpLocalActionsEnabled = next.mcpLocalActionsEnabled;
-    if (Object.keys(betaPatch).length) {
-      saveBetaSettings(app.getPath('userData'), betaPatch);
+    const dir = app.getPath('userData');
+    if (Object.hasOwn(next, 'mcpLocalActionsEnabled')) {
+      const accountId = await checkedAccountId();
+      if (accountStopped || quitting || currentAccountId !== accountId) throw accountChangedError();
+      saveBoundMcpAuthorization(dir, accountId, next.mcpLocalActionsEnabled);
     }
-    if (Object.hasOwn(next, 'dailyLimit')) {
-      agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
-    }
+    if (Object.hasOwn(next, 'autoPatrolHours')) saveBetaSettings(dir, { autoPatrolHours: next.autoPatrolHours });
+    if (Object.hasOwn(next, 'dailyLimit')) agentEngine.updateAgentSettings({ dailyLimit: next.dailyLimit });
     refreshRuntimeDiagnostics();
+    publishAccessChange();
     return currentBetaConfig();
   });
 
@@ -1676,7 +1712,7 @@ function registerIpc() {
       const reposPayload = validateBridgePayload('repos', rawRepos);
       if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
       cacheAccountRepos(accountId, reposPayload.items);
-      refreshReposIndex(accountId, reposPayload.items);
+      if (!reposPayload.stale && !reposPayload.partial && !reposPayload.truncated) refreshReposIndex(accountId, reposPayload.items);
       const repoMeta = readAccountRepoMeta(userDataDir, accountId);
       const memory = readAccountMemory(userDataDir, accountId);
       const policies = memory.policies.byRepo;
@@ -1908,8 +1944,10 @@ app.whenReady().then(async () => {
 
   if (betaSmokeDir) {
     try {
-      const { runBetaSmoke } = await import('./scripts/smoke-beta-driver.mjs');
-      await runBetaSmoke(mainWindow, betaSmokeDir);
+      const { runBetaSmoke, runAccessRestartSmoke } = await import('./scripts/smoke-beta-driver.mjs');
+      const restartAccount = process.env.WORKBENCH_BETA_ACCESS_RESTART;
+      if (restartAccount === '101' || restartAccount === '202') await runAccessRestartSmoke(mainWindow, betaSmokeDir, restartAccount);
+      else await runBetaSmoke(mainWindow, betaSmokeDir);
       app.quit();
     } catch (err) {
       console.error('BETA_SMOKE_FAILED:', err.message);

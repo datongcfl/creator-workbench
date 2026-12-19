@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo } from './smoke-beta-fixture.mjs';
+import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPart } from './smoke-beta-fixture.mjs';
 
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
@@ -33,6 +33,7 @@ export async function runBetaSmoke(mainWindow, dir) {
   const rulesFile = join(memoryDir, 'patrol-rules.json');
   const guardrailsFile = join(memoryDir, 'repo-guardrails.json');
   const jobsFile = join(memoryDir, 'maintenance-jobs.json');
+  const partsCatalogFile = join(memoryDir, 'parts-catalog.json');
   const readJsonFile = (file) => JSON.parse(readFileSync(file, 'utf8'));
   async function waitForDisk(check, label) {
     const deadline = Date.now() + 14_000;
@@ -191,6 +192,95 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(jobsAfterRescan.filter(job => job.fingerprint === alphaFingerprint).length, 1);
   assert.equal(jobsAfterRescan.filter(job => job.fingerprint === secondaryFingerprint).length, 1);
 
+  // M3 real interaction chain: rule-only parts search -> preferred catalog -> parts job -> accept feedback -> manual work order.
+  await waitFor(activate('配件'), 'M3 parts view');
+  await waitFor(`document.body.textContent.includes('开源配件猎手') && document.body.textContent.includes('我的配件库')`, 'M3 parts workspace loaded');
+  await waitFor(`(() => {
+    const select = document.querySelector('select[aria-label="选择需要找配件的目标仓库"]');
+    if (!select) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(select, 'repo:1010');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return select.value === 'repo:1010';
+  })()`, 'M3 select alpha target repo');
+  await waitFor(`(() => {
+    const input = document.querySelector('input[placeholder="输入需求，如：暗色 Markdown 编辑器"]');
+    if (!input) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'dark markdown editor');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return input.value === 'dark markdown editor';
+  })()`, 'M3 fill parts query');
+  await waitFor(`(() => {
+    const buttons = [...document.querySelectorAll('button')].filter(el => el.textContent.trim() === '找配件' && el.getAttribute('role') !== 'radio' && !el.disabled && el.getClientRects().length > 0);
+    const button = buttons[buttons.length - 1];
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`, 'M3 rule-only parts search');
+  await waitFor(`document.body.textContent.includes(${JSON.stringify(syntheticPart.fullName)}) && document.body.textContent.includes('规则检索')`, 'M3 synthetic public part shown by rule search');
+  assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes('AI 选型推荐结果') || document.body.textContent.includes('AI 选型已回退')`), false, 'M3 ordinary parts search must not invoke AI selection');
+  const partButton = (fullName, label) => `(() => {
+    const card = [...document.querySelectorAll('.wb-part-card')].find(el => el.textContent.includes(${JSON.stringify(fullName)}));
+    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === ${JSON.stringify(label)});
+    if (!btn || btn.disabled) return false;
+    btn.click();
+    return true;
+  })()`;
+  await waitFor(partButton(syntheticPart.fullName, '记为御用'), 'M3 mark part preferred');
+  await waitForDisk(() => {
+    const catalog = readJsonFile(partsCatalogFile).items || [];
+    return catalog.some(item => item.fullName.toLowerCase() === syntheticPart.fullName.toLowerCase() && item.stance === 'preferred');
+  }, 'M3 preferred parts catalog');
+  await waitFor(partButton(syntheticPart.fullName, '生成接入工单'), 'M3 open part integration form');
+  await waitFor(`(() => {
+    const select = document.querySelector('select[aria-label="接入工单目标仓库"]');
+    return Boolean(select && select.value === 'repo:1010');
+  })()`, 'M3 part job targets alpha repo');
+  await waitFor(activate('确认生成接入工单'), 'M3 submit part integration job');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    const job = jobs.find(item => item.origin === 'parts' && item.partRef?.fullName === syntheticPart.fullName);
+    return Boolean(job && job.repoKey === 'repo:1010' && job.status === 'ready');
+  }, 'M3 parts job on disk');
+  await waitFor(activate('巡检'), 'M3 switch to patrol jobs');
+  await waitFor(`(() => {
+    const chip = [...document.querySelectorAll('.wb-chip-row button')].find(el => el.textContent.trim() === '配件');
+    if (!chip) return false;
+    chip.click();
+    return true;
+  })()`, 'M3 filter parts jobs');
+  await waitFor(`document.body.textContent.includes(${JSON.stringify(syntheticPart.fullName)}) && document.body.textContent.includes('配件接入')`, 'M3 parts job shown in patrol list');
+  await waitFor(cardButton(syntheticPart.fullName, '标记完成'), 'M3 accept parts job');
+  await waitForDisk(() => {
+    const catalog = readJsonFile(partsCatalogFile).items || [];
+    const entry = catalog.find(item => item.fullName.toLowerCase() === syntheticPart.fullName.toLowerCase());
+    return Boolean(entry && entry.stance === 'preferred' && entry.adoptedInRepos.includes('repo:1010'));
+  }, 'M3 accepted parts job updates adoptedInRepos');
+  await waitFor(`document.body.textContent.includes('已标记完成，并已将该配件沉淀至个人配件库')`, 'M3 parts completion toast');
+  await waitFor(activate('+ 新建工单'), 'M3 open manual work order form');
+  await waitFor(`(() => {
+    const repoSelect = document.querySelector('select[aria-label="新建工单目标仓库"]');
+    const gateSelect = document.querySelector('select[aria-label="新建工单把关等级"]');
+    const titleInput = document.querySelector('input[placeholder="一句话说明要开发或维护的目标..."]');
+    if (!repoSelect || !gateSelect || !titleInput) return false;
+    const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    selectSetter.call(repoSelect, 'repo:1010');
+    repoSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    selectSetter.call(gateSelect, 'light');
+    gateSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    inputSetter.call(titleInput, 'M3 烟测开发工单');
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    return repoSelect.value === 'repo:1010' && gateSelect.value === 'light' && titleInput.value === 'M3 烟测开发工单';
+  })()`, 'M3 fill manual work order form');
+  await waitFor(activate('创建工单'), 'M3 submit manual work order');
+  await waitForDisk(() => {
+    const jobs = readJsonFile(jobsFile).jobs || [];
+    return jobs.some(job => job.origin === 'manual' && job.gateLevel === 'light' && job.title === 'M3 烟测开发工单' && job.repoKey === 'repo:1010');
+  }, 'M3 manual work order on disk');
+  await waitFor(`document.body.textContent.includes('M3 烟测开发工单') && document.body.textContent.includes('开发工单')`, 'M3 manual work order shown in list');
+
   await waitFor(activate('仓库'), 'return to repository cards before access checks');
   await waitFor(activate('接入'), 'legacy recovery entry');
   await waitFor(activate('边界与数据'), 'boundary tab for legacy recovery');
@@ -252,5 +342,5 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(readFileSync(legacyNoteFile(dir), 'utf8'), legacyNoteContents);
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);
-  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview');
+  console.log('BETA_SMOKE_PASSED: metadata safeguards; explicit single-row recovery, changed or inconsistent scope refused, old bytes/backups intact; unattended account switch cleared UI and dropped late preview; M3 parts catalog, AI-free rule search, part job feedback and manual work order verified');
 }

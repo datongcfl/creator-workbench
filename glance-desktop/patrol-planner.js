@@ -6,9 +6,15 @@ const {
   MAX_JOBS,
   MAX_BASELINE_FINGERPRINTS,
   REPO_KEY_RE,
+  GATE_LEVELS,
+  PART_STANCES,
   readAccountMemory,
   readMemoryFile,
   writeMemoryFile,
+  savePartCatalogItem,
+  isValidFullName,
+  isValidPartUrl,
+  validPartRef,
 } = require('./account-memory');
 const { scanLocalRepository } = require('./repo-local-scanner');
 
@@ -17,6 +23,16 @@ const CATEGORY_LABELS = Object.freeze({
   bugfix: '修复缺陷',
   feature: '功能完善',
   hygiene: '文档/仓库卫生',
+});
+const GATE_LABELS = Object.freeze({
+  light: '原型探索（light）',
+  standard: '常规把关（standard）',
+  strict: '严格把关（strict）',
+});
+const STANCE_LABELS = Object.freeze({
+  preferred: '御用首选',
+  watch: '备选观察',
+  avoid: '踩坑淘汰',
 });
 const ACTIVE_STATUSES = new Set(['ready', 'dispatched']);
 const TERMINAL_STATUSES = new Set(['accepted', 'rejected', 'dismissed']);
@@ -133,13 +149,33 @@ function buildHandoffPrompt(job) {
   const verify = (job.brief?.verifyCommands || []).length
     ? job.brief.verifyCommands.map((command) => `- \`${command}\``).join('\n')
     : '- （未配置；请在巡检 → 托管契约中补充）';
+  const origin = job.origin ?? 'patrol';
+  const gateLevel = job.gateLevel ?? 'standard';
+  const heading = origin === 'parts'
+    ? `# 配件接入交接单 · ${job.repoName}`
+    : origin === 'manual'
+      ? `# 开发交接单 · ${job.repoName}`
+      : `# 维护交接单 · ${job.repoName}`;
+  const originLabel = origin === 'parts' ? '配件接入' : origin === 'manual' ? '开发工单' : '巡检维护';
+  const partSection = job.partRef
+    ? [
+        '## 选定开源配件',
+        `- 仓库：${job.partRef.fullName}`,
+        `- 源码：${job.partRef.url}`,
+        `- 许可：${job.partRef.licenseName || '未核验'}`,
+        `- 个人定位：${job.partRef.stance ? (STANCE_LABELS[job.partRef.stance] || job.partRef.stance) : '未标注'}`,
+        '',
+      ]
+    : [];
   return [
-    `# 维护交接单 · ${job.repoName}`,
+    heading,
     '',
     `- 工单：${job.title}`,
     `- 目标仓库：${job.repoName}（${job.repoKey}）`,
+    `- 来源：${originLabel} · 把关等级：${GATE_LABELS[gateLevel] || gateLevel}`,
     `- 类别：${CATEGORY_LABELS[job.category] || job.category} · 优先级：${job.priority} · 增量：${job.delta === 'new' ? '新增' : '持续'}`,
     '',
+    ...partSection,
     '## 背景与依据',
     job.rationale,
     '',
@@ -720,7 +756,7 @@ async function generatePatrolJobs(options = {}) {
   let baselineUpdated = false;
   let baselineCapturedAt = latestBaseline.capturedAt || null;
   let nextBaseline = null;
-  if (!report.stale && !report.sourceTruncated) {
+  if (!report.stale && !report.sourceTruncated && !policyRepoKey) {
     const baselineSource = new Map();
     for (const candidate of [...observedCandidates, ...visibleFinalCandidates]) {
       if (!latestPolicyFor(candidate)) continue;
@@ -784,7 +820,326 @@ const JOB_TRANSITIONS = Object.freeze({
   dismissed: new Set(),
 });
 
-function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackNote, promoteToGuardrail = false, now = () => new Date() }) {
+function normalizeRepo(repo) {
+  if (!isRecord(repo)) throw new Error('目标仓库无效');
+  const rawId = String(repo.id ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(rawId)) throw new Error('目标仓库 ID 无效');
+  const repoName = clip(repo.name, 160);
+  if (!repoName) throw new Error('目标仓库名称无效');
+  return { repoKey: `repo:${rawId}`, repoName };
+}
+
+function assignedProviderFor({ preferredId = null, provider = null, providers = [], getProviderById = null }) {
+  if (preferredId) {
+    let preferred = null;
+    if (typeof getProviderById === 'function') {
+      try { preferred = getProviderById(preferredId) || null; } catch { preferred = null; }
+    } else {
+      preferred = (providers || []).find((item) => item && item.id === preferredId) || null;
+    }
+    if (!preferred && provider?.id === preferredId) preferred = provider;
+    return { id: preferredId, name: preferred?.name || null };
+  }
+  if (provider) return { id: provider.id || null, name: provider.name || null };
+  return { id: null, name: null };
+}
+
+function localScanSummary(scan, scanError) {
+  if (scanError) return `本地扫描提示：${clip(scanError, 200)}`;
+  if (!scan) return '未绑定本地目录，未执行本地依赖扫描。';
+  const manifests = Array.isArray(scan.manifests) && scan.manifests.length
+    ? scan.manifests.join('、')
+    : '依赖清单';
+  const deps = Array.isArray(scan.dependencies) ? scan.dependencies : [];
+  const lines = [
+    `本地清单：${manifests}`,
+    `依赖摘要（${deps.length} 项）：${deps.slice(0, 30).join('、') || '无'}`,
+  ];
+  if (scan.git?.available) {
+    lines.push(`git 工作树 ${scan.git.dirtyCount} 项未提交；最近提交：${(scan.git.commits || []).slice(0, 3).join(' | ') || '无'}`);
+  }
+  return lines.join('\n');
+}
+
+async function createPartIntegrationJob(options = {}) {
+  const {
+    userDataDir,
+    accountId,
+    repo,
+    repoMeta = {},
+    part,
+    goal = '',
+    gateLevel = 'standard',
+    provider = null,
+    providers = [],
+    getProviderById = null,
+    scanRepository = scanLocalRepository,
+    now = () => new Date(),
+    isCancelled = () => false,
+  } = options;
+  const checkCancelled = () => {
+    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+  };
+  checkCancelled();
+  const { repoKey, repoName } = normalizeRepo(repo);
+  if (!GATE_LEVELS.includes(gateLevel)) throw new Error('把关等级无效，仅支持 light、standard、strict');
+  if (!isRecord(part)) throw new Error('选定配件无效');
+  const fullName = typeof part.fullName === 'string' ? part.fullName.trim() : '';
+  if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
+  if (!isValidPartUrl(part.url)) throw new Error('配件链接必须为 https://github.com/...');
+  const goalText = goal == null ? '' : String(goal).trim();
+  if (goalText.length > 1000) throw new Error('接入目标不能超过 1000 字');
+  const licenseName = clip(typeof part.licenseName === 'string' ? part.licenseName : '', 120);
+  const requestedStance = PART_STANCES.includes(part.stance) ? part.stance : null;
+  const nowDate = now();
+  const nowMs = nowDate.getTime();
+  const nowIso = nowIsoOf(nowDate);
+  const meta = isRecord(repoMeta?.[repoKey]) ? repoMeta[repoKey] : {};
+  const localPath = typeof meta.localPath === 'string' ? meta.localPath.trim() : '';
+  let scan = null;
+  let scanError = null;
+  if (localPath) {
+    try {
+      scan = await scanRepository(localPath);
+    } catch (err) {
+      scanError = err?.message || '本地仓库只读扫描失败';
+    }
+  }
+  checkCancelled();
+  const memory = readAccountMemory(userDataDir, accountId);
+  const policy = memory.policies?.byRepo?.[repoKey] || null;
+  const guardrails = memory.guardrails || { global: [], byRepo: {} };
+  const jobStore = memory.jobs || { version: 1, jobs: [] };
+  const catalog = memory.parts?.items || [];
+  const catalogEntry = catalog.find((item) => item.fullName.toLowerCase() === fullName.toLowerCase()) || null;
+  const stance = catalogEntry?.stance ?? requestedStance;
+  const partRef = {
+    fullName: catalogEntry?.fullName || fullName,
+    url: part.url,
+    licenseName,
+    stance,
+  };
+  if (!validPartRef(partRef)) throw new Error('选定配件字段无效');
+  const guardrailsApplied = [...new Set(activeGuardrailEntries(guardrails, repoKey).map((entry) => entry.rule))].slice(0, 20);
+  const verifyCommands = [...(policy?.verifyCommands || [])].slice(0, 6);
+  const assigned = assignedProviderFor({
+    preferredId: policy?.preferredProviderId || null,
+    provider,
+    providers,
+    getProviderById,
+  });
+  const avoidNote = catalogEntry?.stance === 'avoid'
+    ? (catalogEntry.note || '你此前已将该配件标为淘汰/避坑')
+    : null;
+  const lines = [];
+  if (avoidNote) {
+    lines.push(`【避坑警告】个人配件库已将 ${partRef.fullName} 标为踩坑淘汰：${clip(avoidNote, 300)}`);
+  }
+  lines.push(`选定配件：${partRef.fullName}（${partRef.licenseName || '许可未核验'}；个人定位：${stance ? (STANCE_LABELS[stance] || stance) : '未标注'}）`);
+  lines.push(`接入目标：${goalText || '将选定开源配件接入本仓库并完成必要适配'}`);
+  lines.push(localScanSummary(scan, scanError));
+  if (verifyCommands.length) lines.push(`验收命令：${verifyCommands.join(' ; ')}`);
+  const contextSummary = clip(lines.join('\n'), 4000);
+  const title = clip(goalText ? `接入 ${partRef.fullName}：${goalText}` : `接入开源配件：${partRef.fullName}`, 200);
+  const rationale = clip(
+    `为 ${repoName} 接入开源配件 ${partRef.fullName}${goalText ? `：${goalText}` : ''}${avoidNote ? '（注意：个人配件库已标为踩坑淘汰）' : ''}`,
+    2000,
+  );
+  const proposedSteps = [
+    '核对配件文档、许可证与当前仓库依赖/架构的兼容性。',
+    goalText ? `围绕接入目标实施：${clip(goalText, 300)}` : '按项目规范完成配件接入与必要配置。',
+    '在隔离环境执行验收命令并记录结果，不改动无关文件。',
+  ];
+  const fingerprint = hashText(`${repoKey}|parts|${partRef.fullName.toLowerCase()}`);
+  const jobs = [...(jobStore.jobs || [])];
+  const active = jobs.find((job) => job.fingerprint === fingerprint && ACTIVE_STATUSES.has(job.status));
+  if (active) {
+    const brief = {
+      ...active.brief,
+      contextSummary,
+      proposedSteps,
+      guardrailsApplied,
+      verifyCommands,
+    };
+    brief.handoffPrompt = buildHandoffPrompt({ ...active, brief });
+    const updated = { ...active, brief, updatedAt: nowIso };
+    const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
+    checkCancelled();
+    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
+    return { job: updated, jobs: nextJobs, deduplicated: true };
+  }
+  const brief = {
+    contextSummary,
+    proposedSteps,
+    guardrailsApplied,
+    verifyCommands,
+    handoffPrompt: '',
+  };
+  const job = {
+    id: `job_${nowMs.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    fingerprint,
+    repoKey,
+    repoName,
+    category: 'feature',
+    priority: 'P1',
+    delta: 'new',
+    origin: 'parts',
+    gateLevel,
+    partRef,
+    title,
+    rationale,
+    assignedProviderId: assigned.id,
+    assignedProviderName: assigned.name,
+    status: 'ready',
+    brief,
+    feedback: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  job.brief.handoffPrompt = buildHandoffPrompt(job);
+  jobs.push(job);
+  const trimmed = trimJobs(jobs);
+  checkCancelled();
+  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmed });
+  return { job, jobs: trimmed, deduplicated: false };
+}
+
+async function createManualWorkOrder(options = {}) {
+  const {
+    userDataDir,
+    accountId,
+    repo,
+    repoMeta = {},
+    category = 'feature',
+    priority = 'P1',
+    gateLevel = 'standard',
+    title,
+    rationale = '',
+    proposedSteps = [],
+    preferredProviderId = null,
+    provider = null,
+    providers = [],
+    getProviderById = null,
+    scanRepository = scanLocalRepository,
+    now = () => new Date(),
+    isCancelled = () => false,
+  } = options;
+  const checkCancelled = () => {
+    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
+  };
+  checkCancelled();
+  const { repoKey, repoName } = normalizeRepo(repo);
+  if (!SCOPES.includes(category)) throw new Error('工单类别无效');
+  if (!PRIORITIES.includes(priority)) throw new Error('工单优先级无效');
+  if (!GATE_LEVELS.includes(gateLevel)) throw new Error('把关等级无效，仅支持 light、standard、strict');
+  const titleText = title == null ? '' : String(title).trim();
+  if (!titleText || titleText.length > 200) throw new Error('工单标题不能为空且不超过 200 字');
+  const rationaleText = rationale == null ? '' : String(rationale).trim();
+  if (rationaleText.length > 2000) throw new Error('工单背景说明不能超过 2000 字');
+  if (proposedSteps != null && !Array.isArray(proposedSteps)) throw new Error('验收步骤格式无效');
+  const steps = [];
+  for (const raw of Array.isArray(proposedSteps) ? proposedSteps : []) {
+    const step = raw == null ? '' : String(raw).trim();
+    if (!step) continue;
+    if (step.length > 500) throw new Error('单条验收步骤不能超过 500 字');
+    steps.push(step);
+  }
+  if (steps.length > 12) throw new Error('验收步骤最多 12 条');
+  let preferredId = preferredProviderId == null || preferredProviderId === '' ? null : preferredProviderId;
+  if (preferredId !== null) {
+    if (typeof preferredId !== 'string' || !preferredId.trim() || preferredId.trim().length > 128) {
+      throw new Error('指定执行 Agent 无效');
+    }
+    preferredId = preferredId.trim();
+  }
+  const nowDate = now();
+  const nowMs = nowDate.getTime();
+  const nowIso = nowIsoOf(nowDate);
+  const meta = isRecord(repoMeta?.[repoKey]) ? repoMeta[repoKey] : {};
+  const localPath = typeof meta.localPath === 'string' ? meta.localPath.trim() : '';
+  let scan = null;
+  let scanError = null;
+  if (localPath) {
+    try {
+      scan = await scanRepository(localPath);
+    } catch (err) {
+      scanError = err?.message || '本地仓库只读扫描失败';
+    }
+  }
+  checkCancelled();
+  const memory = readAccountMemory(userDataDir, accountId);
+  const policy = memory.policies?.byRepo?.[repoKey] || null;
+  const guardrails = memory.guardrails || { global: [], byRepo: {} };
+  const jobStore = memory.jobs || { version: 1, jobs: [] };
+  const guardrailsApplied = [...new Set(activeGuardrailEntries(guardrails, repoKey).map((entry) => entry.rule))].slice(0, 20);
+  const verifyCommands = [...(policy?.verifyCommands || [])].slice(0, 6);
+  const assigned = assignedProviderFor({
+    preferredId: preferredId ?? policy?.preferredProviderId ?? null,
+    provider,
+    providers,
+    getProviderById,
+  });
+  const contextSummary = clip([
+    `背景：${rationaleText || '（未填写）'}`,
+    localScanSummary(scan, scanError),
+    `契约托管：${policy?.enabled ? '已开启' : '未开启'}；验收命令：${verifyCommands.join(' ; ') || '未配置'}`,
+  ].join('\n'), 4000);
+  const finalSteps = steps.length ? steps : ['按背景说明拆分实现步骤，在隔离环境验证后提交审阅。'];
+  const fingerprint = hashText(`${repoKey}|manual|${category}|${normalizeTitle(titleText)}`);
+  const jobs = [...(jobStore.jobs || [])];
+  const active = jobs.find((job) => job.fingerprint === fingerprint && ACTIVE_STATUSES.has(job.status));
+  if (active) {
+    const brief = {
+      ...active.brief,
+      contextSummary,
+      proposedSteps: finalSteps,
+      guardrailsApplied,
+      verifyCommands,
+    };
+    brief.handoffPrompt = buildHandoffPrompt({ ...active, brief });
+    const updated = { ...active, brief, updatedAt: nowIso };
+    const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
+    checkCancelled();
+    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
+    return { job: updated, jobs: nextJobs, deduplicated: true };
+  }
+  const brief = {
+    contextSummary,
+    proposedSteps: finalSteps,
+    guardrailsApplied,
+    verifyCommands,
+    handoffPrompt: '',
+  };
+  const job = {
+    id: `job_${nowMs.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    fingerprint,
+    repoKey,
+    repoName,
+    category,
+    priority,
+    delta: 'new',
+    origin: 'manual',
+    gateLevel,
+    partRef: null,
+    title: clip(titleText, 200),
+    rationale: clip(rationaleText || `人工新建工单：${titleText}`, 2000),
+    assignedProviderId: assigned.id,
+    assignedProviderName: assigned.name,
+    status: 'ready',
+    brief,
+    feedback: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  job.brief.handoffPrompt = buildHandoffPrompt(job);
+  jobs.push(job);
+  const trimmed = trimJobs(jobs);
+  checkCancelled();
+  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmed });
+  return { job, jobs: trimmed, deduplicated: false };
+}
+
+function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackNote, promoteToGuardrail = false, markPartAvoid = false, now = () => new Date() }) {
   if (typeof jobId !== 'string' || !jobId.trim()) throw new Error('维护工单 ID 无效');
   const jobEnvelope = readMemoryFile(userDataDir, accountId, 'jobs');
   const guardrailEnvelope = readMemoryFile(userDataDir, accountId, 'guardrails');
@@ -802,7 +1157,14 @@ function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackN
     if (nextStatus !== 'rejected') throw new Error('只有打回工单时才能沉淀维护红线');
     if (!note) throw new Error('打回并记红线需要填写原因');
   }
+  const origin = current.origin ?? 'patrol';
+  if (markPartAvoid) {
+    if (origin !== 'parts' || !current.partRef) throw new Error('只有配件接入工单才能同步标记配件淘汰');
+    if (nextStatus !== 'rejected') throw new Error('只有打回工单时才能同步标记配件淘汰');
+    if (!note) throw new Error('同步标记配件淘汰需要填写原因');
+  }
   const nowIso = nowIsoOf(now());
+  let partsCatalog = readMemoryFile(userDataDir, accountId, 'parts').items;
   // Persist the guardrail before the terminal job state so a failed write never loses the feedback silently.
   const nextGuardrails = {
     version: 1,
@@ -834,6 +1196,37 @@ function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackN
   if (guardrailsChanged) {
     writeMemoryFile(userDataDir, accountId, 'guardrails', nextGuardrails);
   }
+  if (markPartAvoid) {
+    partsCatalog = savePartCatalogItem(userDataDir, accountId, {
+      fullName: current.partRef.fullName,
+      url: current.partRef.url,
+      licenseName: current.partRef.licenseName,
+      stance: 'avoid',
+      note,
+    }, { now: () => new Date(nowIso) });
+  }
+  if (nextStatus === 'accepted' && origin === 'parts' && current.partRef) {
+    const existing = partsCatalog.find((item) => item.fullName.toLowerCase() === current.partRef.fullName.toLowerCase());
+    const input = existing
+      ? {
+          fullName: current.partRef.fullName,
+          stance: existing.stance,
+          adoptedInRepos: [current.repoKey],
+        }
+      : {
+          fullName: current.partRef.fullName,
+          url: current.partRef.url,
+          licenseName: current.partRef.licenseName,
+          description: '',
+          language: '',
+          safeLicense: false,
+          stance: 'preferred',
+          tags: [],
+          note: '',
+          adoptedInRepos: [current.repoKey],
+        };
+    partsCatalog = savePartCatalogItem(userDataDir, accountId, input, { now: () => new Date(nowIso) });
+  }
   const updatedJob = {
     ...current,
     status: nextStatus,
@@ -845,6 +1238,7 @@ function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackN
   return {
     jobs: nextJobs,
     guardrails: { global: nextGuardrails.global, byRepo: nextGuardrails.byRepo },
+    partsCatalog,
   };
 }
 
@@ -853,11 +1247,16 @@ module.exports = {
   AI_MAX_JOBS,
   AI_PROMPT_MAX_CHARS,
   CATEGORY_LABELS,
+  GATE_LABELS,
+  STANCE_LABELS,
+  GATE_LEVELS,
   buildAiSystemPrompt,
   buildAiUserPrompt,
   buildBaselineFingerprints,
   buildHandoffPrompt,
   categorizeFinding,
+  createPartIntegrationJob,
+  createManualWorkOrder,
   fingerprintFinding,
   generatePatrolJobs,
   isRuleActive,

@@ -448,8 +448,11 @@ export const App: React.FC = () => {
       return (
         <PartsHunterPane
           repos={repos}
+          repoMeta={repoMeta}
           hasActiveModel={hasActiveModel}
           onOpenUrl={(url) => window.workbenchAPI.openGitHubUrl(url)}
+          onOpenAccess={() => setLeftSection('models')}
+          onOpenPatrolJobs={() => setLeftSection('patrol')}
           onNotify={showToast}
         />
       );

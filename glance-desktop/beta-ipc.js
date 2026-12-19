@@ -10,6 +10,7 @@ const invokeChannels = new Set([
   'detect-local-clis',
   'get-patrol-workspace', 'save-patrol-policy', 'save-patrol-rule', 'save-repo-guardrail',
   'generate-patrol-jobs', 'update-maintenance-job',
+  'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order',
 ].map((name) => 'workbench:' + name));
 function isBetaInvokeAllowed(channel) { return invokeChannels.has(channel); }
 function betaSchedulePatch(patch) {

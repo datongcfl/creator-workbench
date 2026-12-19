@@ -1,6 +1,7 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { isRecord, readJson, writeJson, StorageReadError } = require('./guarded-json');
+const { isGitHubUrl } = require('./url-policy');
 
 const ACCOUNT_MEMORY_ROOT = 'workbench-memory-accounts';
 const MEMORY_VERSION = 1;
@@ -11,6 +12,11 @@ const PRIORITIES = Object.freeze(['P0', 'P1', 'P2']);
 const JOB_STATUSES = Object.freeze(['ready', 'dispatched', 'accepted', 'rejected', 'dismissed']);
 const MAX_JOBS = 100;
 const MAX_BASELINE_FINGERPRINTS = 500;
+const MAX_PARTS = 300;
+const PART_STANCES = Object.freeze(['preferred', 'watch', 'avoid']);
+const FULL_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const JOB_ORIGINS = Object.freeze(['patrol', 'parts', 'manual']);
+const GATE_LEVELS = Object.freeze(['light', 'standard', 'strict']);
 const isIso = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const isText = (value, max, min = 0) => typeof value === 'string' && value.length >= min && value.length <= max;
 const isStringArray = (value, maxItems, maxLen, minLen = 0) =>
@@ -124,12 +130,68 @@ function validBrief(value) {
     isText(value.handoffPrompt, 12000);
 }
 
+function isValidFullName(value) {
+  return isText(value, 160, 3) && FULL_NAME_RE.test(value);
+}
+
+function isValidPartUrl(value) {
+  if (!isText(value, 500, 1) || !isGitHubUrl(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com';
+  } catch {
+    return false;
+  }
+}
+
+function validPartRef(value) {
+  return value === null || (isRecord(value) &&
+    hasOnlyKeys(value, ['fullName', 'url', 'licenseName', 'stance']) &&
+    isValidFullName(value.fullName) &&
+    isValidPartUrl(value.url) &&
+    isText(value.licenseName, 120) &&
+    (value.stance === null || PART_STANCES.includes(value.stance)));
+}
+
+function validPartEntry(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, [
+      'fullName', 'url', 'description', 'language', 'licenseName', 'safeLicense',
+      'stance', 'tags', 'note', 'adoptedInRepos', 'createdAt', 'updatedAt',
+    ]) &&
+    isValidFullName(value.fullName) &&
+    isValidPartUrl(value.url) &&
+    isText(value.description, 500) &&
+    isText(value.language, 60) &&
+    isText(value.licenseName, 120) &&
+    typeof value.safeLicense === 'boolean' &&
+    PART_STANCES.includes(value.stance) &&
+    Array.isArray(value.tags) && value.tags.length <= 8 &&
+    value.tags.every((tag) => isText(tag, 32, 1)) &&
+    unique(value.tags.map((tag) => tag.toLowerCase())) &&
+    isText(value.note, 1000) &&
+    Array.isArray(value.adoptedInRepos) && value.adoptedInRepos.length <= 50 &&
+    value.adoptedInRepos.every((repoKey) => typeof repoKey === 'string' && REPO_KEY_RE.test(repoKey)) &&
+    unique(value.adoptedInRepos) &&
+    isIso(value.createdAt) && isIso(value.updatedAt);
+}
+
+function validPartsCatalog(value) {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ['version', 'items']) &&
+    value.version === MEMORY_VERSION &&
+    Array.isArray(value.items) && value.items.length <= MAX_PARTS &&
+    value.items.every(validPartEntry) &&
+    unique(value.items.map((item) => item.fullName.toLowerCase()));
+}
+
 function validJob(value) {
   return isRecord(value) &&
     hasOnlyKeys(value, [
       'id', 'fingerprint', 'repoKey', 'repoName', 'category', 'priority', 'delta',
       'title', 'rationale', 'assignedProviderId', 'assignedProviderName', 'status',
       'brief', 'feedback', 'createdAt', 'updatedAt',
+      'origin', 'gateLevel', 'partRef',
     ]) &&
     isText(value.id, 100, 1) &&
     isText(value.fingerprint, 256, 1) &&
@@ -146,7 +208,20 @@ function validJob(value) {
     validBrief(value.brief) &&
     (value.feedback === null || (isRecord(value.feedback) &&
       hasOnlyKeys(value.feedback, ['note', 'at']) && isText(value.feedback.note, 1000) && isIso(value.feedback.at))) &&
+    (!Object.hasOwn(value, 'origin') || JOB_ORIGINS.includes(value.origin)) &&
+    (!Object.hasOwn(value, 'gateLevel') || GATE_LEVELS.includes(value.gateLevel)) &&
+    (!Object.hasOwn(value, 'partRef') || validPartRef(value.partRef)) &&
     isIso(value.createdAt) && isIso(value.updatedAt);
+}
+
+function normalizeJobDefaults(job) {
+  if (!isRecord(job)) throw new Error('工单数据无效');
+  return {
+    ...job,
+    origin: job.origin ?? 'patrol',
+    gateLevel: job.gateLevel ?? 'standard',
+    partRef: job.partRef ?? null,
+  };
 }
 
 function validJobs(value) {
@@ -183,6 +258,11 @@ const FILES = Object.freeze({
     fallback: () => ({ version: MEMORY_VERSION, jobs: [] }),
     valid: validJobs,
   },
+  parts: {
+    file: 'parts-catalog.json',
+    fallback: () => ({ version: MEMORY_VERSION, items: [] }),
+    valid: validPartsCatalog,
+  },
 });
 
 function memoryFilePath(userDataDir, accountId, kind) {
@@ -212,6 +292,7 @@ function readAccountMemory(userDataDir, accountId) {
     rules: readMemoryFile(userDataDir, accountId, 'rules'),
     guardrails: readMemoryFile(userDataDir, accountId, 'guardrails'),
     jobs: readMemoryFile(userDataDir, accountId, 'jobs'),
+    parts: readMemoryFile(userDataDir, accountId, 'parts'),
   };
 }
 
@@ -404,6 +485,101 @@ function saveRepoGuardrail(userDataDir, accountId, repoKey, guardrailInput) {
   return { global: envelope.global, byRepo };
 }
 
+function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Date() } = {}) {
+  if (!isRecord(input)) throw new Error('配件库条目无效');
+  const envelope = readMemoryFile(userDataDir, accountId, 'parts');
+  if (Object.hasOwn(input, 'deleteFullName')) {
+    const fullName = typeof input.deleteFullName === 'string' ? input.deleteFullName.trim() : '';
+    if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
+    const lower = fullName.toLowerCase();
+    const nextItems = envelope.items.filter((item) => item.fullName.toLowerCase() !== lower);
+    if (nextItems.length !== envelope.items.length) {
+      writeMemoryFile(userDataDir, accountId, 'parts', { version: MEMORY_VERSION, items: nextItems });
+    }
+    return nextItems;
+  }
+
+  const fullName = typeof input.fullName === 'string' ? input.fullName.trim() : '';
+  if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
+  const existingIndex = envelope.items.findIndex((item) => item.fullName.toLowerCase() === fullName.toLowerCase());
+  const existing = existingIndex >= 0 ? envelope.items[existingIndex] : null;
+  const nowValue = typeof now === 'function' ? now() : now;
+  const nowDate = nowValue instanceof Date ? nowValue : new Date(nowValue);
+  if (!Number.isFinite(nowDate.getTime())) throw new Error('配件库时间戳无效');
+  const nowIso = nowDate.toISOString();
+
+  const url = Object.hasOwn(input, 'url') ? input.url : existing?.url;
+  if (!isValidPartUrl(url)) throw new Error('配件仓库链接必须为 https://github.com/...');
+  const readText = (key, max, fallback, label) => {
+    if (!Object.hasOwn(input, key)) return fallback;
+    if (!isText(input[key], max)) throw new Error(`${label}无效`);
+    return input[key];
+  };
+  const description = readText('description', 500, existing?.description ?? '', '配件描述');
+  const language = readText('language', 60, existing?.language ?? '', '配件语言');
+  const licenseName = readText('licenseName', 120, existing?.licenseName ?? '', '配件许可');
+  const safeLicense = Object.hasOwn(input, 'safeLicense') ? input.safeLicense : (existing?.safeLicense ?? false);
+  if (typeof safeLicense !== 'boolean') throw new Error('配件许可安全标记无效');
+  const stance = Object.hasOwn(input, 'stance') ? input.stance : (existing?.stance ?? 'watch');
+  if (!PART_STANCES.includes(stance)) throw new Error('配件定位无效，仅支持 preferred、watch、avoid');
+  const note = readText('note', 1000, existing?.note ?? '', '配件备注');
+
+  const rawTags = [
+    ...(existing?.tags ?? []),
+    ...(Object.hasOwn(input, 'tags') ? input.tags : []),
+  ];
+  if (!Array.isArray(rawTags)) throw new Error('配件标签无效');
+  const tags = [];
+  const tagSeen = new Set();
+  for (const raw of rawTags) {
+    if (typeof raw !== 'string') throw new Error('配件标签无效');
+    const tag = raw.trim();
+    if (!tag || tag.length > 32) throw new Error('配件标签需为 1~32 字');
+    const key = tag.toLowerCase();
+    if (!tagSeen.has(key)) {
+      tagSeen.add(key);
+      tags.push(tag);
+    }
+  }
+  if (tags.length > 8) throw new Error('配件标签最多 8 个');
+
+  const rawRepos = [
+    ...(existing?.adoptedInRepos ?? []),
+    ...(Object.hasOwn(input, 'adoptedInRepos') ? input.adoptedInRepos : []),
+  ];
+  if (!Array.isArray(rawRepos)) throw new Error('已采用仓库列表无效');
+  const adoptedInRepos = [];
+  for (const repoKey of rawRepos) {
+    if (typeof repoKey !== 'string' || !REPO_KEY_RE.test(repoKey)) throw new Error('已采用仓库 ID 无效');
+    if (!adoptedInRepos.includes(repoKey)) adoptedInRepos.push(repoKey);
+  }
+  if (adoptedInRepos.length > 50) throw new Error('已采用仓库最多 50 个');
+
+  const nextEntry = {
+    fullName: existing ? existing.fullName : fullName,
+    url,
+    description,
+    language,
+    licenseName,
+    safeLicense,
+    stance,
+    tags,
+    note,
+    adoptedInRepos,
+    createdAt: existing ? existing.createdAt : nowIso,
+    updatedAt: nowIso,
+  };
+  if (!validPartEntry(nextEntry)) throw new Error('配件库字段无效');
+  if (!existing && envelope.items.length >= MAX_PARTS) {
+    throw new Error('个人配件库已达 300 条上限，请先删除不需要的条目');
+  }
+  const nextItems = existing
+    ? envelope.items.map((item, index) => (index === existingIndex ? nextEntry : item))
+    : [...envelope.items, nextEntry];
+  writeMemoryFile(userDataDir, accountId, 'parts', { version: MEMORY_VERSION, items: nextItems });
+  return nextItems;
+}
+
 module.exports = {
   ACCOUNT_MEMORY_ROOT,
   MEMORY_VERSION,
@@ -414,6 +590,11 @@ module.exports = {
   JOB_STATUSES,
   MAX_JOBS,
   MAX_BASELINE_FINGERPRINTS,
+  MAX_PARTS,
+  PART_STANCES,
+  FULL_NAME_RE,
+  JOB_ORIGINS,
+  GATE_LEVELS,
   FILES,
   accountMemoryDir,
   memoryFilePath,
@@ -425,9 +606,12 @@ module.exports = {
   savePatrolPolicy,
   savePatrolRule,
   saveRepoGuardrail,
+  savePartCatalogItem,
   normalizeAccountId,
   isValidRepoKey,
   isValidGuardrailKey,
+  isValidFullName,
+  isValidPartUrl,
   validPolicy,
   validPolicies,
   validBaseline,
@@ -435,7 +619,11 @@ module.exports = {
   validRules,
   validGuardrailEntry,
   validGuardrails,
+  validPartRef,
+  validPartEntry,
+  validPartsCatalog,
   validJob,
   validJobs,
+  normalizeJobDefaults,
   StorageReadError,
 };

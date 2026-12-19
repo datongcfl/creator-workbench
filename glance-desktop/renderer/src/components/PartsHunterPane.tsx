@@ -5,16 +5,41 @@ import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { ExternalLink, Search, Star } from 'lucide-react';
-import type { PartCandidate, PartsHuntResult, RepoItem } from '../types';
+import { ExternalLink, Search, Sparkles, Star, Trash2 } from 'lucide-react';
+import type {
+  GateLevel,
+  PartCandidate,
+  PartCatalogEntry,
+  PartsHuntResult,
+  PartStance,
+  RepoItem,
+  RepoMetaMap,
+} from '../types';
 
 interface PartsHunterPaneProps {
   repos: RepoItem[];
+  repoMeta?: RepoMetaMap;
   hasActiveModel?: boolean;
   onOpenUrl: (url: string) => void;
+  onOpenAccess?: () => void;
+  onOpenPatrolJobs?: () => void;
   onNotify: (msg: string, type?: 'info' | 'error') => void;
+}
+
+type PartsView = 'find' | 'catalog';
+type CatalogFilter = 'all' | PartStance;
+
+interface JobFormState {
+  fullName: string;
+  url: string;
+  licenseName: string;
+  stance: PartStance | null;
+  repoKey: string;
+  gateLevel: GateLevel;
+  goal: string;
 }
 
 const QUICK_NEEDS = [
@@ -26,30 +51,119 @@ const QUICK_NEEDS = [
   'ESP32 界面',
 ];
 
+const STANCE_META: Record<PartStance, { label: string; variant: 'success' | 'info' | 'error' }> = {
+  preferred: { label: '御用首选', variant: 'success' },
+  watch: { label: '备选观察', variant: 'info' },
+  avoid: { label: '已标淘汰 · 避坑', variant: 'error' },
+};
+
+const CATALOG_FILTERS: { value: CatalogFilter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'preferred', label: '御用首选' },
+  { value: 'watch', label: '备选观察' },
+  { value: 'avoid', label: '踩坑淘汰' },
+];
+
+function friendlyError(err: unknown, fallback = '操作失败'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
+  const match = raw.match(/[A-Z][A-Z0-9_]+\|/);
+  return match ? raw.slice((match.index || 0) + match[0].length) : raw;
+}
+
+function catalogView(entry: PartCatalogEntry | null | undefined): PartCandidate['catalogEntry'] {
+  if (!entry) return null;
+  return {
+    fullName: entry.fullName,
+    stance: entry.stance,
+    note: entry.note,
+    tags: [...entry.tags],
+    adoptedInRepos: [...entry.adoptedInRepos],
+  };
+}
+
 export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   repos,
+  repoMeta = {},
+  hasActiveModel = false,
   onOpenUrl,
+  onOpenAccess,
+  onOpenPatrolJobs,
   onNotify,
 }) => {
-  const [targetRepoName, setTargetRepoName] = useState<string>('');
+  const [view, setView] = useState<PartsView>('find');
+  const [targetRepoKey, setTargetRepoKey] = useState('');
   const [query, setQuery] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [loadingMode, setLoadingMode] = useState<'rule' | 'ai' | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const requestSeq = useRef(0);
   const [result, setResult] = useState<PartsHuntResult | null>(null);
 
-  useEffect(() => () => { requestSeq.current++; }, []);
-  const [starringName, setStarringName] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<PartCatalogEntry[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>('all');
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogBusyName, setCatalogBusyName] = useState<string | null>(null);
+  const [editingFullName, setEditingFullName] = useState<string | null>(null);
+  const [editStance, setEditStance] = useState<PartStance>('watch');
+  const [editNote, setEditNote] = useState('');
 
-  const handleHunt = async (customQuery?: string) => {
+  const [jobForm, setJobForm] = useState<JobFormState | null>(null);
+  const [jobBusy, setJobBusy] = useState(false);
+  const [jobCreated, setJobCreated] = useState(false);
+
+  const mountedRef = useRef(true);
+  const requestSeq = useRef(0);
+  const catalogRequest = useRef(0);
+  const loading = loadingMode !== null;
+
+  const activeRepos = repos.filter((repo) => repoMeta[`repo:${repo.id}`]?.status !== 'archived');
+
+  const refreshCatalog = async () => {
+    if (typeof window.workbenchAPI.getPartsCatalog !== 'function') return;
+    const requestId = ++catalogRequest.current;
+    setCatalogLoading(true);
+    setCatalogError(null);
+    try {
+      const items = await window.workbenchAPI.getPartsCatalog();
+      if (!mountedRef.current || requestId !== catalogRequest.current) return;
+      setCatalog(Array.isArray(items) ? items : []);
+    } catch (err) {
+      if (!mountedRef.current || requestId !== catalogRequest.current) return;
+      const message = friendlyError(err, '个人配件库读取失败');
+      setCatalogError(message);
+      onNotify(message, 'error');
+    } finally {
+      if (mountedRef.current && requestId === catalogRequest.current) setCatalogLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshCatalog();
+    return () => {
+      mountedRef.current = false;
+      requestSeq.current++;
+      catalogRequest.current++;
+    };
+    // Run once on mount; all reloads are explicit user actions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleHunt = async (customQuery?: string, useAi = false) => {
     const q = (customQuery ?? query).trim();
     if (!q) return;
+    if (useAi && !hasActiveModel) {
+      onNotify('请先在「接入」页配置云端模型或本机 CLI，再使用 AI 选型推荐', 'info');
+      if (onOpenAccess) onOpenAccess();
+      return;
+    }
     if (customQuery !== undefined) setQuery(customQuery);
     const requestId = ++requestSeq.current;
-    setLoading(true);
+    setLoadingMode(useAi ? 'ai' : 'rule');
     setSearchError(null);
+    setJobCreated(false);
     try {
-      const targetRepo = repos.find((r) => r.name === targetRepoName);
+      const targetRepo = repos.find((r) => `repo:${r.id}` === targetRepoKey);
       const res = await window.workbenchAPI.huntParts({
         query: q,
         repoContext: targetRepo
@@ -59,44 +173,227 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               description: targetRepo.description,
             }
           : null,
+        useAi,
+        repoKey: targetRepo ? `repo:${targetRepo.id}` : null,
       });
-      if (requestId === requestSeq.current) setResult(res);
+      if (!mountedRef.current || requestId !== requestSeq.current) return;
+      setResult(res);
     } catch (err) {
-      if (requestId === requestSeq.current) {
-        const message = err instanceof Error ? err.message : '搜索开源配件失败';
-        setSearchError(message);
-        onNotify(message, 'error');
-      }
+      if (!mountedRef.current || requestId !== requestSeq.current) return;
+      const message = friendlyError(err, '搜索开源配件失败');
+      setSearchError(message);
+      onNotify(message, 'error');
     } finally {
-      if (requestId === requestSeq.current) setLoading(false);
+      if (mountedRef.current && requestId === requestSeq.current) setLoadingMode(null);
     }
   };
 
-  const handleToggleStar = async (item: PartCandidate) => {
-    setStarringName(item.fullName);
-    const nextStar = !item.alreadyStarred;
-    try {
-      const res = await window.workbenchAPI.toggleStarPart(item.fullName, nextStar);
-      setResult((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((p) =>
-                p.fullName === item.fullName ? { ...p, alreadyStarred: nextStar } : p,
-              ),
-            }
-          : prev,
-      );
-      if (res?.auditWarning) {
-        onNotify(res.auditWarning, 'error');
-      } else {
-        onNotify(nextStar ? `已收藏 ${item.fullName}` : `已取消收藏 ${item.fullName}`);
-      }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '收藏操作失败', 'error');
-    } finally {
-      setStarringName(null);
+  const saveStanceForItem = async (item: PartCandidate, stance: PartStance) => {
+    if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
+      onNotify('当前会话不支持保存个人配件库', 'error');
+      return;
     }
+    setCatalogBusyName(item.fullName);
+    try {
+      const items = await window.workbenchAPI.savePartCatalogItem({
+        fullName: item.fullName,
+        url: item.url,
+        description: item.description,
+        language: item.language,
+        licenseName: item.licenseName,
+        safeLicense: item.safeLicense,
+        stance,
+      });
+      if (!mountedRef.current) return;
+      const nextCatalog = Array.isArray(items) ? items : [];
+      setCatalog(nextCatalog);
+      const nextEntry = nextCatalog.find((entry) => entry.fullName.toLowerCase() === item.fullName.toLowerCase()) || null;
+      setResult((prev) => prev
+        ? {
+            ...prev,
+            items: prev.items.map((part) =>
+              part.fullName.toLowerCase() === item.fullName.toLowerCase()
+                ? { ...part, catalogEntry: catalogView(nextEntry) }
+                : part,
+            ),
+          }
+        : prev);
+      onNotify(`已将 ${item.fullName} 记为${STANCE_META[stance].label}`);
+    } catch (err) {
+      if (mountedRef.current) onNotify(friendlyError(err, '保存个人配件库失败'), 'error');
+    } finally {
+      if (mountedRef.current) setCatalogBusyName(null);
+    }
+  };
+
+  const openJobFormFor = (part: { fullName: string; url: string; licenseName: string; stance: PartStance | null }) => {
+    const preferredKey = activeRepos.some((repo) => `repo:${repo.id}` === targetRepoKey)
+      ? targetRepoKey
+      : (activeRepos[0] ? `repo:${activeRepos[0].id}` : '');
+    setJobForm({
+      fullName: part.fullName,
+      url: part.url,
+      licenseName: part.licenseName,
+      stance: part.stance,
+      repoKey: preferredKey,
+      gateLevel: 'standard',
+      goal: '',
+    });
+  };
+
+  const submitPartJob = async () => {
+    if (!jobForm) return;
+    if (!jobForm.repoKey) {
+      onNotify('请先选择接入工单的目标仓库', 'error');
+      return;
+    }
+    if (typeof window.workbenchAPI.createPartJob !== 'function') {
+      onNotify('当前会话不支持创建配件接入工单', 'error');
+      return;
+    }
+    setJobBusy(true);
+    try {
+      const res = await window.workbenchAPI.createPartJob({
+        repoKey: jobForm.repoKey,
+        part: {
+          fullName: jobForm.fullName,
+          url: jobForm.url,
+          licenseName: jobForm.licenseName,
+          stance: jobForm.stance,
+        },
+        goal: jobForm.goal.trim(),
+        gateLevel: jobForm.gateLevel,
+      });
+      if (!mountedRef.current) return;
+      setJobForm(null);
+      setJobCreated(true);
+      onNotify(res?.deduplicated
+        ? '已有相同配件的活跃接入工单，已刷新该工单'
+        : '已生成配件接入工单，可在「巡检」查看');
+    } catch (err) {
+      if (mountedRef.current) onNotify(friendlyError(err, '生成配件接入工单失败'), 'error');
+    } finally {
+      if (mountedRef.current) setJobBusy(false);
+    }
+  };
+
+  const saveCatalogEdit = async (entry: PartCatalogEntry) => {
+    if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
+      onNotify('当前会话不支持保存个人配件库', 'error');
+      return;
+    }
+    setCatalogBusyName(entry.fullName);
+    try {
+      const items = await window.workbenchAPI.savePartCatalogItem({
+        fullName: entry.fullName,
+        url: entry.url,
+        description: entry.description,
+        language: entry.language,
+        licenseName: entry.licenseName,
+        safeLicense: entry.safeLicense,
+        stance: editStance,
+        note: editNote,
+      });
+      if (!mountedRef.current) return;
+      setCatalog(Array.isArray(items) ? items : []);
+      setEditingFullName(null);
+      onNotify(`已更新 ${entry.fullName} 的配件库记录`);
+    } catch (err) {
+      if (mountedRef.current) onNotify(friendlyError(err, '保存个人配件库失败'), 'error');
+    } finally {
+      if (mountedRef.current) setCatalogBusyName(null);
+    }
+  };
+
+  const deleteCatalogItem = async (entry: PartCatalogEntry) => {
+    if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
+      onNotify('当前会话不支持保存个人配件库', 'error');
+      return;
+    }
+    setCatalogBusyName(entry.fullName);
+    try {
+      const items = await window.workbenchAPI.savePartCatalogItem({ deleteFullName: entry.fullName });
+      if (!mountedRef.current) return;
+      setCatalog(Array.isArray(items) ? items : []);
+      if (editingFullName === entry.fullName) setEditingFullName(null);
+      if (jobForm?.fullName === entry.fullName) setJobForm(null);
+      onNotify(`已从个人配件库删除 ${entry.fullName}`);
+    } catch (err) {
+      if (mountedRef.current) onNotify(friendlyError(err, '删除配件库条目失败'), 'error');
+    } finally {
+      if (mountedRef.current) setCatalogBusyName(null);
+    }
+  };
+
+  const repoNameByKey = (repoKey: string) => {
+    const id = repoKey.startsWith('repo:') ? repoKey.slice(5) : '';
+    const repo = repos.find((item) => String(item.id) === id);
+    return repo ? repo.name : repoKey;
+  };
+
+  const targetRepo = repos.find((r) => `repo:${r.id}` === targetRepoKey);
+  const targetMeta = targetRepoKey ? repoMeta[targetRepoKey] : undefined;
+  const filteredCatalog = catalog
+    .filter((entry) => catalogFilter === 'all' || entry.stance === catalogFilter)
+    .filter((entry) => {
+      const keyword = catalogSearch.trim().toLowerCase();
+      if (!keyword) return true;
+      return `${entry.fullName} ${entry.description} ${entry.language} ${entry.note} ${entry.tags.join(' ')}`
+        .toLowerCase()
+        .includes(keyword);
+    });
+
+  const renderJobForm = () => {
+    if (!jobForm) return null;
+    return (
+      <div className="wb-panel-section" style={{ gap: 6, marginTop: 8 }}>
+        <div className="wb-panel-label">生成配件接入工单 · {jobForm.fullName}</div>
+        {activeRepos.length === 0 ? (
+          <div className="wb-meta">暂无可选的非归档仓库，请先在仓库列表中添加或取消归档。</div>
+        ) : (
+          <select
+            className="wb-select"
+            aria-label="接入工单目标仓库"
+            value={jobForm.repoKey}
+            onChange={(e) => setJobForm({ ...jobForm, repoKey: e.target.value })}
+          >
+            <option value="">选择目标仓库</option>
+            {activeRepos.map((repo) => (
+              <option key={repo.id} value={`repo:${repo.id}`}>
+                {repo.name}
+              </option>
+            ))}
+          </select>
+        )}
+        <select
+          className="wb-select"
+          aria-label="接入工单把关等级"
+          value={jobForm.gateLevel}
+          onChange={(e) => setJobForm({ ...jobForm, gateLevel: e.target.value as GateLevel })}
+        >
+          <option value="light">原型探索（light）</option>
+          <option value="standard">常规把关（standard）</option>
+          <option value="strict">严格把关（strict）</option>
+        </select>
+        <TextInput
+          label="接入目标"
+          value={jobForm.goal}
+          onChange={(value) => setJobForm({ ...jobForm, goal: value })}
+          placeholder="一句话说明要接入什么能力，如：接入暗色 Markdown 预览"
+          size="sm"
+        />
+        <div className="wb-card-actions">
+          <Button label="取消" variant="ghost" size="sm" onClick={() => setJobForm(null)} />
+          <Button
+            label="确认生成接入工单"
+            variant="primary"
+            size="sm"
+            isLoading={jobBusy}
+            onClick={() => { void submitPartJob(); }}
+          />
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -105,133 +402,398 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         <div>
           <Heading level={5} className="wb-section-heading">开源配件猎手</Heading>
           <span className="wb-meta">
-            规则检索公开仓库；检索词发给 GitHub，不发给 AI 模型（AI 选型增强将在后续里程碑开放）
+            默认规则检索公开仓库，不把搜索词发给 AI 模型；只有显式点击「AI 选型推荐」才会结合本地依赖与个人配件库评估适配度。
           </span>
         </div>
       </div>
 
-      <select
-        className="wb-select"
-        aria-label="选择需要找配件的目标仓库"
-        value={targetRepoName}
-        onChange={(e) => setTargetRepoName(e.target.value)}
+      <SegmentedControl
+        value={view}
+        onChange={(value) => setView(value as PartsView)}
+        label="配件视图切换"
+        size="sm"
+        layout="fill"
       >
-        <option value="">不限仓库（自由搜 GitHub 开源配件）</option>
-        {repos.map((r) => (
-          <option key={r.id} value={r.name}>
-            给 {r.name} 找配件（{r.language}）
-          </option>
-        ))}
-      </select>
+        <SegmentedControlItem value="find" label="找配件 " />
+        <SegmentedControlItem value="catalog" label="我的配件库" />
+      </SegmentedControl>
 
-      <div className="wb-parts-search">
-        <TextInput
-          label="搜索开源配件"
-          isLabelHidden
-          value={query}
-          onChange={setQuery}
-          onEnter={() => handleHunt()}
-          placeholder="输入需求，如：暗色 Markdown 编辑器"
-          startIcon={<Search size={15} />}
-          hasClear
-          size="sm"
+      {jobCreated && (
+        <Banner
+          status="info"
+          title="已生成配件接入工单"
+          description="工单已写入统一队列，可在「巡检 → 维护工单」中查看、复制交接单或标记完成。"
+          collapsible={false}
         />
-        <Button
-          label="找配件"
-          variant="primary"
-          size="sm"
-          isLoading={loading}
-          onClick={() => handleHunt()}
-        />
-      </div>
+      )}
+      {jobCreated && onOpenPatrolJobs && (
+        <div className="wb-card-actions">
+          <Button label="去巡检查看" variant="secondary" size="sm" onClick={onOpenPatrolJobs} />
+        </div>
+      )}
 
-      <div className="wb-chip-row">
-        {QUICK_NEEDS.map((tag) => (
-          <button
-            key={tag}
-            type="button"
-            className="wb-sort-chip is-active"
-            onClick={() => handleHunt(tag)}
+      {view === 'find' && (
+        <>
+          <select
+            className="wb-select"
+            aria-label="选择需要找配件的目标仓库"
+            value={targetRepoKey}
+            onChange={(e) => setTargetRepoKey(e.target.value)}
           >
-            {tag}
-          </button>
-        ))}
-      </div>
-
-      {loading ? (
-        <div className="wb-scroll-list">
-          <Skeleton height={96} radius={3} />
-          <Skeleton height={96} radius={3} />
-          <Skeleton height={96} radius={3} />
-        </div>
-      ) : searchError ? (
-        <EmptyState title="配件搜索未完成" description={searchError} isCompact />
-      ) : !result ? (
-        <EmptyState
-          title="搜索现成的开源配件"
-          description="输入关键词，或点上方的常用需求。按 GitHub 返回结果展示近期活跃度和许可信息。"
-          isCompact
-        />
-      ) : result.items.length === 0 ? (
-        <EmptyState
-          title="没找到匹配的开源配件"
-          description={`关键词「${result.effectiveQuery}」没有返回结果，换个说法试试。`}
-          isCompact
-        />
-      ) : (
-        <div className="wb-scroll-list">
-          <div className="wb-meta wb-source-status">
-            检索词：{result.effectiveQuery} · 已返回 {result.items.length} 个候选
-          </div>
-          {result.truncated && <Banner status="warning" title="结果未完整核验" description={result.truncationWarning || '仅展示已返回的候选与收藏状态。'} />}
-          {result.items.map((item) => (
-            <div key={item.fullName} className="wb-part-card">
-              <Card padding={3} variant="default">
-                <div className="wb-repo-card-inner">
-                  <div className="wb-repo-head">
-                    <span className="wb-repo-title" title={item.fullName}>
-                      {item.fullName}
-                    </span>
-                    <div className="wb-repo-badges">
-                      <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
-                      {item.safeLicense && <Badge label="许可初筛" variant="success" />}
-                    </div>
-                  </div>
-                  {item.starState === 'unknown' || item.alreadyStarred == null ? (
-                    <div className="wb-meta wb-source-status">收藏状态未完整核验</div>
-                  ) : null}
-                  <div className="wb-repo-desc">{item.description}</div>
-                  <div className="wb-repo-memo">
-                    适配度（难度 {item.difficulty}）：{item.fitReason}
-                  </div>
-                  <div className="wb-repo-foot">
-                    <span className="wb-meta">
-                      {item.language} · {item.updatedText}更新
-                    </span>
-                    <div className="wb-card-actions">
-                      <Button
-                        label="看源码"
-                        variant="ghost"
-                        size="sm"
-                        icon={<ExternalLink size={13} />}
-                        onClick={() => onOpenUrl(item.url)}
-                      />
-                      <Button
-                        label="只读 Beta：收藏未启用"
-                        isDisabled={true}
-                        variant={item.alreadyStarred ? 'secondary' : 'primary'}
-                        size="sm"
-                        icon={<Star size={13} />}
-                        isLoading={starringName === item.fullName}
-                        onClick={() => handleToggleStar(item)}
-                      />
-                    </div>
-                  </div>
-                </div>
-              </Card>
+            <option value="">不限仓库（自由搜 GitHub 开源配件）</option>
+            {repos.map((r) => (
+              <option key={r.id} value={`repo:${r.id}`}>
+                给 {r.name} 找配件（{r.language}）
+              </option>
+            ))}
+          </select>
+          {targetRepo && (
+            <div className="wb-meta">
+              本地上下文：{targetMeta?.localPath
+                ? `已绑定 ${targetMeta.localPath}，仅只读扫描依赖清单，不修改任何文件`
+                : '未绑定本地目录，仅使用仓库语言与描述辅助筛选'}
             </div>
-          ))}
-        </div>
+          )}
+
+          <div className="wb-parts-search">
+            <TextInput
+              label="搜索开源配件"
+              isLabelHidden
+              value={query}
+              onChange={setQuery}
+              onEnter={() => handleHunt(undefined, false)}
+              placeholder="输入需求，如：暗色 Markdown 编辑器"
+              startIcon={<Search size={15} />}
+              hasClear
+              size="sm"
+            />
+            <Button
+              label="找配件"
+              variant="primary"
+              size="sm"
+              isLoading={loadingMode === 'rule'}
+              onClick={() => handleHunt(undefined, false)}
+            />
+            <Button
+              label="AI 选型推荐"
+              variant="secondary"
+              size="sm"
+              icon={<Sparkles size={13} />}
+              isLoading={loadingMode === 'ai'}
+              onClick={() => handleHunt(undefined, true)}
+            />
+          </div>
+
+          <div className="wb-chip-row">
+            {QUICK_NEEDS.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                className="wb-sort-chip is-active"
+                onClick={() => handleHunt(tag, false)}
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+
+          {loading ? (
+            <div className="wb-scroll-list">
+              <Skeleton height={96} radius={3} />
+              <Skeleton height={96} radius={3} />
+              <Skeleton height={96} radius={3} />
+            </div>
+          ) : searchError ? (
+            <EmptyState title="配件搜索未完成" description={searchError} isCompact />
+          ) : !result ? (
+            <EmptyState
+              title="搜索现成的开源配件"
+              description="输入关键词，或点上方的常用需求。按 GitHub 返回结果展示近期活跃度、许可信息与个人配件库标注。"
+              isCompact
+            />
+          ) : result.items.length === 0 ? (
+            <EmptyState
+              title="没找到匹配的开源配件"
+              description={`关键词「${result.effectiveQuery}」没有返回结果，换个说法试试。`}
+              isCompact
+            />
+          ) : (
+            <div className="wb-scroll-list">
+              <div className="wb-meta wb-source-status">
+                检索词：{result.effectiveQuery} · 已返回 {result.items.length} 个候选
+                {result.mode === 'ai' ? ` · AI 选型推荐${result.providerName ? `（${result.providerName}）` : ''}` : ' · 规则检索'}
+              </div>
+              {result.truncated && (
+                <Banner
+                  status="warning"
+                  title="结果未完整核验"
+                  description={result.truncationWarning || '仅展示已返回的候选与收藏状态。'}
+                />
+              )}
+              {result.aiError && (
+                <Banner
+                  status="warning"
+                  title="AI 选型已回退规则检索"
+                  description={result.aiError}
+                  collapsible={false}
+                />
+              )}
+              {result.localContextSummary && (
+                <div className="wb-meta">本地只读上下文：{result.localContextSummary}</div>
+              )}
+              {result.items.map((item) => {
+                const stance = item.catalogEntry?.stance;
+                const stanceMeta = stance ? STANCE_META[stance] : null;
+                return (
+                  <div key={item.fullName} className="wb-part-card">
+                    <Card padding={3} variant="default">
+                      <div className="wb-repo-card-inner">
+                        <div className="wb-repo-head">
+                          <span className="wb-repo-title" title={item.fullName}>
+                            {item.fullName}
+                          </span>
+                          <div className="wb-repo-badges">
+                            <Badge label={item.starsText} icon={<Star size={11} />} variant="warning" />
+                            {item.safeLicense && <Badge label="许可初筛" variant="success" />}
+                            {item.alreadyInDeps && <Badge label="已在依赖中" variant="info" />}
+                            {stanceMeta && <Badge label={stanceMeta.label} variant={stanceMeta.variant} />}
+                            {typeof item.fitScore === 'number' && (
+                              <Badge label={`匹配 ${item.fitScore}`} variant="info" />
+                            )}
+                          </div>
+                        </div>
+                        {item.starState === 'unknown' || item.alreadyStarred == null ? (
+                          <div className="wb-meta wb-source-status">收藏状态未完整核验</div>
+                        ) : null}
+                        <div className="wb-repo-desc">{item.description}</div>
+                        {item.catalogEntry?.note && (
+                          <div className="wb-meta">我的配件库备注：{item.catalogEntry.note}</div>
+                        )}
+                        <div className="wb-repo-memo">
+                          适配度（难度 {item.difficulty}）：{item.fitReason}
+                        </div>
+                        {typeof item.fitScore === 'number' && (
+                          <div className="wb-meta">AI 适配评分：{item.fitScore} / 100</div>
+                        )}
+                        {item.caution && (
+                          <Banner status="warning" title="避坑提示" description={item.caution} />
+                        )}
+                        <div className="wb-repo-foot">
+                          <span className="wb-meta">
+                            {item.language || '语言未标注'} · {item.updatedText || '更新时间未知'}更新
+                            {item.licenseName ? ` · ${item.licenseName}` : ''}
+                          </span>
+                          <div className="wb-card-actions">
+                            <Button
+                              label="看源码"
+                              variant="ghost"
+                              size="sm"
+                              icon={<ExternalLink size={13} />}
+                              onClick={() => onOpenUrl(item.url)}
+                            />
+                            <Button
+                              label="记为御用"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled={catalogBusyName === item.fullName}
+                              onClick={() => { void saveStanceForItem(item, 'preferred'); }}
+                            />
+                            <Button
+                              label="标为避坑"
+                              variant="ghost"
+                              size="sm"
+                              isDisabled={catalogBusyName === item.fullName}
+                              onClick={() => { void saveStanceForItem(item, 'avoid'); }}
+                            />
+                            <Button
+                              label="生成接入工单"
+                              variant="primary"
+                              size="sm"
+                              onClick={() => openJobFormFor({
+                                fullName: item.fullName,
+                                url: item.url,
+                                licenseName: item.licenseName,
+                                stance: stance || null,
+                              })}
+                            />
+                            <Button
+                              label="只读 Beta：收藏未启用"
+                              isDisabled={true}
+                              variant="ghost"
+                              size="sm"
+                              icon={<Star size={13} />}
+                            />
+                          </div>
+                        </div>
+                        {jobForm?.fullName === item.fullName && renderJobForm()}
+                      </div>
+                    </Card>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {view === 'catalog' && (
+        <>
+          <div className="wb-chip-row">
+            {CATALOG_FILTERS.map((filter) => (
+              <button
+                key={filter.value}
+                type="button"
+                className={`wb-sort-chip${catalogFilter === filter.value ? ' is-active' : ''}`}
+                aria-pressed={catalogFilter === filter.value}
+                onClick={() => setCatalogFilter(filter.value)}
+              >
+                {filter.label}
+              </button>
+            ))}
+            <Button
+              label="刷新配件库"
+              variant="ghost"
+              size="sm"
+              isLoading={catalogLoading}
+              onClick={() => { void refreshCatalog(); }}
+            />
+          </div>
+          <TextInput
+            label="搜索我的配件库"
+            isLabelHidden
+            value={catalogSearch}
+            onChange={setCatalogSearch}
+            placeholder="按仓库名、描述、标签或备注过滤..."
+            startIcon={<Search size={15} />}
+            hasClear
+            size="sm"
+          />
+          {catalogError && (
+            <Banner status="error" title="个人配件库读取失败" description={catalogError} />
+          )}
+          {catalogLoading && catalog.length === 0 ? (
+            <div className="wb-scroll-list">
+              <Skeleton height={96} radius={3} />
+              <Skeleton height={96} radius={3} />
+            </div>
+          ) : filteredCatalog.length === 0 ? (
+            <EmptyState
+              title={catalog.length === 0 ? '个人配件库还是空的' : '没有符合筛选条件的配件'}
+              description={catalog.length === 0
+                ? '在「找配件」中把合适的开源仓库记为御用首选或备选观察，它们会自动沉淀到这里。'
+                : '试试切换定位筛选，或清空搜索关键词。'}
+              isCompact
+            />
+          ) : (
+            <div className="wb-scroll-list">
+              {filteredCatalog.map((entry) => {
+                const stanceMeta = STANCE_META[entry.stance];
+                const adoptedNames = entry.adoptedInRepos.map(repoNameByKey).join('、');
+                return (
+                  <div key={entry.fullName} className="wb-part-card">
+                    <Card padding={3} variant="default">
+                      <div className="wb-repo-card-inner">
+                        <div className="wb-repo-head">
+                          <span className="wb-repo-title" title={entry.fullName}>{entry.fullName}</span>
+                          <div className="wb-repo-badges">
+                            <Badge label={stanceMeta.label} variant={stanceMeta.variant} />
+                          </div>
+                        </div>
+                        <div className="wb-repo-desc">{entry.description || '（暂无描述）'}</div>
+                        <div className="wb-meta">
+                          {entry.language || '语言未标注'} · {entry.licenseName || '许可未核验'}
+                          {entry.safeLicense ? ' · 许可初筛' : ''}
+                        </div>
+                        <div className="wb-repo-memo">我的备注：{entry.note || '（暂无备注）'}</div>
+                        <div className="wb-meta">
+                          已采用仓库：{adoptedNames || '尚未记录'}
+                        </div>
+                        {editingFullName === entry.fullName ? (
+                          <div className="wb-panel-section" style={{ gap: 6, marginTop: 6 }}>
+                            <select
+                              className="wb-select"
+                              aria-label="配件库定位"
+                              value={editStance}
+                              onChange={(e) => setEditStance(e.target.value as PartStance)}
+                            >
+                              <option value="preferred">御用首选</option>
+                              <option value="watch">备选观察</option>
+                              <option value="avoid">踩坑淘汰</option>
+                            </select>
+                            <TextInput
+                              label="配件备注"
+                              value={editNote}
+                              onChange={setEditNote}
+                              placeholder="记录适用场景、坑点或接入注意事项..."
+                              size="sm"
+                            />
+                            <div className="wb-card-actions">
+                              <Button label="取消编辑" variant="ghost" size="sm" onClick={() => setEditingFullName(null)} />
+                              <Button
+                                label="保存配件"
+                                variant="primary"
+                                size="sm"
+                                isLoading={catalogBusyName === entry.fullName}
+                                onClick={() => { void saveCatalogEdit(entry); }}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="wb-repo-foot">
+                            <span className="wb-meta">
+                              {entry.tags.length ? `标签：${entry.tags.join('、')}` : '暂无标签'}
+                            </span>
+                            <div className="wb-card-actions">
+                              <Button
+                                label="打开源码"
+                                variant="ghost"
+                                size="sm"
+                                icon={<ExternalLink size={13} />}
+                                onClick={() => onOpenUrl(entry.url)}
+                              />
+                              <Button
+                                label="编辑"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  setEditingFullName(entry.fullName);
+                                  setEditStance(entry.stance);
+                                  setEditNote(entry.note);
+                                }}
+                              />
+                              <Button
+                                label="删除"
+                                variant="ghost"
+                                size="sm"
+                                icon={<Trash2 size={12} />}
+                                isDisabled={catalogBusyName === entry.fullName}
+                                onClick={() => { void deleteCatalogItem(entry); }}
+                              />
+                              {entry.stance !== 'avoid' && (
+                                <Button
+                                  label="生成接入工单"
+                                  variant="primary"
+                                  size="sm"
+                                  onClick={() => openJobFormFor({
+                                    fullName: entry.fullName,
+                                    url: entry.url,
+                                    licenseName: entry.licenseName,
+                                    stance: entry.stance,
+                                  })}
+                                />
+                              )}
+                            </div>
+                          </div>
+                        )}
+                        {jobForm?.fullName === entry.fullName && renderJobForm()}
+                      </div>
+                    </Card>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
     </div>
   );

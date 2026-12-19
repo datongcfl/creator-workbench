@@ -13,6 +13,17 @@ export const secondaryRepo = 'alpha-second-repo';
 export const alphaRepo = 'alpha-only-repo';
 export const betaRepo = 'beta-only-repo';
 export const starOnlyRepo = 'synthetic/star-only-repo';
+export const syntheticPart = {
+  fullName: 'synthetic-oss/dark-markdown-kit',
+  description: 'Synthetic dark markdown editor kit for smoke coverage',
+  language: 'TypeScript',
+  stargazersCount: 321,
+  updatedAt: '2026-12-01T00:00:00Z',
+  license: { key: 'mit', name: 'MIT License' },
+  url: 'https://github.com/synthetic-oss/dark-markdown-kit',
+  visibility: 'PUBLIC',
+  isPrivate: false,
+};
 export const smokeMetaKey = 'repo:3017';
 export const scopedMetaDir = dir => join(dir, 'repo-meta-accounts');
 export const scopedMetaFile = dir => join(scopedMetaDir(dir), '101.json');
@@ -63,7 +74,9 @@ export function createFakeGh(dir) {
       }
       if (endpoint?.startsWith('search/issues?')) return JSON.stringify({ items: [], total_count: 0 });
     }
-    if (subcommand === 'search' && endpoint === 'repos') return '[]';
+    if (subcommand === 'search' && endpoint === 'repos') {
+      return state === 'populated' ? JSON.stringify([syntheticPart]) : '[]';
+    }
     throw new Error('Command not provided by synthetic fixture');
   };
 }

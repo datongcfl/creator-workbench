@@ -12,9 +12,12 @@ const { canonicalId, pickFolderForAccount } = require('./account-session');
 const { readAccountRepoMeta, saveAccountRepoMeta, commitLegacyRepoMeta } = require('./account-repo-meta');
 const {
   readAccountMemory, publicWorkspaceSnapshot, savePatrolPolicy, savePatrolRule, saveRepoGuardrail,
-  isValidRepoKey, StorageReadError,
+  readMemoryFile, savePartCatalogItem, isValidRepoKey, GATE_LEVELS, StorageReadError,
 } = require('./account-memory');
-const { generatePatrolJobs, updateMaintenanceJob } = require('./patrol-planner');
+const {
+  generatePatrolJobs, updateMaintenanceJob, createPartIntegrationJob, createManualWorkOrder,
+} = require('./patrol-planner');
+const { huntPartsWithMemory } = require('./parts-advisor');
 const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
 const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
@@ -249,6 +252,7 @@ function stopForAccountChange() {
 function stoppedReply() {
   return { ok: false, status: 409, json: { code: 'GH_ACCOUNT_CHANGED' } };
 }
+const isPlainObject = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 function toSerializableIpcError(error, fallbackCode = 'MEMORY_OPERATION_FAILED') {
   const raw = String(error?.message || '本地操作失败');
   if (/^[A-Z][A-Z0-9_]*\|/.test(raw)) {
@@ -550,6 +554,15 @@ function createWindow() {
 
 function registerIpc() {
   const trusted = (event) => isTrustedRenderer(event, mainWindow, RENDERER_INDEX);
+  const requireAccountRepo = async (repoKey) => {
+    if (!isValidRepoKey(repoKey)) throw new Error('目标仓库 ID 无效');
+    const reposPayload = validateBridgePayload('repos', await bridgeJson('/api/repos?scope=all'));
+    if (accountStopped || quitting) throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
+    const repo = reposPayload.items.find((item) => `repo:${item.id}` === repoKey);
+    if (!repo) throw new Error('目标仓库不属于当前账号');
+    return repo;
+  };
+  const accountChangedError = () => new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
   const on = (channel, callback) => ipcMain.on(channel, (event, ...args) => {
     if (trusted(event)) callback(event, ...args);
   });
@@ -924,14 +937,205 @@ function registerIpc() {
   );
 
   handle('workbench:hunt-parts', async (_ev, params) => {
-    if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
     try {
-      const result = await agentEngine.huntParts(params?.query || '', params?.repoContext || null);
-      if (accountStopped) throw new Error(firstRunNotice('GH_ACCOUNT_CHANGED').title);
+      if (accountStopped || quitting) throw accountChangedError();
+      if (!isPlainObject(params)) throw new Error('配件搜索参数无效');
+      const allowed = new Set(['query', 'repoContext', 'useAi', 'repoKey']);
+      if (Object.keys(params).some((key) => !allowed.has(key))) throw new Error('配件搜索参数无效');
+      if (typeof params.query !== 'string' || !params.query.trim()) throw new Error('请输入要找的配件关键词');
+      if (params.query.trim().length > 120) throw new Error('搜索关键词不能超过 120 字');
+      if (Object.hasOwn(params, 'useAi') && typeof params.useAi !== 'boolean') throw new Error('配件搜索参数无效');
+      const useAi = params.useAi === true;
+      let repoContext = null;
+      if (params.repoContext != null) {
+        if (!isPlainObject(params.repoContext)) throw new Error('配件搜索仓库上下文无效');
+        const contextKeys = new Set(['name', 'description', 'language', 'repoKey']);
+        if (Object.keys(params.repoContext).some((key) => !contextKeys.has(key))) {
+          throw new Error('配件搜索仓库上下文无效');
+        }
+        repoContext = {};
+        for (const key of ['name', 'description', 'language', 'repoKey']) {
+          if (!Object.hasOwn(params.repoContext, key)) continue;
+          if (typeof params.repoContext[key] !== 'string') throw new Error('配件搜索仓库上下文无效');
+          repoContext[key] = params.repoContext[key];
+        }
+        if (repoContext.repoKey && !isValidRepoKey(repoContext.repoKey)) throw new Error('目标仓库 ID 无效');
+      }
+      let repoKey = params.repoKey == null || params.repoKey === '' ? null : params.repoKey;
+      if (repoKey !== null) {
+        if (typeof repoKey !== 'string' || !isValidRepoKey(repoKey)) throw new Error('目标仓库 ID 无效');
+        if (repoContext?.repoKey && repoContext.repoKey !== repoKey) throw new Error('目标仓库 ID 不一致');
+      } else if (repoContext?.repoKey) {
+        repoKey = repoContext.repoKey;
+      }
+      if (repoKey) {
+        const repo = await requireAccountRepo(repoKey);
+        repoContext = {
+          ...(repoContext || {}),
+          repoKey,
+          name: (repoContext?.name || repo.name || '').slice(0, 160),
+          language: (repoContext?.language || repo.language || '').slice(0, 60),
+          description: (repoContext?.description || repo.description || '').slice(0, 300),
+        };
+      }
+      const accountId = await checkedAccountId();
+      const userDataDir = app.getPath('userData');
+      const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+      const provider = useAi ? agentEngine.getActiveProvider() : null;
+      const result = await huntPartsWithMemory({
+        userDataDir,
+        accountId,
+        query: params.query.trim(),
+        repoKey,
+        repoContext,
+        repoMeta,
+        useAi,
+        provider,
+        callProvider: useAi
+          ? (p, systemPrompt, userPrompt, maxTokens, signal) =>
+              agentEngine.callProvider(p, systemPrompt, userPrompt, maxTokens, signal)
+          : null,
+        searchBridge: async ({ query, searchTerms, language }) => {
+          const raw = await bridgeJson('/api/parts/search', 'POST', {
+            query,
+            searchTerms,
+            ...(language ? { language } : {}),
+          });
+          if (accountStopped || quitting) throw accountChangedError();
+          return validateBridgePayload('parts', raw);
+        },
+        isCancelled: () => Boolean(accountStopped || quitting),
+      });
+      if (accountStopped || quitting) throw accountChangedError();
       return result;
     } catch (err) {
-      if (err?.code === 'GH_ACCOUNT_CHANGED') stopForAccountChange();
-      throw err;
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'PARTS_HUNT_FAILED');
+      }
+      throw toSerializableIpcError(err, 'PARTS_HUNT_FAILED');
+    }
+  });
+
+  handle('workbench:get-parts-catalog', async () => {
+    try {
+      const accountId = await checkedAccountId();
+      return readMemoryFile(app.getPath('userData'), accountId, 'parts').items;
+    } catch (err) {
+      throw toSerializableIpcError(err, 'MEMORY_READ_FAILED');
+    }
+  });
+
+  handle('workbench:save-part-catalog-item', async (_ev, input) => {
+    try {
+      if (accountStopped || quitting) throw accountChangedError();
+      if (!isPlainObject(input)) throw new Error('配件库条目无效');
+      const allowed = new Set([
+        'deleteFullName', 'fullName', 'url', 'description', 'language', 'licenseName',
+        'safeLicense', 'stance', 'tags', 'note', 'adoptedInRepos',
+      ]);
+      if (Object.keys(input).some((key) => !allowed.has(key))) throw new Error('配件库包含不支持的字段');
+      const accountId = await checkedAccountId();
+      if (accountStopped || quitting) throw accountChangedError();
+      return savePartCatalogItem(app.getPath('userData'), accountId, input);
+    } catch (err) {
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'PARTS_SAVE_FAILED');
+      }
+      throw toSerializableIpcError(err, 'PARTS_SAVE_FAILED');
+    }
+  });
+
+  handle('workbench:create-part-job', async (_ev, params) => {
+    try {
+      if (accountStopped || quitting) throw accountChangedError();
+      if (!isPlainObject(params)) throw new Error('配件接入工单参数无效');
+      const allowed = new Set(['repoKey', 'part', 'goal', 'gateLevel']);
+      if (Object.keys(params).some((key) => !allowed.has(key))) throw new Error('配件接入工单包含不支持的字段');
+      if (!isValidRepoKey(params.repoKey)) throw new Error('目标仓库 ID 无效');
+      if (!isPlainObject(params.part)) throw new Error('选定配件无效');
+      const partAllowed = new Set(['fullName', 'url', 'licenseName', 'stance']);
+      if (Object.keys(params.part).some((key) => !partAllowed.has(key))) throw new Error('选定配件包含不支持的字段');
+      const goal = params.goal == null ? '' : params.goal;
+      if (typeof goal !== 'string' || goal.length > 1000) throw new Error('接入目标不能超过 1000 字');
+      const gateLevel = params.gateLevel == null || params.gateLevel === '' ? 'standard' : params.gateLevel;
+      if (!GATE_LEVELS.includes(gateLevel)) throw new Error('把关等级无效，仅支持 light、standard、strict');
+      const accountId = await checkedAccountId();
+      const repo = await requireAccountRepo(params.repoKey);
+      if (accountStopped || quitting) throw accountChangedError();
+      const userDataDir = app.getPath('userData');
+      const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+      const result = await createPartIntegrationJob({
+        userDataDir,
+        accountId,
+        repo,
+        repoMeta,
+        part: params.part,
+        goal,
+        gateLevel,
+        provider: agentEngine.getActiveProvider(),
+        getProviderById: (providerId) => agentEngine.getProviderById(providerId),
+        isCancelled: () => Boolean(accountStopped || quitting),
+      });
+      if (accountStopped || quitting) throw accountChangedError();
+      return result;
+    } catch (err) {
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'PART_JOB_FAILED');
+      }
+      throw toSerializableIpcError(err, 'PART_JOB_FAILED');
+    }
+  });
+
+  handle('workbench:create-work-order', async (_ev, params) => {
+    try {
+      if (accountStopped || quitting) throw accountChangedError();
+      if (!isPlainObject(params)) throw new Error('新建工单参数无效');
+      const allowed = new Set([
+        'repoKey', 'category', 'priority', 'gateLevel', 'title', 'rationale',
+        'proposedSteps', 'preferredProviderId',
+      ]);
+      if (Object.keys(params).some((key) => !allowed.has(key))) throw new Error('新建工单包含不支持的字段');
+      if (!isValidRepoKey(params.repoKey)) throw new Error('目标仓库 ID 无效');
+      if (typeof params.title !== 'string' || !params.title.trim()) throw new Error('工单标题不能为空');
+      if (params.rationale != null && typeof params.rationale !== 'string') throw new Error('工单背景说明无效');
+      if (params.proposedSteps != null && (!Array.isArray(params.proposedSteps) || params.proposedSteps.some((step) => typeof step !== 'string'))) {
+        throw new Error('验收步骤格式无效');
+      }
+      if (params.preferredProviderId != null && typeof params.preferredProviderId !== 'string') {
+        throw new Error('指定执行 Agent 无效');
+      }
+      const accountId = await checkedAccountId();
+      const repo = await requireAccountRepo(params.repoKey);
+      if (accountStopped || quitting) throw accountChangedError();
+      const userDataDir = app.getPath('userData');
+      const repoMeta = readAccountRepoMeta(userDataDir, accountId);
+      const result = await createManualWorkOrder({
+        userDataDir,
+        accountId,
+        repo,
+        repoMeta,
+        category: params.category,
+        priority: params.priority,
+        gateLevel: params.gateLevel == null || params.gateLevel === '' ? 'standard' : params.gateLevel,
+        title: params.title,
+        rationale: params.rationale == null ? '' : params.rationale,
+        proposedSteps: params.proposedSteps == null ? [] : params.proposedSteps,
+        preferredProviderId: params.preferredProviderId == null ? null : params.preferredProviderId,
+        provider: agentEngine.getActiveProvider(),
+        getProviderById: (providerId) => agentEngine.getProviderById(providerId),
+        isCancelled: () => Boolean(accountStopped || quitting),
+      });
+      if (accountStopped || quitting) throw accountChangedError();
+      return result;
+    } catch (err) {
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'WORK_ORDER_FAILED');
+      }
+      throw toSerializableIpcError(err, 'WORK_ORDER_FAILED');
     }
   });
 
@@ -1099,7 +1303,7 @@ function registerIpc() {
       if (accountStopped || quitting) {
         throw new Error(`GH_ACCOUNT_CHANGED|${firstRunNotice('GH_ACCOUNT_CHANGED').title}`);
       }
-      if (!policyRepoKey) {
+      if (!policyRepoKey && !result.report.stale && !(result.report.sourceTruncated ?? result.report.truncated)) {
         try {
           agentEngine.recordPatrolTime();
         } catch (err) {
@@ -1121,10 +1325,15 @@ function registerIpc() {
 
   handle('workbench:update-maintenance-job', async (_ev, jobId, patch) => {
     try {
+      if (accountStopped || quitting) throw accountChangedError();
       const accountId = await checkedAccountId();
-      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('工单更新参数无效');
-      const allowed = new Set(['status', 'feedbackNote', 'promoteToGuardrail']);
+      if (!isPlainObject(patch)) throw new Error('工单更新参数无效');
+      const allowed = new Set(['status', 'feedbackNote', 'promoteToGuardrail', 'markPartAvoid']);
       if (Object.keys(patch).some((key) => !allowed.has(key))) throw new Error('工单更新包含不支持的字段');
+      if (Object.hasOwn(patch, 'markPartAvoid') && typeof patch.markPartAvoid !== 'boolean') {
+        throw new Error('工单更新参数无效');
+      }
+      if (accountStopped || quitting) throw accountChangedError();
       return updateMaintenanceJob({
         userDataDir: app.getPath('userData'),
         accountId,
@@ -1132,8 +1341,13 @@ function registerIpc() {
         status: patch.status,
         feedbackNote: patch.feedbackNote,
         promoteToGuardrail: Boolean(patch.promoteToGuardrail),
+        markPartAvoid: Boolean(patch.markPartAvoid),
       });
     } catch (err) {
+      if (accountStopped || err?.code === 'GH_ACCOUNT_CHANGED') {
+        stopForAccountChange();
+        throw toSerializableIpcError(accountChangedError(), 'JOB_UPDATE_FAILED');
+      }
       throw toSerializableIpcError(err, 'JOB_UPDATE_FAILED');
     }
   });

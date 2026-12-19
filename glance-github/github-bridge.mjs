@@ -232,7 +232,7 @@ export function createBridge(options = {}) {
         ? String(process.env.WORKBENCH_USER_DATA).trim()
         : '';
   const dualGateEngine =
-    options.dualGateEngine || (beta.allowModels && userDataDir ? new DualGateEngine(userDataDir, null) : null);
+    options.dualGateEngine || (beta.allowDualGate && userDataDir ? new DualGateEngine(userDataDir, null) : null);
   const auditLog = options.auditLog || (userDataDir ? new AuditLog(join(userDataDir, 'audit-beta-safety')) : null);
   const effectiveToken =
     options.sessionToken !== undefined

@@ -12,6 +12,8 @@ test('Linux Beta checks run after push and PR without packaging or uploading', (
   assert.match(workflow, /pull_request:\s*\n\s+branches: \[master\]/);
   assert.match(workflow, /push:\s*\n\s+branches: \[fix\/read-only-beta-recovered, master\]/);
   assert.match(workflow, /node-version: '24'/);
+  assert.match(workflow, /ref: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
+  assert.ok(workflow.includes('candidate=%H tree=%T'));
   assert.match(workflow, /run: npm ci --ignore-scripts/);
   assert.ok(workflow.includes('run: npm test'), 'CI must include the complete current contract suite');
   for (const script of ['typecheck', 'build:renderer']) {
@@ -32,6 +34,7 @@ test('Windows candidate checks run on the exact PR head without publishing a pac
   assert.match(verification, /permissions:\s*\n\s+contents: read/);
   assert.match(verification, /ref: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
   assert.match(verification, /persist-credentials: false/);
+  assert.ok(verification.includes('candidate=%H tree=%T'));
   for (const assertion of [
     'run: npm test','run: npm run typecheck','run: npm run build:renderer','run: npm run smoke:beta',
     'run: npm run package:win', 'run: node scripts/verify-win-package.mjs',

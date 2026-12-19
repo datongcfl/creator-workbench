@@ -26,11 +26,12 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: glance-desktop/package-lock.json
-      - name: Confirm the candidate commit
+      - name: Confirm the candidate commit and tree
         env:
           EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if ((git rev-parse HEAD).Trim() -ne $env:EXPECTED_COMMIT) { throw 'Unexpected checkout SHA' }
+          git show -s --format='candidate=%H tree=%T' HEAD
           node --version
       - run: npm ci
       - run: npm run typecheck

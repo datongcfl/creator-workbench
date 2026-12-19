@@ -1782,24 +1782,6 @@ function registerIpc() {
     }
   });
 
-  handle('workbench:get-mcp-config', () => agentEngine.getMcpConfig());
-
-  handle('workbench:save-mcp-server', (_ev, server) =>
-    agentEngine.saveMcpServer(server),
-  );
-
-  handle('workbench:delete-mcp-server', (_ev, id) =>
-    agentEngine.deleteMcpServer(id),
-  );
-
-  handle('workbench:probe-mcp-server', (_ev, id) =>
-    agentEngine.probeMcpServer(id),
-  );
-
-  handle('workbench:call-mcp-tool', (_ev, { id, toolName, args }) =>
-    agentEngine.callMcpTool(id, toolName, args),
-  );
-
   handle('workbench:get-outbound-mcp-info', () => agentEngine.getOutboundMcpSnippet());
 
   handle('workbench:probe-workbench-mcp', () => agentEngine.probeWorkbenchMcp());

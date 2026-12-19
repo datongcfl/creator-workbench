@@ -1,57 +1,5 @@
 const { spawn } = require('child_process');
-const { killProcessTree, findExecutable, resolveSafeCommand } = require('./process-utils');
-
-const KNOWN_MCP_COMMANDS = [
-  {
-    id: 'mcp-server-github',
-    name: 'GitHub 官方 MCP',
-    command: 'mcp-server-github',
-    args: [],
-    desc: '读写 GitHub 仓库、PR、Issue 与代码检索',
-  },
-  {
-    id: 'playwright-mcp',
-    name: 'Playwright 浏览器 MCP',
-    command: 'playwright-mcp',
-    args: [],
-    desc: '自动化操作浏览器页面、截图与表单测试',
-  },
-  {
-    id: 'chrome-devtools-mcp',
-    name: 'Chrome DevTools MCP',
-    command: 'chrome-devtools-mcp',
-    args: [],
-    desc: '网页调试、DOM 检查、网络与性能分析',
-  },
-  {
-    id: 'steppage-mcp',
-    name: 'Steppage MCP',
-    command: 'steppage-mcp',
-    args: [],
-    desc: '多步骤页面操作与自动化辅助',
-  },
-  {
-    id: 'firecrawl',
-    name: 'Firecrawl 网页抓取',
-    command: 'firecrawl',
-    args: ['mcp'],
-    desc: '网页抓取、全站爬取与 Markdown 提取',
-  },
-];
-
-function detectLocalMcpCandidates() {
-  const found = [];
-  for (const item of KNOWN_MCP_COMMANDS) {
-    const resolved = findExecutable(item.command);
-    if (resolved) {
-      found.push({
-        ...item,
-        resolvedPath: resolved,
-      });
-    }
-  }
-  return found;
-}
+const { killProcessTree, resolveSafeCommand } = require('./process-utils');
 
 function createRpcFramer(onMessage) {
   let buffer = Buffer.alloc(0);
@@ -211,49 +159,7 @@ function runMcpSession(serverConfig, actionFn, timeoutMs = 12000) {
   });
 }
 
-async function probeMcpServer(serverConfig) {
-  const start = Date.now();
-  try {
-    const out = await runMcpSession(serverConfig, async ({ sendRequest, initResult }) => {
-      const toolsRes = await sendRequest('tools/list', {});
-      const tools = Array.isArray(toolsRes?.tools) ? toolsRes.tools : [];
-      return {
-        ok: true,
-        latencyMs: Date.now() - start,
-        serverInfo: initResult?.serverInfo || null,
-        toolCount: tools.length,
-        tools: tools.map((t) => ({
-          name: t.name,
-          description: t.description || '',
-        })),
-      };
-    });
-    return out;
-  } catch (err) {
-    return {
-      ok: false,
-      latencyMs: Date.now() - start,
-      toolCount: 0,
-      tools: [],
-      error: err?.message || 'MCP 探测失败',
-    };
-  }
-}
-
-async function callMcpTool(serverConfig, toolName, toolArgs = {}, timeoutMs = 12000) {
-  return runMcpSession(
-    serverConfig,
-    async ({ sendRequest }) => {
-      return sendRequest('tools/call', { name: toolName, arguments: toolArgs });
-    },
-    timeoutMs,
-  );
-}
-
 module.exports = {
-  findExecutable,
-  detectLocalMcpCandidates,
+  createRpcFramer,
   runMcpSession,
-  probeMcpServer,
-  callMcpTool,
 };

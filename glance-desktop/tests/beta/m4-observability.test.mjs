@@ -526,7 +526,7 @@ test('reviewInboxItem aborts the provider signal and never persists an ok trace 
   assert.equal(traces[traces.length - 1].status, 'aborted');
 });
 
-test('MCP self-check reports failure when diagnostics snapshot is missing and strips bridge token from child env', async (t) => {
+test('MCP self-check reports failure when diagnostics snapshot is missing, strips bridge token and keeps only self-check core', async (t) => {
   const dir = scratch(t);
   const engine = new AgentEngine(dir);
   const result = await engine.probeWorkbenchMcp();
@@ -535,6 +535,9 @@ test('MCP self-check reports failure when diagnostics snapshot is missing and st
   assert.equal(result.ok, false);
   const mcpClientText = fs.readFileSync(path.join(process.cwd(), 'mcp-client.js'), 'utf8');
   assert.match(mcpClientText, /delete childEnv\.WORKBENCH_SESSION_TOKEN/);
+  assert.match(mcpClientText, /function createRpcFramer/);
+  assert.match(mcpClientText, /function runMcpSession/);
+  assert.doesNotMatch(mcpClientText, /KNOWN_MCP_COMMANDS|detectLocalMcpCandidates|probeMcpServer|callMcpTool|findExecutable/);
 });
 
 test('M3.5 review regressions keep split trace drawer inside wb-body, lift AI activity to App and guard stop semantics', () => {

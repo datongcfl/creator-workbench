@@ -272,6 +272,22 @@ test('duplicate helpers are centralized and bridge aligns starState', () => {
   assert.match(bridge, /starState: alreadyStarred === true \? 'starred' : alreadyStarred === false \? 'not-starred' : 'unknown'/);
 });
 
+test('legacy external MCP client and dormant engine helpers stay removed while self-check stays', () => {
+  const agent = read('agent-engine.js');
+  const mcpClient = read('mcp-client.js');
+  const main = read('main.js');
+  assert.doesNotMatch(agent, /allowMcp|async huntParts\(|readMcpServers|writeMcpServers|mcp-servers\.json/);
+  assert.match(agent, /getOutboundMcpSnippet\(/);
+  assert.match(agent, /async probeWorkbenchMcp\(/);
+  assert.match(mcpClient, /function createRpcFramer/);
+  assert.match(mcpClient, /function runMcpSession/);
+  assert.match(mcpClient, /delete childEnv\.WORKBENCH_SESSION_TOKEN/);
+  assert.doesNotMatch(mcpClient, /KNOWN_MCP_COMMANDS|detectLocalMcpCandidates|probeMcpServer|callMcpTool|findExecutable/);
+  for (const channel of ['get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool']) {
+    assert.doesNotMatch(main, new RegExp(`handle\\('workbench:${channel}'`));
+  }
+});
+
 test('repo pagination only marks truncation after a non-empty lookahead row', async () => {
   const make = (lookahead) => {
     const calls = [];

@@ -1,11 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { createBridge } from '../../../glance-github/github-bridge.mjs';
 import { validateBridgePayload } from '../../dashboard-data.js';
-import { AgentEngine } from '../../agent-engine.js';
 
 const star = (n, stars = 12000) => ({ id: n, full_name: `sample/component-${n}`, description: 'sample',
   language: 'JavaScript', stargazers_count: stars, html_url: `https://example.invalid/component-${n}` });
@@ -127,24 +123,4 @@ test('inbox totals and patrol display counts reject self-contradictory and hidde
     findings: [{ id: 'f1', title: 'sample' }], returnedFindingsCount: 1, totalFindingsCount: 1 };
   assert.throws(() => validateBridgePayload('patrol', { ...report, returnedFindingsCount: 2 }), /数据格式错误/);
   assert.throws(() => validateBridgePayload('patrol', { ...report, totalFindingsCount: 2 }), /数据格式错误/);
-});
-
-test('ordinary parts search has an effective 8-second default deadline and aborts stalled headers', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-default-deadline-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const engine = new AgentEngine(dir, 'http://synthetic.invalid');
-  const original = globalThis.fetch;
-  t.after(() => { globalThis.fetch = original; });
-  let signal, settled = false;
-  globalThis.fetch = async (_url, init) => { signal = init.signal; return new Promise(() => {}); };
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const result = engine.huntParts('component').then(() => { throw new Error('unexpected success'); }, (err) => { settled = true; return err; });
-  await Promise.resolve(); await Promise.resolve();
-  t.mock.timers.tick(7999);
-  await Promise.resolve();
-  assert.equal(settled, false);
-  assert.equal(signal.aborted, false);
-  t.mock.timers.tick(1);
-  assert.equal(signal.aborted, true, 'the unoverridden default must cancel at 8000ms');
-  assert.match((await result).message, /读取超时/);
 });

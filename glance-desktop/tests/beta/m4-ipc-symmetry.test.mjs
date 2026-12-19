@@ -10,7 +10,7 @@ const desktopDir = path.resolve(fileURLToPath(new URL('../..', import.meta.url))
 const read = (name) => fs.readFileSync(path.join(desktopDir, name), 'utf8');
 const { isBetaInvokeAllowed } = require('../../beta-ipc.js');
 
-test('M4 IPC surface has exactly 37 invoke channels and onAiActivity symmetric across beta-ipc, preload, main and types', () => {
+test('M4 IPC surface has exactly 37 invoke channels, no dormant handlers and onAiActivity symmetric across beta-ipc, preload, main and types', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
@@ -38,14 +38,9 @@ test('M4 IPC surface has exactly 37 invoke channels and onAiActivity symmetric a
   assert.match(mainText, /finishAiRun\(/);
 
   const disabledChannels = mainChannels.filter((channel) => !betaSet.has(channel));
-  assert.equal(disabledChannels.length, 5);
+  assert.equal(disabledChannels.length, 0);
   for (const channel of [
     'get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool',
-  ]) {
-    assert.equal(disabledChannels.includes(channel), true, channel);
-    assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
-  }
-  for (const channel of [
     'get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history',
     'approve-inbox-item', 'reject-inbox-item', 'create-github-issue', 'toggle-star-part',
   ]) {

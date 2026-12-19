@@ -8,7 +8,6 @@ const { extractJsonSafe } = require('./json-extract');
 const beta = require('./beta-policy');
 const { readJson, writeJson } = require('./guarded-json');
 const { validModels } = require('./storage-schema');
-const { decodeBridgeResponse, validateBridgePayload, withDeadline } = require('./dashboard-data');
 const { AiTraceStore, redactSensitiveText, requireAccountId } = require('./ai-trace');
 
 function clipSummary(text, max) {
@@ -188,11 +187,9 @@ class AgentEngine {
     this.bridgeSessionToken = String(bridgeSessionToken || '').trim();
     this.modelsPath = path.join(userDataDir, 'ai-models.json');
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
-    this.mcpPath = path.join(userDataDir, 'mcp-servers.json');
     this.safeStorage = safeStorage !== undefined ? safeStorage : detectSafeStorage();
     this._usageCache = null;
     this.lastModelsReadError = null;
-    this.lastMcpReadError = null;
   }
 
   _decryptProvider(provider) {
@@ -1258,58 +1255,7 @@ class AgentEngine {
     }
   }
 
-  async huntParts(query, repoContext = null, { timeoutMs = 8000 } = {}) {
-    // Ordinary search never sends input or repository context to a model.
-    const searchResult = await withDeadline(async (signal) => {
-      const res = await fetch(`${this.bridgeBase}/api/parts/search`, {
-        method: 'POST', signal, redirect: 'error',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(this.bridgeSessionToken ? { 'X-Workbench-Session-Token': this.bridgeSessionToken } : {}),
-        },
-        body: JSON.stringify({
-          query,
-          searchTerms: '',
-          language: repoContext?.language && !['文档', '通用'].includes(repoContext.language) ? repoContext.language : undefined,
-        }),
-      });
-      const parsed = await decodeBridgeResponse(res, signal);
-      if (!parsed.ok) throw Object.assign(new Error(parsed.json?.error || 'GitHub 配件检索接口失败'), { code: parsed.json?.code });
-      return validateBridgePayload('parts', parsed.json);
-    }, timeoutMs);
-
-    const enrichRule = (item) => ({
-      ...item,
-      difficulty: item.safeLicense && item.activeRecently ? '低' : '中',
-      fitReason: `${item.starsText} 星 · ${item.licenseName}${item.activeRecently ? ' · 近一年持续维护' : ' · 更新较早'}。`,
-    });
-
-    return { mode: 'rule', effectiveQuery: searchResult.effectiveQuery, items: searchResult.items.map(enrichRule),
-      ...('truncated' in searchResult ? { truncated: searchResult.truncated, truncationWarning: searchResult.truncationWarning } : {}) };
-  }
-
-  // MCP Server Vault & Two-Way Bridge
-  readMcpServers() {
-    try {
-      const raw = fs.readFileSync(this.mcpPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      this.lastMcpReadError = null;
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (err) {
-      if (err && err.code === 'ENOENT') {
-        this.lastMcpReadError = null;
-      } else {
-        this.lastMcpReadError = `MCP 配置文件读取失败：${err?.message || '格式损坏'}`;
-      }
-      return [];
-    }
-  }
-
-  writeMcpServers(list) {
-    fs.mkdirSync(this.userDataDir, { recursive: true });
-    fs.writeFileSync(this.mcpPath, JSON.stringify(list, null, 2), 'utf8');
-  }
-
+  // Outbound read-only MCP self-check
   getOutboundMcpSnippet() {
     if (!beta.allowOutboundReadOnlyMcp) throw new Error('当前发行版未启用对外只读 MCP');
     const scriptPath = path.join(__dirname, 'workbench-mcp.mjs');
@@ -1331,68 +1277,6 @@ class AgentEngine {
         2,
       ),
     };
-  }
-
-  getMcpConfig() {
-    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
-    return {
-      servers: this.readMcpServers(),
-      readError: this.lastMcpReadError,
-      detectedCandidates: mcpClient.detectLocalMcpCandidates(),
-      outbound: this.getOutboundMcpSnippet(),
-    };
-  }
-
-  saveMcpServer(input) {
-    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
-    const list = this.readMcpServers();
-    const id = input.id && String(input.id).trim() ? String(input.id).trim() : `mcp_${Date.now()}`;
-    const command = String(input.command || '').trim();
-    if (!command) throw new Error('MCP 启动命令不能为空');
-
-    const args = Array.isArray(input.args)
-      ? input.args.map((s) => String(s).trim()).filter(Boolean)
-      : String(input.args || '')
-          .split(/\s+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-
-    const next = {
-      id,
-      name: String(input.name || command).trim(),
-      command,
-      args,
-    };
-
-    const idx = list.findIndex((s) => s.id === id);
-    if (idx >= 0) list[idx] = next;
-    else list.push(next);
-
-    this.writeMcpServers(list);
-    return this.getMcpConfig();
-  }
-
-  deleteMcpServer(id) {
-    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
-    const list = this.readMcpServers().filter((s) => s.id !== id);
-    this.writeMcpServers(list);
-    return this.getMcpConfig();
-  }
-
-  async probeMcpServer(id) {
-    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
-    const server = this.readMcpServers().find((s) => s.id === id);
-    if (!server) {
-      return { ok: false, toolCount: 0, tools: [], error: '未找到该 MCP 服务' };
-    }
-    return mcpClient.probeMcpServer(server);
-  }
-
-  async callMcpTool(id, toolName, toolArgs) {
-    if (!beta.allowMcp) throw new Error('只读 Beta 首发未启用 MCP');
-    const server = this.readMcpServers().find((s) => s.id === id);
-    if (!server) throw new Error('未找到该 MCP 服务');
-    return mcpClient.callMcpTool(server, toolName, toolArgs);
   }
 
   async probeWorkbenchMcp() {

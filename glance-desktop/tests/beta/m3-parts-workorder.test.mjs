@@ -881,7 +881,7 @@ test('M3 archived repositories are rejected by planner and main handlers', async
   assert.equal(main.split(needle).length - 1, 2);
 });
 
-test('M4 37 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP stays blocked and dual-gate/write IPC are removed', () => {
+test('M4 37 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP, dual-gate and write IPC are removed', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
@@ -906,12 +906,9 @@ test('M4 37 invoke channels and onAiActivity are symmetric across beta-ipc, prel
   const mainChannels = [...mainText.matchAll(/handle\('workbench:([^']+)'/g)].map((match) => match[1]);
   for (const channel of betaSet) assert.ok(mainChannels.includes(channel), `main missing ${channel}`);
   const disabledChannels = mainChannels.filter((channel) => !betaSet.has(channel));
-  assert.equal(disabledChannels.length, 5);
-  for (const channel of ['get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool']) {
-    assert.equal(disabledChannels.includes(channel), true, channel);
-    assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);
-  }
-  for (const channel of ['get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history',
+  assert.equal(disabledChannels.length, 0);
+  for (const channel of ['get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool',
+    'get-repo-context', 'get-gate-config', 'run-gate', 'abort-gate', 'save-gate-decision', 'delete-gate-history',
     'approve-inbox-item', 'reject-inbox-item', 'create-github-issue', 'toggle-star-part']) {
     assert.equal(mainChannels.includes(channel), false, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), false, channel);

@@ -38,7 +38,10 @@ test('M1 model entry points require real configuration and keep writes and MCP d
   const forced = await engine.reviewInboxItem(detail, true);
   assert.equal(forced.mode, 'rule', 'forceAi without a configured provider stays on local rules');
   assert.match(forced.aiError, /未配置默认模型或本机 CLI/);
-  assert.throws(() => engine.getMcpConfig(), /未启用 MCP/);
+  for (const name of ['getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer', 'callMcpTool', 'huntParts']) {
+    assert.equal(name in engine, false, name);
+  }
+  assert.equal(typeof engine.probeWorkbenchMcp, 'function');
 });
 
 test('corrupt model reports errors and local audit does not hide malformed lines', t => {

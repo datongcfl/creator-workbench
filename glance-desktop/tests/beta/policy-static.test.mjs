@@ -12,6 +12,17 @@ test('fixed Beta policy disables GitHub writes and MCP while enabling safe model
   assert.match(policy, /allowModels: true/);
   assert.match(policy, /allowDualGate: false/);
   assert.doesNotMatch(policy, /process\.env/);
+  const agent = source('agent-engine.js');
+  assert.doesNotMatch(agent, /beta\.allowMcp|async huntParts\(|readMcpServers|writeMcpServers/);
+  assert.match(agent, /async probeWorkbenchMcp\(/);
+  const main = source('main.js');
+  for (const channel of ['get-mcp-config', 'save-mcp-server', 'delete-mcp-server', 'probe-mcp-server', 'call-mcp-tool']) {
+    assert.doesNotMatch(main, new RegExp(`handle\\('workbench:${channel}'`));
+  }
+  const mcpClient = source('mcp-client.js');
+  assert.match(mcpClient, /function createRpcFramer/);
+  assert.match(mcpClient, /function runMcpSession/);
+  assert.doesNotMatch(mcpClient, /KNOWN_MCP_COMMANDS|detectLocalMcpCandidates|probeMcpServer|callMcpTool|findExecutable/);
   assert.equal(fs.existsSync(new URL('../../write-guard.js', import.meta.url)), false);
   const bridge = source('../glance-github/github-bridge.mjs');
   assert.match(bridge, /const WRITE_PATHS = new Set\(/);

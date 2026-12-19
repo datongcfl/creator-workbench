@@ -1023,37 +1023,23 @@ function localScanSummary(scan, scanError) {
   return lines.join('\n');
 }
 
-async function createPartIntegrationJob(options = {}) {
-  const {
-    userDataDir,
-    accountId,
-    repo,
-    repoMeta = {},
-    part,
-    goal = '',
-    gateLevel = 'standard',
-    provider = null,
-    providers = [],
-    getProviderById = null,
-    scanRepository = scanLocalRepository,
-    now = () => new Date(),
-    isCancelled = () => false,
-    generatedBy = null,
-  } = options;
+function startWorkOrder({ repo, isCancelled }) {
   const checkCancelled = () => {
     if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
   };
   checkCancelled();
   const { repoKey, repoName } = normalizeRepo(repo);
-  if (!GATE_LEVELS.includes(gateLevel)) throw new Error('把关等级无效，仅支持 light、standard、strict');
-  if (!isRecord(part)) throw new Error('选定配件无效');
-  const fullName = typeof part.fullName === 'string' ? part.fullName.trim() : '';
-  if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
-  if (!isValidPartUrl(part.url)) throw new Error('配件链接必须为 https://github.com/...');
-  const goalText = goal == null ? '' : String(goal).trim();
-  if (goalText.length > 1000) throw new Error('接入目标不能超过 1000 字');
-  const licenseName = clip(typeof part.licenseName === 'string' ? part.licenseName : '', 120);
-  const requestedStance = PART_STANCES.includes(part.stance) ? part.stance : null;
+  return { checkCancelled, repoKey, repoName };
+}
+
+async function loadWorkOrderContext(options, repoKey, checkCancelled) {
+  const {
+    userDataDir,
+    accountId,
+    repoMeta = {},
+    scanRepository = scanLocalRepository,
+    now = () => new Date(),
+  } = options;
   const nowDate = now();
   const nowMs = nowDate.getTime();
   const nowIso = nowIsoOf(nowDate);
@@ -1074,6 +1060,93 @@ async function createPartIntegrationJob(options = {}) {
   const policy = memory.policies?.byRepo?.[repoKey] || null;
   const guardrails = memory.guardrails || { global: [], byRepo: {} };
   const jobStore = memory.jobs || { version: 1, jobs: [] };
+  return { nowMs, nowIso, scan, scanError, memory, policy, guardrails, jobStore, checkCancelled };
+}
+
+function buildWorkOrderPlan({ provider, providers = [], getProviderById = null }, { policy, guardrails, repoKey, preferredId }) {
+  const guardrailsApplied = [...new Set(activeGuardrailEntries(guardrails, repoKey).map((entry) => entry.rule))].slice(0, 20);
+  const verifyCommands = [...(policy?.verifyCommands || [])].slice(0, 6);
+  const assigned = assignedProviderFor({ preferredId, provider, providers, getProviderById });
+  return { guardrailsApplied, verifyCommands, assigned };
+}
+
+function normalizeGeneratedBy(generatedBy) {
+  return isRecord(generatedBy) ? { ...generatedBy } : { mode: 'rule', providerName: null, providerKind: null, traceId: null };
+}
+
+function persistWorkOrder({ userDataDir, accountId }, {
+  jobStore,
+  nowMs,
+  nowIso,
+  checkCancelled,
+}, {
+  fingerprint,
+  repoKey,
+  repoName,
+  contextSummary,
+  proposedSteps,
+  guardrailsApplied,
+  verifyCommands,
+  assigned,
+  updateFields,
+  createFields,
+}) {
+  const jobs = [...(jobStore.jobs || [])];
+  const active = jobs.find((job) => job.fingerprint === fingerprint && ACTIVE_STATUSES.has(job.status));
+  if (active) {
+    const brief = { ...active.brief, contextSummary, proposedSteps, guardrailsApplied, verifyCommands };
+    const updatedBase = {
+      ...active,
+      ...updateFields,
+      assignedProviderId: assigned.id,
+      assignedProviderName: assigned.name,
+      brief,
+      updatedAt: nowIso,
+    };
+    brief.handoffPrompt = buildHandoffPrompt(updatedBase);
+    const updated = { ...updatedBase, brief };
+    const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
+    checkCancelled();
+    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
+    return { job: updated, jobs: nextJobs, deduplicated: true };
+  }
+  const brief = { contextSummary, proposedSteps, guardrailsApplied, verifyCommands, handoffPrompt: '' };
+  const job = {
+    id: `job_${nowMs.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    fingerprint,
+    repoKey,
+    repoName,
+    ...createFields,
+    assignedProviderId: assigned.id,
+    assignedProviderName: assigned.name,
+    status: 'ready',
+    brief,
+    feedback: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  job.brief.handoffPrompt = buildHandoffPrompt(job);
+  jobs.push(job);
+  const trimmed = trimJobs(jobs);
+  checkCancelled();
+  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmed });
+  return { job, jobs: trimmed, deduplicated: false };
+}
+
+async function createPartIntegrationJob(options = {}) {
+  const { part, goal = '', gateLevel = 'standard', generatedBy = null } = options;
+  const { checkCancelled, repoKey, repoName } = startWorkOrder(options);
+  if (!GATE_LEVELS.includes(gateLevel)) throw new Error('把关等级无效，仅支持 light、standard、strict');
+  if (!isRecord(part)) throw new Error('选定配件无效');
+  const fullName = typeof part.fullName === 'string' ? part.fullName.trim() : '';
+  if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
+  if (!isValidPartUrl(part.url)) throw new Error('配件链接必须为 https://github.com/...');
+  const goalText = goal == null ? '' : String(goal).trim();
+  if (goalText.length > 1000) throw new Error('接入目标不能超过 1000 字');
+  const licenseName = clip(typeof part.licenseName === 'string' ? part.licenseName : '', 120);
+  const requestedStance = PART_STANCES.includes(part.stance) ? part.stance : null;
+  const context = await loadWorkOrderContext(options, repoKey, checkCancelled);
+  const { nowMs, nowIso, scan, scanError, memory, policy, guardrails, jobStore } = context;
   const catalog = memory.parts?.items || [];
   const catalogEntry = catalog.find((item) => item.fullName.toLowerCase() === fullName.toLowerCase()) || null;
   const stance = catalogEntry?.stance ?? requestedStance;
@@ -1084,13 +1157,11 @@ async function createPartIntegrationJob(options = {}) {
     stance,
   };
   if (!validPartRef(partRef)) throw new Error('选定配件字段无效');
-  const guardrailsApplied = [...new Set(activeGuardrailEntries(guardrails, repoKey).map((entry) => entry.rule))].slice(0, 20);
-  const verifyCommands = [...(policy?.verifyCommands || [])].slice(0, 6);
-  const assigned = assignedProviderFor({
+  const { guardrailsApplied, verifyCommands, assigned } = buildWorkOrderPlan(options, {
+    policy,
+    guardrails,
+    repoKey,
     preferredId: policy?.preferredProviderId || null,
-    provider,
-    providers,
-    getProviderById,
   });
   const avoidNote = catalogEntry?.stance === 'avoid'
     ? (catalogEntry.note || '你此前已将该配件标为淘汰/避坑')
@@ -1115,80 +1186,42 @@ async function createPartIntegrationJob(options = {}) {
     '在隔离环境执行验收命令并记录结果，不改动无关文件。',
   ];
   const fingerprint = hashText(`${repoKey}|parts|${partRef.fullName.toLowerCase()}`);
-  const jobs = [...(jobStore.jobs || [])];
-  const active = jobs.find((job) => job.fingerprint === fingerprint && ACTIVE_STATUSES.has(job.status));
-  if (active) {
-    const brief = {
-      ...active.brief,
-      contextSummary,
-      proposedSteps,
-      guardrailsApplied,
-      verifyCommands,
-    };
-    const updatedBase = {
-      ...active,
-      origin: 'parts',
-      category: 'feature',
-      priority: 'P1',
-      gateLevel,
-      partRef,
-      title,
-      rationale,
-      assignedProviderId: assigned.id,
-      assignedProviderName: assigned.name,
-      brief,
-      updatedAt: nowIso,
-    };
-    brief.handoffPrompt = buildHandoffPrompt(updatedBase);
-    const updated = { ...updatedBase, brief };
-    const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
-    checkCancelled();
-    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
-    return { job: updated, jobs: nextJobs, deduplicated: true };
-  }
-  const brief = {
-    contextSummary,
-    proposedSteps,
-    guardrailsApplied,
-    verifyCommands,
-    handoffPrompt: '',
+  const updateFields = {
+    origin: 'parts',
+    category: 'feature',
+    priority: 'P1',
+    gateLevel,
+    partRef,
+    title,
+    rationale,
   };
-  const job = {
-    id: `job_${nowMs.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
-    fingerprint,
-    repoKey,
-    repoName,
+  const createFields = {
     category: 'feature',
     priority: 'P1',
     delta: 'new',
     origin: 'parts',
     gateLevel,
     partRef,
-    generatedBy: isRecord(generatedBy) ? { ...generatedBy } : { mode: 'rule', providerName: null, providerKind: null, traceId: null },
+    generatedBy: normalizeGeneratedBy(generatedBy),
     title,
     rationale,
-    assignedProviderId: assigned.id,
-    assignedProviderName: assigned.name,
-    status: 'ready',
-    brief,
-    feedback: null,
-    createdAt: nowIso,
-    updatedAt: nowIso,
   };
-  job.brief.handoffPrompt = buildHandoffPrompt(job);
-  jobs.push(job);
-  const trimmed = trimJobs(jobs);
-  checkCancelled();
-  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmed });
-  return { job, jobs: trimmed, deduplicated: false };
+  return persistWorkOrder(options, context, {
+    fingerprint,
+    repoKey,
+    repoName,
+    contextSummary,
+    proposedSteps,
+    guardrailsApplied,
+    verifyCommands,
+    assigned,
+    updateFields,
+    createFields,
+  });
 }
 
 async function createManualWorkOrder(options = {}) {
   const {
-    userDataDir,
-    accountId,
-    repo,
-    repoMeta = {},
     category = 'feature',
     priority = 'P1',
     gateLevel = 'standard',
@@ -1196,19 +1229,9 @@ async function createManualWorkOrder(options = {}) {
     rationale = '',
     proposedSteps = [],
     preferredProviderId = null,
-    provider = null,
-    providers = [],
-    getProviderById = null,
-    scanRepository = scanLocalRepository,
-    now = () => new Date(),
-    isCancelled = () => false,
     generatedBy = null,
   } = options;
-  const checkCancelled = () => {
-    if (typeof isCancelled === 'function' && isCancelled()) throw cancelledError();
-  };
-  checkCancelled();
-  const { repoKey, repoName } = normalizeRepo(repo);
+  const { checkCancelled, repoKey, repoName } = startWorkOrder(options);
   if (!SCOPES.includes(category)) throw new Error('工单类别无效');
   if (!PRIORITIES.includes(priority)) throw new Error('工单优先级无效');
   if (!GATE_LEVELS.includes(gateLevel)) throw new Error('把关等级无效，仅支持 light、standard、strict');
@@ -1232,33 +1255,13 @@ async function createManualWorkOrder(options = {}) {
     }
     preferredId = preferredId.trim();
   }
-  const nowDate = now();
-  const nowMs = nowDate.getTime();
-  const nowIso = nowIsoOf(nowDate);
-  const meta = isRecord(repoMeta?.[repoKey]) ? repoMeta[repoKey] : {};
-  if (meta.status === 'archived') throw new Error('已归档仓库不可新建工单');
-  const localPath = typeof meta.localPath === 'string' ? meta.localPath.trim() : '';
-  let scan = null;
-  let scanError = null;
-  if (localPath) {
-    try {
-      scan = await scanRepository(localPath);
-    } catch (err) {
-      scanError = err?.message || '本地仓库只读扫描失败';
-    }
-  }
-  checkCancelled();
-  const memory = readAccountMemory(userDataDir, accountId);
-  const policy = memory.policies?.byRepo?.[repoKey] || null;
-  const guardrails = memory.guardrails || { global: [], byRepo: {} };
-  const jobStore = memory.jobs || { version: 1, jobs: [] };
-  const guardrailsApplied = [...new Set(activeGuardrailEntries(guardrails, repoKey).map((entry) => entry.rule))].slice(0, 20);
-  const verifyCommands = [...(policy?.verifyCommands || [])].slice(0, 6);
-  const assigned = assignedProviderFor({
+  const context = await loadWorkOrderContext(options, repoKey, checkCancelled);
+  const { nowMs, nowIso, scan, scanError, policy, guardrails, jobStore } = context;
+  const { guardrailsApplied, verifyCommands, assigned } = buildWorkOrderPlan(options, {
+    policy,
+    guardrails,
+    repoKey,
     preferredId: preferredId ?? policy?.preferredProviderId ?? null,
-    provider,
-    providers,
-    getProviderById,
   });
   const contextSummary = clip([
     `背景：${rationaleText || '（未填写）'}`,
@@ -1267,70 +1270,38 @@ async function createManualWorkOrder(options = {}) {
   ].join('\n'), 4000);
   const finalSteps = steps.length ? steps : ['按背景说明拆分实现步骤，在隔离环境验证后提交审阅。'];
   const fingerprint = hashText(`${repoKey}|manual|${category}|${normalizeTitle(titleText)}`);
-  const jobs = [...(jobStore.jobs || [])];
-  const active = jobs.find((job) => job.fingerprint === fingerprint && ACTIVE_STATUSES.has(job.status));
-  if (active) {
-    const brief = {
-      ...active.brief,
-      contextSummary,
-      proposedSteps: finalSteps,
-      guardrailsApplied,
-      verifyCommands,
-    };
-    const updatedBase = {
-      ...active,
-      category,
-      priority,
-      gateLevel,
-      title: clip(titleText, 200),
-      rationale: clip(rationaleText || `人工新建工单：${titleText}`, 2000),
-      assignedProviderId: assigned.id,
-      assignedProviderName: assigned.name,
-      brief,
-      updatedAt: nowIso,
-    };
-    brief.handoffPrompt = buildHandoffPrompt(updatedBase);
-    const updated = { ...updatedBase, brief };
-    const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
-    checkCancelled();
-    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
-    return { job: updated, jobs: nextJobs, deduplicated: true };
-  }
-  const brief = {
-    contextSummary,
-    proposedSteps: finalSteps,
-    guardrailsApplied,
-    verifyCommands,
-    handoffPrompt: '',
+  const titleTextClipped = clip(titleText, 200);
+  const rationaleClipped = clip(rationaleText || `人工新建工单：${titleText}`, 2000);
+  const updateFields = {
+    category,
+    priority,
+    gateLevel,
+    title: titleTextClipped,
+    rationale: rationaleClipped,
   };
-  const job = {
-    id: `job_${nowMs.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
-    fingerprint,
-    repoKey,
-    repoName,
+  const createFields = {
     category,
     priority,
     delta: 'new',
     origin: 'manual',
     gateLevel,
     partRef: null,
-    generatedBy: isRecord(generatedBy) ? { ...generatedBy } : { mode: 'rule', providerName: null, providerKind: null, traceId: null },
-    title: clip(titleText, 200),
-    rationale: clip(rationaleText || `人工新建工单：${titleText}`, 2000),
-    assignedProviderId: assigned.id,
-    assignedProviderName: assigned.name,
-    status: 'ready',
-    brief,
-    feedback: null,
-    createdAt: nowIso,
-    updatedAt: nowIso,
+    generatedBy: normalizeGeneratedBy(generatedBy),
+    title: titleTextClipped,
+    rationale: rationaleClipped,
   };
-  job.brief.handoffPrompt = buildHandoffPrompt(job);
-  jobs.push(job);
-  const trimmed = trimJobs(jobs);
-  checkCancelled();
-  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmed });
-  return { job, jobs: trimmed, deduplicated: false };
+  return persistWorkOrder(options, context, {
+    fingerprint,
+    repoKey,
+    repoName,
+    contextSummary,
+    proposedSteps: finalSteps,
+    guardrailsApplied,
+    verifyCommands,
+    assigned,
+    updateFields,
+    createFields,
+  });
 }
 
 function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackNote, promoteToGuardrail = false, markPartAvoid = false, now = () => new Date() }) {

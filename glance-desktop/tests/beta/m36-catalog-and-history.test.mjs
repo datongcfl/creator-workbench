@@ -173,20 +173,28 @@ test('M3.6 PatrolPane exposes active/history tabs, MCP source badges and feedbac
     fileURLToPath(new URL('../../renderer/src/components/PatrolPane.tsx', import.meta.url)),
     'utf8',
   );
+  const jobCard = fs.readFileSync(
+    fileURLToPath(new URL('../../renderer/src/components/PatrolJobCard.tsx', import.meta.url)),
+    'utf8',
+  );
+  const patrolUi = fs.readFileSync(
+    fileURLToPath(new URL('../../renderer/src/components/patrol-ui.ts', import.meta.url)),
+    'utf8',
+  );
   assert.match(patrol, /jobListMode/);
   assert.match(patrol, /'active' \| 'history'/);
   assert.match(patrol, /data-testid="patrol-jobs-active-tab"/);
   assert.match(patrol, /data-testid="patrol-jobs-history-tab"/);
-  assert.match(patrol, /data-testid="patrol-job-card"/);
-  assert.match(patrol, /data-testid="patrol-job-feedback-note"/);
-  assert.match(patrol, /data-testid="patrol-reject-note"/);
-  assert.match(patrol, /data-testid="patrol-reject-promote"/);
-  assert.match(patrol, /data-testid="patrol-reject-avoid"/);
-  assert.match(patrol, /generatedBy\?\.mode === 'mcp'/);
-  assert.match(patrol, /MCP · /);
   assert.match(patrol, /accepted.*rejected.*dismissed/s);
-  assert.match(patrol, /job\.feedback\?\.note/);
-  assert.match(patrol, /保留原备注并追加打回原因，同时移出本仓库采用记录/);
+  assert.match(jobCard, /data-testid=\{mode === 'history' \? 'patrol-history-job-card' : 'patrol-job-card'\}/);
+  assert.match(jobCard, /data-testid="patrol-job-feedback-note"/);
+  assert.match(jobCard, /data-testid="patrol-reject-note"/);
+  assert.match(jobCard, /data-testid="patrol-reject-promote"/);
+  assert.match(jobCard, /data-testid="patrol-reject-avoid"/);
+  assert.match(jobCard, /job\.feedback\?\.note/);
+  assert.match(jobCard, /保留原备注并追加打回原因，同时移出本仓库采用记录/);
+  assert.match(patrolUi, /generatedBy\?\.mode === 'mcp'/);
+  assert.match(patrolUi, /MCP · /);
 
   const parts = fs.readFileSync(
     fileURLToPath(new URL('../../renderer/src/components/PartsHunterPane.tsx', import.meta.url)),

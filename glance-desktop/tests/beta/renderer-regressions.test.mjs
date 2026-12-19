@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -44,16 +45,37 @@ function component(name, api = {}) {
   const globals = { patrolPresentation, SORT_OPTIONS: [], RepoCard: 'RepoCard',
     WorkspacePane: 'WorkspacePane', TopBar: 'TopBar', ASTRYX_THEMES: { neutral: { theme: {} } } };
   const otherModules = new Proxy(globals, { get: (o, k) => k in o ? o[k] : String(k) });
+  const listeners = new Map();
+  const localModuleCache = new Map();
+  const localModuleIds = new Set(['./PatrolJobCard', './PatrolContractsView', './PatrolGuardrailsView', './patrol-ui']);
+  const sandboxFor = (mod, fromFilename) => ({
+    module: mod, exports: mod.exports,
+    require: id => resolveRequire(id, fromFilename),
+    window: { workbenchAPI: api, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
+    document: { activeElement: null, documentElement: { style: {} } }, Error, Date, console, setTimeout,
+  });
+  const resolveRequire = (id, fromFilename) => {
+    if (id === 'react') return React;
+    if (localModuleIds.has(id)) {
+      const base = path.resolve(path.dirname(fromFilename), id);
+      for (const candidate of [`${base}.tsx`, `${base}.ts`]) {
+        if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
+        if (localModuleCache.has(candidate)) return localModuleCache.get(candidate).exports;
+        const localMod = { exports: {} };
+        localModuleCache.set(candidate, localMod);
+        const localCode = esbuild.transformSync(readFileSync(candidate, 'utf8'), {
+          loader: candidate.endsWith('.tsx') ? 'tsx' : 'ts', format: 'cjs', target: 'es2022',
+        }).code;
+        vm.runInNewContext(localCode, sandboxFor(localMod, candidate), { filename: candidate });
+        return localMod.exports;
+      }
+    }
+    return otherModules;
+  };
   const filename = fileURLToPath(new URL('../../renderer/src/' + (name === 'App' ? '' : 'components/') + name + '.tsx', import.meta.url));
   const code = esbuild.transformSync(readFileSync(filename, 'utf8'), { loader: 'tsx', format: 'cjs', target: 'es2022' }).code;
   const mod = { exports: {} };
-  const listeners = new Map();
-  vm.runInNewContext(code, {
-    module: mod, exports: mod.exports,
-    require: id => id === 'react' ? React : otherModules,
-    window: { workbenchAPI: api, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
-    document: { activeElement: null, documentElement: { style: {} } }, Error, Date, console, setTimeout,
-  }, { filename });
+  vm.runInNewContext(code, sandboxFor(mod, filename), { filename });
   return {
     render(props) { cursor = 0; return mod.exports[name](props); },
     async effects() { while (pending.length) pending.shift()(); await tick(); },
@@ -781,6 +803,44 @@ test('patrol dismiss keeps saved rules visible when the job update fails', async
   tree = view.render(props);
   assert.match(text(tree), /已忽略 \/ 暂缓提醒（\s*1\s*）/);
   assert.match(text(tree), /暂缓 7 天/);
+});
+
+test('patrol merged job card keeps active actions and history-only terminal feedback', async () => {
+  const now = Date.now();
+  const base = {
+    repoKey: 'repo:1', repoName: 'alpha', category: 'hygiene', priority: 'P2', delta: 'new', rationale: '原因',
+    assignedProviderId: null, assignedProviderName: null,
+    brief: { contextSummary: '', proposedSteps: [], guardrailsApplied: [], verifyCommands: [], handoffPrompt: '' },
+    feedback: null, createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(),
+  };
+  const activeJob = { ...base, id: 'job-active', fingerprint: 'fp-active', title: '待处理工单', status: 'ready' };
+  const historyJob = {
+    ...base, id: 'job-history', fingerprint: 'fp-history', title: '历史工单', status: 'rejected',
+    feedback: { note: '旧原因', at: new Date(now).toISOString() },
+  };
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => ({
+      policies: {}, rules: [], guardrails: { global: [], byRepo: {} }, jobs: [activeJob, historyJob], baselineCapturedAt: null,
+    }),
+    runPatrol: async () => ({ checkedAt: '2026-12-18T00:00:00Z', findings: [], totalRepos: 1, openPrs: 0, openIssues: 0, urgentCount: 0 }),
+  });
+  const props = { autoPatrolHours: 0, repos: [], onOpenUrl: noop, onNotify: noop, onUpdateAutoPatrol: noop };
+  view.render(props);
+  await view.effects();
+  let tree = view.render(props);
+  const activeCard = nodes(tree).find((node) => node.props?.['data-testid'] === 'patrol-job-card');
+  assert.ok(activeCard);
+  assert.ok(nodes(activeCard).some((node) => node.props.label === '标记完成'));
+  assert.equal(nodes(activeCard).some((node) => node.type === 'Badge' && node.props.label === '已打回'), false);
+  const seg = nodes(tree).find((node) => node.type === 'SegmentedControl' && node.props.label === '维护工单列表状态');
+  seg.props.onChange('history');
+  tree = view.render(props);
+  const historyCard = nodes(tree).find((node) => node.props?.['data-testid'] === 'patrol-history-job-card');
+  assert.ok(historyCard);
+  assert.ok(nodes(historyCard).some((node) => node.type === 'Badge' && node.props.label === '已打回'));
+  assert.equal(nodes(historyCard).some((node) => node.props.label === '标记完成'), false);
+  assert.equal(nodes(historyCard).some((node) => node.props.label === '打回 / 记红线'), false);
+  assert.equal(nodes(historyCard).some((node) => node.props['data-testid'] === 'patrol-job-feedback-note'), true);
 });
 
 test('model settings strips Electron IPC prefix and ignores late results after unmount', async () => {

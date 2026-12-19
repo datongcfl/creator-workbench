@@ -1363,7 +1363,7 @@ function registerIpc() {
           isCancelled: () => Boolean(accountStopped || quitting),
         });
         if (accountStopped || quitting) throw accountChangedError();
-        finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
+        if (useAi) finishAiRun(aiRun.id, traceRec ? traceRec.getLatest() : null);
         refreshRuntimeDiagnostics();
         return result;
       } catch (err) {

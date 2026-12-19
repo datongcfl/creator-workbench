@@ -555,7 +555,14 @@ test('M3.5 review regressions keep split trace drawer inside wb-body, lift AI ac
   assert.match(main, /if \(activeAiRun && activeAiRun\.id === runId\) activeAiRun = null;/);
   assert.match(main, /const trace = \(!accountStopped && !quitting && latestTrace\) \? toTraceSummary\(latestTrace\) : null;/);
   const smoke = fs.readFileSync(path.join(process.cwd(), 'scripts/smoke-beta-driver.mjs'), 'utf8');
+  assert.match(smoke, /await waitFor\(activate\('分屏'\), 'M4 split-mode control before trace drawer check'\)/);
+  assert.match(smoke, /M4 split layout active before trace drawer check/);
   assert.match(smoke, /M4 split-mode trace drawer stays inside visible \.wb-body/);
+  assert.match(smoke, /M4 overview control after split trace and live board checks/);
+  assert.match(smoke, /M4 split-mode CLI live activity banner/);
+  assert.match(smoke, /M4 CLI live activity survives patrol tab unmount/);
+  assert.match(smoke, /M4 split-mode cloud live activity banner/);
+  assert.match(smoke, /M4 latest CLI trace summary after run finishes/);
   const patrol = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/PatrolPane.tsx'), 'utf8');
   assert.match(patrol, /report\?\.aiSummary && !aiConclusion/);
   const parts = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/PartsHunterPane.tsx'), 'utf8');

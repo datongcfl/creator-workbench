@@ -179,6 +179,16 @@ export async function runBetaSmoke(mainWindow, dir) {
       && (text.includes('上次扫描：') || text.includes('缓存时间'));
   })()`, 'M2 patrol workspace loaded without errors');
 
+  // The drawer check must run in the default split layout, not the overview layout
+  // used above for repository metadata assertions.
+  await waitFor(activate('分屏'), 'M4 split-mode control before trace drawer check');
+  await waitFor(`(() => {
+    const body = document.querySelector('.wb-body');
+    const splitter = document.querySelector('.wb-splitter');
+    return Boolean(body && splitter && !splitter.classList.contains('is-hidden')
+      && body.getBoundingClientRect().width < window.innerWidth * 0.6);
+  })()`, 'M4 split layout active before trace drawer check');
+
   // Blocker 1 regression: in default split mode the native githubView covers the right
   // side of the window, so the trace drawer must stay inside the left .wb-pane.
   await waitFor(`(() => {
@@ -212,6 +222,97 @@ export async function runBetaSmoke(mainWindow, dir) {
     return true;
   })()`, 'M4 split-mode trace drawer close clicked');
   await waitFor(`(() => !document.querySelector('[data-testid="ai-trace-drawer"]'))()`, 'M4 split-mode trace drawer closes');
+
+  // Major 5 regression: live AI activity is owned by App and must survive the tab
+  // unmounting its pane. Events use the same workbench:ai-activity channel as main.
+  const activityStartedAt = new Date().toISOString();
+  webContents.send('workbench:ai-activity', {
+    activeRun: {
+      id: 'smoke-cli-run',
+      taskType: 'patrol_summary',
+      taskLabel: 'AI 巡检总结',
+      stepLabel: '步骤 1/2：整理巡检重点',
+      providerId: 'smoke-cli',
+      providerName: 'Codex CLI',
+      providerKind: 'cli',
+      accountId: '101',
+      repoKey: null,
+      repoName: '',
+      startedAt: activityStartedAt,
+    },
+    latestTrace: null,
+  });
+  await waitFor(`(() => {
+    const banner = document.querySelector('[data-testid="ai-activity-banner"]');
+    return Boolean(banner
+      && banner.textContent.includes('AI 执行中：Codex CLI（本机 CLI）')
+      && banner.textContent.includes('步骤 1/2：整理巡检重点')
+      && banner.textContent.includes('已耗时'));
+  })()`, 'M4 split-mode CLI live activity banner');
+  await waitFor(activate('仓库'), 'M4 leave patrol tab while CLI AI run is active');
+  await waitFor(`!document.querySelector('[data-testid="ai-activity-banner"]')`, 'M4 patrol live banner unmounts with tab');
+  await waitFor(activate('巡检'), 'M4 return to patrol tab while CLI AI run is active');
+  await waitFor(`(() => {
+    const banner = document.querySelector('[data-testid="ai-activity-banner"]');
+    return Boolean(banner
+      && banner.textContent.includes('AI 执行中：Codex CLI（本机 CLI）')
+      && banner.textContent.includes('步骤 1/2：整理巡检重点'));
+  })()`, 'M4 CLI live activity survives patrol tab unmount');
+
+  webContents.send('workbench:ai-activity', {
+    activeRun: {
+      id: 'smoke-api-run',
+      taskType: 'inbox_review',
+      taskLabel: 'AI 审片复核',
+      stepLabel: '步骤 2/2：生成复核结论',
+      providerId: 'smoke-api',
+      providerName: '云端模型',
+      providerKind: 'api',
+      accountId: '101',
+      repoKey: null,
+      repoName: '',
+      startedAt: new Date().toISOString(),
+    },
+    latestTrace: null,
+  });
+  await waitFor(`(() => {
+    const banner = document.querySelector('[data-testid="ai-activity-banner"]');
+    return Boolean(banner
+      && banner.textContent.includes('AI 执行中：云端模型（云端 API）')
+      && banner.textContent.includes('步骤 2/2：生成复核结论'));
+  })()`, 'M4 split-mode cloud live activity banner');
+
+  const activityFinishedAt = new Date().toISOString();
+  webContents.send('workbench:ai-activity', {
+    activeRun: null,
+    latestTrace: {
+      id: 'tr_smoke_cli_latest',
+      taskType: 'patrol_summary',
+      taskLabel: 'AI 巡检总结',
+      accountId: '101',
+      repoKey: null,
+      repoName: '',
+      providerId: 'smoke-cli',
+      providerName: 'Codex CLI',
+      providerKind: 'cli',
+      providerTarget: 'codex exec',
+      status: 'ok',
+      startedAt: activityStartedAt,
+      finishedAt: activityFinishedAt,
+      durationMs: 1234,
+      parsedSummary: 'synthetic live board trace',
+      error: null,
+    },
+  });
+  await waitFor(`(() => {
+    const latest = document.querySelector('.wb-ai-latest-trace');
+    return Boolean(latest
+      && latest.textContent.includes('最近：成功 · AI 巡检总结')
+      && !document.querySelector('[data-testid="ai-activity-banner"]'));
+  })()`, 'M4 latest CLI trace summary after run finishes');
+
+  await waitFor(activate('概览'), 'M4 overview control after split trace and live board checks');
+  await waitFor(`document.querySelector('.wb-overview-shell') != null`, 'M4 overview layout restored');
 
   // M2 real interaction chain: enable contracts -> generate rule jobs -> verify disk -> reject/snooze -> rescan without resurrection.
   await waitFor(activate('前往开启托管契约'), 'M4 zero-managed banner opens contracts tab');

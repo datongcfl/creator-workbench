@@ -43,7 +43,29 @@ function readJson(file, fallback, validate = isRecord) {
   if (!valid) throw new StorageReadError(file, 'shape');
   return value;
 }
-function writeJson(file, value, validate = isRecord, { preserveBackup = false } = {}) {
+class StorageWriteError extends Error {
+  constructor(code, message, options) {
+    // Electron preserves the message across IPC, but not custom Error fields.
+    super(`${code}|${message}`, options);
+    this.code = code;
+  }
+}
+let writeScope = null;
+function trackWrite(stage) {
+  // A nested file save also belongs to the surrounding account transaction.
+  for (let scope = writeScope; scope; scope = scope.parent) scope[stage] = true;
+}
+function releaseError(scope, completed) {
+  const recovery = '请先刷新核对实际数据，不要直接重试；若锁仍异常，退出所有工作台进程后检查写入锁。';
+  if (scope.uncertain || (!completed && scope.committed)) {
+    return new StorageWriteError('STORAGE_WRITE_UNCERTAIN', `无法确认本次操作是否完整保存，且写入锁收尾异常。${recovery}`);
+  }
+  if (scope.committed) {
+    return new StorageWriteError('STORAGE_COMMITTED_LOCK_ERROR', `本次文件写入已保存，但写入锁收尾异常。${recovery}`);
+  }
+  return new StorageWriteError('STORAGE_LOCK_ERROR', `本次未提交新的数据文件，写入锁收尾异常。${recovery}`);
+}
+function writeJsonUnlocked(file, value, validate = isRecord, { preserveBackup = false, backupTransform = null } = {}) {
   readJson(file, null, validate);
   if (!validate(value)) throw new Error('拒绝保存无效配置');
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -56,10 +78,22 @@ function writeJson(file, value, validate = isRecord, { preserveBackup = false } 
     try { fs.writeFileSync(fd, JSON.stringify(value, null, 2), 'utf8'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     if (fs.existsSync(file)) {
-      fs.copyFileSync(file, backup, preserveBackup ? fs.constants.COPYFILE_EXCL : 0);
+      if (backupTransform) {
+        const protectedBytes = backupTransform(fs.readFileSync(file, 'utf8'));
+        fs.writeFileSync(backup, protectedBytes, { flag: preserveBackup ? 'wx' : 'w', mode: 0o600 });
+      } else {
+        fs.copyFileSync(file, backup, preserveBackup ? fs.constants.COPYFILE_EXCL : 0);
+      }
       newBackup = preserveBackup;
     }
-    renameWithRetry(temp, file);
+    try { renameWithRetry(temp, file); }
+    catch (err) {
+      // If replacement throws, a simultaneous lock failure must not turn the
+      // unresolved outcome into a claim that the original still exists.
+      trackWrite('uncertain');
+      throw err;
+    }
+    trackWrite('committed');
   } catch (err) {
     if (newBackup) {
       try { fs.rmSync(backup, { force: true }); } catch { /* Preserve primary error */ }
@@ -73,4 +107,102 @@ function writeJson(file, value, validate = isRecord, { preserveBackup = false } 
     }
   }
 }
-module.exports = { readJson, writeJson, isRecord, StorageReadError, renameWithRetry };
+// One cross-process lock protocol for every guarded JSON writer. Mutations must
+// acquire it before reading their current value, not only around the rename.
+const heldLocks = new Set();
+function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
+  const absolute = path.resolve(file);
+  fs.mkdirSync(path.dirname(absolute), { recursive: true });
+  const realFile = path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute));
+  if (heldLocks.has(realFile)) return mutate(); // Synchronous nested save only.
+  const lock = `${realFile}.write-lock`;
+  const owner = path.join(lock, 'owner.json');
+  const gate = `${lock}.gate`;
+  const token = crypto.randomBytes(16).toString('hex');
+  const deadline = Date.now() + timeoutMs;
+  const busy = () => new StorageWriteError('STORAGE_BUSY', '未取得写入锁，本次未提交文件。请核对当前数据；若锁仍异常，退出所有工作台进程后检查写入锁。');
+  // Acquisition, release and dead-owner recovery share this same short-lived
+  // coordinator. If a process dies INSIDE the coordinator, fail closed rather
+  // than guessing that a newer lock owner may be removed safely.
+  const coordinate = (operation, until = deadline) => {
+    for (;;) {
+      try { fs.mkdirSync(gate, { mode: 0o700 }); break; }
+      catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        if (Date.now() >= until) throw busy();
+        waitSync(10);
+      }
+    }
+    try { return operation(); }
+    finally { fs.rmdirSync(gate); }
+  };
+  for (;;) {
+    const acquired = coordinate(() => {
+      try {
+        fs.mkdirSync(lock, { mode: 0o700 });
+        try { fs.writeFileSync(owner, JSON.stringify({ pid: process.pid, token }), { flag: 'wx', mode: 0o600 }); }
+        catch (error) { try { fs.rmdirSync(lock); } catch {} throw error; }
+        return true;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        try {
+          const entry = JSON.parse(fs.readFileSync(owner, 'utf8'));
+          let dead = false;
+          if (Number.isSafeInteger(entry.pid) && entry.pid > 0) {
+            try { process.kill(entry.pid, 0); } catch (err) { dead = err.code === 'ESRCH'; }
+          }
+          if (dead) { fs.unlinkSync(owner); fs.rmdirSync(lock); }
+        } catch { /* Unverifiable ownership: never guess by age. */ }
+        return false;
+      }
+    });
+    if (acquired) break;
+    if (Date.now() >= deadline) throw busy();
+    waitSync(10);
+  }
+  heldLocks.add(realFile);
+  const scope = { parent: writeScope, committed: false, uncertain: false };
+  writeScope = scope;
+  let completed = false;
+  try {
+    const result = mutate();
+    if (result && typeof result.then === 'function') throw new Error('数据写入事务必须同步完成');
+    completed = true;
+    return result;
+  } catch (error) {
+    if (scope.committed && error?.code !== 'STORAGE_WRITE_UNCERTAIN') {
+      // A downstream failure (e.g. another file's lock) cannot say that no
+      // data was saved: this transaction already replaced at least one file.
+      throw new StorageWriteError('STORAGE_WRITE_UNCERTAIN',
+        '本次操作至少有一项数据已保存，未能确认全部保存。请先刷新核对实际数据，不要直接重试。',
+        { cause: error });
+    }
+    throw error;
+  } finally {
+    writeScope = scope.parent;
+    heldLocks.delete(realFile);
+    try {
+      // Give release its own budget: a successful mutation may already have
+      // consumed the entire acquisition budget before a contender appears.
+      coordinate(() => {
+        const entry = JSON.parse(fs.readFileSync(owner, 'utf8'));
+        if (entry.pid !== process.pid || entry.token !== token) throw busy();
+        fs.unlinkSync(owner);
+        fs.rmdirSync(lock);
+      }, Date.now() + timeoutMs);
+    } catch {
+      throw releaseError(scope, completed);
+    }
+  }
+}
+function writeJson(file, value, validate = isRecord, options = {}) {
+  return withFileLock(file, () => writeJsonUnlocked(file, value, validate, options));
+}
+function updateJson(file, fallback, validate, mutate, options = {}) {
+  return withFileLock(file, () => {
+    const value = mutate(readJson(file, fallback, validate));
+    writeJsonUnlocked(file, value, validate, options);
+    return value;
+  });
+}
+module.exports = { readJson, writeJson, updateJson, withFileLock, isRecord, StorageReadError, renameWithRetry };

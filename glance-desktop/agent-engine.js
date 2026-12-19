@@ -6,7 +6,7 @@ const mcpClient = require('./mcp-client');
 const { killProcessTree, resolveSafeCommand } = require('./process-utils');
 const { extractJsonSafe } = require('./json-extract');
 const beta = require('./beta-policy');
-const { readJson, writeJson } = require('./guarded-json');
+const { readJson, writeJson, withFileLock } = require('./guarded-json');
 const { validModels } = require('./storage-schema');
 const { AiTraceStore, redactSensitiveText, requireAccountId } = require('./ai-trace');
 
@@ -217,20 +217,75 @@ class AgentEngine {
   _normalizeProviderForStorage(provider) {
     if (!provider || typeof provider !== 'object') return provider;
     const { apiKey, apiKeyEncrypted, ...rest } = provider;
-    if (provider.kind === 'cli') return rest;
+    if (provider.kind === 'cli') {
+      if (apiKey || apiKeyEncrypted) throw new Error('不支持迁移历史 CLI 凭据，原文件与备份未改动；请先核实其用途。');
+      return rest;
+    }
     if (typeof apiKey === 'string' && apiKey) {
-      if (this.safeStorage) {
-        return {
-          ...rest,
-          apiKeyEncrypted: this.safeStorage.encryptString(apiKey).toString('base64'),
-        };
+      if (!this._secureStorageAvailable()) {
+        throw new Error('系统安全存储不可用，未保存密钥；不会退回明文。');
       }
-      return { ...rest, apiKey };
+      try {
+        const encrypted = this.safeStorage.encryptString(apiKey);
+        if (!Buffer.isBuffer(encrypted) || !encrypted.length) throw new Error('无效加密结果');
+        return { ...rest, apiKeyEncrypted: encrypted.toString('base64') };
+      } catch {
+        throw new Error('系统安全存储加密失败，未保存密钥；原文件未改动。');
+      }
     }
     if (typeof apiKeyEncrypted === 'string' && apiKeyEncrypted) {
       return { ...rest, apiKeyEncrypted };
     }
     return rest;
+  }
+
+  _secureStorageAvailable() {
+    const storage = this.safeStorage;
+    try {
+      return Boolean(storage && typeof storage.encryptString === 'function' &&
+        (typeof storage.isEncryptionAvailable !== 'function' || storage.isEncryptionAvailable()) &&
+        (typeof storage.getSelectedStorageBackend !== 'function' || storage.getSelectedStorageBackend() !== 'basic_text'));
+    } catch { return false; }
+  }
+
+  inspectLegacyCredentials() {
+    const cfg = readJson(this.modelsPath, {}, validModels);
+    const providers = Array.isArray(cfg.providers) ? cfg.providers : [];
+    const backups = fs.existsSync(this.userDataDir)
+      ? fs.readdirSync(this.userDataDir).filter(name => /^ai-models\.json(?:\..+)?\.bak$/.test(name)).map(name => {
+          const file = path.join(this.userDataDir, name);
+          try {
+            const value = readJson(file, {}, validModels);
+            return { file, plaintextProviders: (value.providers || []).filter(p => typeof p.apiKey === 'string' && p.apiKey).length, readable: true };
+          } catch { return { file, plaintextProviders: null, readable: false }; }
+        }) : [];
+    return {
+      file: this.modelsPath,
+      plaintextProviders: providers.filter(p => typeof p.apiKey === 'string' && p.apiKey.length > 0).length,
+      secureStorageAvailable: this._secureStorageAvailable(),
+      // Existing backups are never rewritten or deleted without a separate decision.
+      existingBackupPresent: fs.existsSync(this.modelsPath + '.bak'),
+      backups,
+    };
+  }
+
+  migrateLegacyCredentials({ confirmed = false } = {}) {
+    if (confirmed !== true) throw new Error('必须明确确认后才迁移历史明文凭据');
+    if (!this._secureStorageAvailable()) throw new Error('系统安全存储不可用，未迁移历史凭据');
+    return withFileLock(this.modelsPath, () => {
+      const cfg = readJson(this.modelsPath, {}, validModels);
+      if ((cfg.providers || []).some(p => p.kind === 'cli' && (p.apiKey || p.apiKeyEncrypted))) {
+        throw new Error('不支持迁移历史 CLI 凭据，原文件与备份未改动；请先核实其用途。');
+      }
+      const protect = value => ({ ...value, providers: (value.providers || []).map(p => this._normalizeProviderForStorage(p)) });
+      if (!(cfg.providers || []).some(p => typeof p.apiKey === 'string' && p.apiKey)) return this.inspectLegacyCredentials();
+      const encrypted = protect(cfg);
+      writeJson(this.modelsPath, encrypted, validModels, {
+        preserveBackup: true,
+        backupTransform: raw => JSON.stringify(protect(JSON.parse(raw)), null, 2),
+      });
+      return this.inspectLegacyCredentials();
+    });
   }
 
   readModelsConfig() {
@@ -269,13 +324,20 @@ class AgentEngine {
   }
 
   writeModelsConfig(cfg) {
+    const inventory = this.inspectLegacyCredentials();
+    if (inventory.plaintextProviders) {
+      throw new Error('检测到历史明文凭据；请先确认迁移，原文件及备份未改动。');
+    }
     const storageCfg = {
       ...cfg,
       providers: Array.isArray(cfg.providers)
         ? cfg.providers.map((provider) => this._normalizeProviderForStorage(provider))
         : [],
     };
-    writeJson(this.modelsPath, storageCfg, validModels);
+    // Never overwrite a historical plaintext/unreadable backup as an incidental
+    // side effect of a settings change. New snapshots contain current ciphertext.
+    const preserveBackup = inventory.backups.some(file => !file.readable || file.plaintextProviders > 0);
+    writeJson(this.modelsPath, storageCfg, validModels, { preserveBackup });
   }
 
   readUsage() {
@@ -1362,6 +1424,13 @@ class AgentEngine {
       };
     }
   }
+}
+
+for (const name of ['saveModelProvider', 'deleteModelProvider', 'setActiveModel', 'updateAgentSettings', 'writeModelsConfig']) {
+  const original = AgentEngine.prototype[name];
+  AgentEngine.prototype[name] = function (...args) {
+    return withFileLock(this.modelsPath, () => original.apply(this, args));
+  };
 }
 
 module.exports = { AgentEngine, PROVIDER_PRESETS, KNOWN_CLI_TEMPLATES };

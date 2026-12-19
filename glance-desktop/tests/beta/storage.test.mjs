@@ -36,15 +36,30 @@ test('valid old note retains extra fields and produces backup', (t) => {
   assert.equal(readJson(file, {}, validRepoMeta).sample.extra, 'keep');
   assert.equal(fs.readdirSync(path.dirname(file)).some((n) => n.endsWith('.tmp')), false);
 });
-test('updating valid old model settings retains provider and unknown fields', (t) => {
+test('updating legacy plaintext model settings fails closed without copying credentials', (t) => {
   const dir = scratch(t), file = path.join(dir, 'ai-models.json');
   const before = { activeId: 'demo', providers: [{ id: 'demo', kind: 'api', apiKey: 'synthetic-key', model: 'synthetic-model' }], oldExtension: { keep: true } };
+  const bytes = JSON.stringify(before);
+  fs.writeFileSync(file, bytes);
+  assert.throws(() => new AgentEngine(dir).updateAgentSettings({ dailyLimit: 20 }), /历史明文凭据/);
+  assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).providers, before.providers);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).oldExtension, before.oldExtension);
+  assert.equal(fs.existsSync(file + '.bak'), false);
+});
+test('updating protected model settings retains provider, extension, settings and protected backup', (t) => {
+  const dir = scratch(t), file = path.join(dir, 'ai-models.json');
+  const storage = { encryptString: text => Buffer.from('enc:' + text), decryptString: buf => buf.toString().slice(4) };
+  const before = { activeId: 'demo', providers: [{ id: 'demo', kind: 'api', apiKeyEncrypted: Buffer.from('enc:synthetic-key').toString('base64'), model: 'synthetic-model' }], oldExtension: { keep: true } };
   fs.writeFileSync(file, JSON.stringify(before));
-  new AgentEngine(dir).updateAgentSettings({ dailyLimit: 20 });
+  new AgentEngine(dir, '', '', { safeStorage: storage }).updateAgentSettings({ dailyLimit: 20 });
   const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(after.dailyLimit, 20);
   assert.deepEqual(after.providers, before.providers);
   assert.deepEqual(after.oldExtension, before.oldExtension);
   assert.equal(fs.readFileSync(file + '.bak', 'utf8'), JSON.stringify(before));
+  assert.equal(fs.readFileSync(file, 'utf8').includes('synthetic-key'), false);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8').includes('synthetic-key'), false);
 });
 test('appearance save rejects damaged preferences and gives recovery path', (t) => {
   const file = path.join(scratch(t), 'workbench-prefs.json');

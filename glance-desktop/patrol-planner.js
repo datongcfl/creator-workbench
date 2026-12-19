@@ -3,12 +3,13 @@ const { extractJsonSafe } = require('./json-extract');
 const {
   SCOPES,
   PRIORITIES,
-  MAX_JOBS,
+  projectMaintenanceJobs: trimJobs,
   MAX_BASELINE_FINGERPRINTS,
   REPO_KEY_RE,
   GATE_LEVELS,
   PART_STANCES,
   readAccountMemory,
+  withAccountMemoryWrite,
   readMemoryFile,
   writeMemoryFile,
   savePartCatalogItem,
@@ -295,28 +296,6 @@ function withTimeout(promise, timeoutMs, onTimeout = null) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function trimJobs(list) {
-  if (list.length <= MAX_JOBS) return list;
-  const entries = list.map((job, index) => ({ job, index }));
-  const drop = new Set();
-  const terminal = entries
-    .filter(({ job }) => TERMINAL_STATUSES.has(job.status))
-    .sort((a, b) => Date.parse(a.job.updatedAt) - Date.parse(b.job.updatedAt) || a.index - b.index);
-  for (const entry of terminal) {
-    if (entries.length - drop.size <= MAX_JOBS) break;
-    drop.add(entry.index);
-  }
-  if (entries.length - drop.size > MAX_JOBS) {
-    const remaining = entries
-      .filter(({ index }) => !drop.has(index))
-      .sort((a, b) => Date.parse(a.job.createdAt) - Date.parse(b.job.createdAt) || a.index - b.index);
-    for (const entry of remaining) {
-      if (entries.length - drop.size <= MAX_JOBS) break;
-      drop.add(entry.index);
-    }
-  }
-  return list.filter((_, index) => !drop.has(index));
-}
 
 function normalizeAiJobs(parsedJobs, contextsByKey, candidates, options = {}) {
   const { hiddenByRule = () => false, hiddenCandidates = [], nowMs = Date.now() } = options;
@@ -727,6 +706,7 @@ async function generatePatrolJobs(options = {}) {
   }
 
   checkCancelled();
+  return withAccountMemoryWrite(userDataDir, accountId, () => {
   const latestMemory = readAccountMemory(userDataDir, accountId);
   const latestPolicies = latestMemory.policies?.byRepo || {};
   const latestRules = latestMemory.rules?.rules || [];
@@ -942,7 +922,7 @@ async function generatePatrolJobs(options = {}) {
 
   checkCancelled();
   if (jobsChanged) {
-    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmedJobs });
+    writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs });
   }
   if (baselineUpdated && nextBaseline) {
     writeMemoryFile(userDataDir, accountId, 'baseline', nextBaseline);
@@ -972,6 +952,7 @@ async function generatePatrolJobs(options = {}) {
     traceId: aiTraceId,
     aiError,
   };
+  });
 }
 
 const JOB_TRANSITIONS = Object.freeze({
@@ -1091,7 +1072,9 @@ function persistWorkOrder({ userDataDir, accountId }, {
   updateFields,
   createFields,
 }) {
-  const jobs = [...(jobStore.jobs || [])];
+  return withAccountMemoryWrite(userDataDir, accountId, () => {
+  const latestStore = readMemoryFile(userDataDir, accountId, 'jobs');
+  const jobs = [...latestStore.jobs];
   const active = jobs.find((job) => job.fingerprint === fingerprint && ACTIVE_STATUSES.has(job.status));
   if (active) {
     const brief = { ...active.brief, contextSummary, proposedSteps, guardrailsApplied, verifyCommands };
@@ -1108,7 +1091,7 @@ function persistWorkOrder({ userDataDir, accountId }, {
     const nextJobs = jobs.map((job) => (job.id === active.id ? updated : job));
     checkCancelled();
     writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
-    return { job: updated, jobs: nextJobs, deduplicated: true };
+    return { job: updated, jobs: trimJobs(nextJobs), deduplicated: true };
   }
   const brief = { contextSummary, proposedSteps, guardrailsApplied, verifyCommands, handoffPrompt: '' };
   const job = {
@@ -1129,8 +1112,9 @@ function persistWorkOrder({ userDataDir, accountId }, {
   jobs.push(job);
   const trimmed = trimJobs(jobs);
   checkCancelled();
-  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: trimmed });
+  writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs });
   return { job, jobs: trimmed, deduplicated: false };
+  });
 }
 
 async function createPartIntegrationJob(options = {}) {
@@ -1420,7 +1404,7 @@ function updateMaintenanceJob({ userDataDir, accountId, jobId, status, feedbackN
   const nextJobs = jobEnvelope.jobs.map((job) => (job.id === jobId ? updatedJob : job));
   writeMemoryFile(userDataDir, accountId, 'jobs', { version: 1, jobs: nextJobs });
   return {
-    jobs: nextJobs,
+    jobs: trimJobs(nextJobs),
     guardrails: { global: nextGuardrails.global, byRepo: nextGuardrails.byRepo },
     partsCatalog,
   };
@@ -1449,3 +1433,5 @@ module.exports = {
   updateMaintenanceJob,
   REPO_KEY_RE,
 };
+
+module.exports.updateMaintenanceJob = (options) => withAccountMemoryWrite(options.userDataDir, options.accountId, () => updateMaintenanceJob(options));

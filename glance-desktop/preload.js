@@ -51,10 +51,15 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
     ipcRenderer.on('workbench:dashboard-repos', listener);
     return () => ipcRenderer.removeListener('workbench:dashboard-repos', listener);
   },
+  onScheduledDashboard: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('workbench:scheduled-dashboard', listener);
+    return () => ipcRenderer.removeListener('workbench:scheduled-dashboard', listener);
+  },
   getInbox: () => ipcRenderer.invoke('workbench:get-inbox'),
   getInboxDetail: (params) => ipcRenderer.invoke('workbench:get-inbox-detail', params),
   reviewInboxItem: (params) => ipcRenderer.invoke('workbench:review-inbox-item', params),
-  runPatrol: (deep, forceRefresh = false) => ipcRenderer.invoke('workbench:run-patrol', deep, Boolean(forceRefresh)),
+  runPatrol: (deep, forceRefresh = false, providerId) => ipcRenderer.invoke('workbench:run-patrol', deep, Boolean(forceRefresh), providerId),
   huntParts: (params) => ipcRenderer.invoke('workbench:hunt-parts', params),
   getPartsCatalog: () => ipcRenderer.invoke('workbench:get-parts-catalog'),
   savePartCatalogItem: (input) => ipcRenderer.invoke('workbench:save-part-catalog-item', input),

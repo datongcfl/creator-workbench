@@ -1,3 +1,5 @@
+const { randomUUID } = require('node:crypto');
+
 // Rule-only projection shared by the dashboard batch and the standalone bridge scan.
 function daysSince(iso, now) {
   const ms = Date.parse(iso);
@@ -5,7 +7,7 @@ function daysSince(iso, now) {
   return Math.max(0, Math.floor((now - ms) / 86400000));
 }
 
-function buildPatrolSnapshot(owner, reposMeta, inboxMeta, now = Date.now) {
+function buildPatrolSnapshot(owner, reposMeta, inboxMeta, now = Date.now, { displayLimit = 24 } = {}) {
   const repos = reposMeta.data.items;
   const inbox = inboxMeta.data;
   const findings = [];
@@ -82,14 +84,16 @@ function buildPatrolSnapshot(owner, reposMeta, inboxMeta, now = Date.now) {
     : freshTimes[freshTimes.length - 1] || new Date(now()).toISOString();
 
   const sourceTruncated = Boolean(reposMeta.data.truncated || inbox.truncated || reposMeta.data.partial || inbox.partial);
-  const findingsTruncated = findings.length > 24;
+  const returnedFindingsCount = Math.min(findings.length, displayLimit ?? findings.length);
+  const findingsTruncated = returnedFindingsCount < findings.length;
   const truncated = Boolean(sourceTruncated || findingsTruncated);
   const truncationWarning =
     [inbox.truncationWarning, reposMeta.data.truncationWarning,
-      findingsTruncated ? `巡检仅展示前 24 条（共 ${findings.length} 条）` : null].filter(Boolean).join('；') || null;
+      findingsTruncated ? `巡检仅展示前 ${returnedFindingsCount} 条（共 ${findings.length} 条）` : null].filter(Boolean).join('；') || null;
 
   const urgentCount = findings.filter((f) => f.priority === 'P0').length;
   return {
+    batchId: randomUUID(),
     checkedAt,
     stale,
     staleError,
@@ -104,8 +108,8 @@ function buildPatrolSnapshot(owner, reposMeta, inboxMeta, now = Date.now) {
     reportedOpenIssues: inbox.issueTotalCount ?? null,
     urgentCount,
     totalFindingsCount: findings.length,
-    returnedFindingsCount: Math.min(24, findings.length),
-    findings: findings.slice(0, 24),
+    returnedFindingsCount,
+    findings: findings.slice(0, returnedFindingsCount),
   };
 }
 

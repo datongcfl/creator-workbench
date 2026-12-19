@@ -6,7 +6,7 @@ const mcpClient = require('./mcp-client');
 const { killProcessTree, resolveSafeCommand } = require('./process-utils');
 const { extractJsonSafe } = require('./json-extract');
 const beta = require('./beta-policy');
-const { readJson, writeJson, withFileLock } = require('./guarded-json');
+const { readJson, writeJson, updateJson, withFileLock } = require('./guarded-json');
 const { validModels } = require('./storage-schema');
 const { AiTraceStore, redactSensitiveText, requireAccountId } = require('./ai-trace');
 
@@ -188,7 +188,6 @@ class AgentEngine {
     this.modelsPath = path.join(userDataDir, 'ai-models.json');
     this.usagePath = path.join(userDataDir, 'agent-usage.json');
     this.safeStorage = safeStorage !== undefined ? safeStorage : detectSafeStorage();
-    this._usageCache = null;
     this.lastModelsReadError = null;
   }
 
@@ -346,32 +345,33 @@ class AgentEngine {
     return { ...parsed, date: today, calls: parsed.date === today ? parsed.calls : 0 };
   }
 
-  writeUsage(usage) {
-    const previous = readJson(this.usagePath, {}, (value) => Object.keys(value).length === 0 || validUsage(value));
-    writeJson(this.usagePath, { ...previous, ...usage }, validUsage);
-    this._usageCache = usage;
+  updateUsage(change) {
+    const date = todayStr();
+    return updateJson(this.usagePath, { date, calls: 0, lastPatrolAt: null }, validUsage, (previous) => {
+      const current = { ...previous, date, calls: previous.date === date ? previous.calls : 0 };
+      return change(current);
+    });
   }
 
-  incrementUsage() {
-    const today = todayStr();
-    const base =
-      this._usageCache && this._usageCache.date === today
-        ? this._usageCache
-        : this.readUsage();
-    const next = {
-      date: today,
-      calls: (Number(base.calls) || 0) + 1,
-      lastPatrolAt: base.lastPatrolAt || null,
-    };
-    this.writeUsage(next);
-    return next;
+  writeUsage(usage) {
+    return this.updateUsage(current => ({ ...current, ...usage }));
+  }
+
+  reserveProviderAttempt(dailyLimit) {
+    return this.updateUsage(current => {
+      if (current.calls >= dailyLimit) {
+        const error = new Error(`今日 AI 调用已达上限（${dailyLimit} 次），可在接入中心调高额度或明日重置`);
+        error.code = 'AI_QUOTA_EXHAUSTED';
+        throw error;
+      }
+      // This is a reservation for an outbound attempt, not a success count.
+      return { ...current, calls: current.calls + 1 };
+    });
   }
 
   recordPatrolTime() {
-    const usage = this.readUsage();
-    usage.lastPatrolAt = new Date().toISOString();
-    this.writeUsage(usage);
-    return usage.lastPatrolAt;
+    const startedAt = new Date().toISOString();
+    return this.updateUsage(current => ({ ...current, lastPatrolAt: startedAt })).lastPatrolAt;
   }
 
   detectLocalClis() {
@@ -538,13 +538,6 @@ class AgentEngine {
         return;
       }
 
-      const cfg = this.readModelsConfig();
-      const usage = this.readUsage();
-      if (usage.calls >= cfg.dailyLimit) {
-        reject(new Error(`今日 AI 调用已达上限（${cfg.dailyLimit} 次），可在接入中心调高额度`));
-        return;
-      }
-
       const fullPrompt = `${systemPrompt}\n\n${userPrompt}`.trim();
       const sandboxDir = ensureCliSandboxDir();
       const baseArgs = Array.isArray(provider.args) ? [...provider.args] : [];
@@ -625,21 +618,29 @@ class AgentEngine {
         spawnArgs.push('-p');
       }
 
-      let launch;
+      const cleanTempFiles = () => {
+        for (const file of [tempOutFile, tempMsgFile]) {
+          if (!file) continue;
+          try { fs.unlinkSync(file); } catch { /* Best-effort cleanup of staged CLI input/output. */ }
+        }
+      };
+      let child;
       try {
-        launch = resolveSafeCommand(provider.command, spawnArgs);
+        const launch = resolveSafeCommand(provider.command, spawnArgs);
+        if (signal?.aborted) throw new Error('已中止本轮调用');
+        this.reserveProviderAttempt(this.readModelsConfig().dailyLimit);
+        child = spawn(launch.command, launch.args, {
+          cwd: sandboxDir,
+          env: { ...process.env, ...launch.env },
+          windowsHide: true,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
       } catch (err) {
+        cleanTempFiles();
         reject(err);
         return;
       }
-
-      const child = spawn(launch.command, launch.args, {
-        cwd: sandboxDir,
-        env: { ...process.env, ...launch.env },
-        windowsHide: true,
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
 
       let stdout = '';
       let stderr = '';
@@ -671,20 +672,7 @@ class AgentEngine {
             // Ignore
           }
         }
-        if (tempOutFile) {
-          try {
-            fs.unlinkSync(tempOutFile);
-          } catch {
-            // Ignore temp cleanup error
-          }
-        }
-        if (tempMsgFile) {
-          try {
-            fs.unlinkSync(tempMsgFile);
-          } catch {
-            // Ignore temp cleanup error
-          }
-        }
+        cleanTempFiles();
       };
 
       if (signal) {
@@ -765,7 +753,6 @@ class AgentEngine {
           reject(error);
           return;
         }
-        this.incrementUsage();
         resolve(reply);
       });
 
@@ -792,11 +779,7 @@ class AgentEngine {
       throw new Error('模型 Base URL 仅允许 https://，本地调试仅允许 http://127.0.0.1 或 http://localhost');
     }
 
-    const cfg = this.readModelsConfig();
-    const usage = this.readUsage();
-    if (usage.calls >= cfg.dailyLimit) {
-      throw new Error(`今日 AI 调用已达上限（${cfg.dailyLimit} 次），可在接入中心调高额度或明日重置`);
-    }
+    this.reserveProviderAttempt(this.readModelsConfig().dailyLimit);
 
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -841,7 +824,6 @@ class AgentEngine {
         throw new Error('模型返回内容为空');
       }
 
-      this.incrementUsage();
       return rawContent;
     } catch (err) {
       if (signal?.aborted) {
@@ -1002,7 +984,7 @@ class AgentEngine {
     if (!forceAi) {
       return ruleResult;
     }
-    const provider = options.provider || this.getActiveProvider();
+    const provider = Object.hasOwn(options, 'provider') ? options.provider : this.getActiveProvider();
     if (!provider) {
       const message = '未配置默认模型或本机 CLI，仅展示本地规则预审';
       const nowIso = new Date().toISOString();
@@ -1202,7 +1184,7 @@ class AgentEngine {
       throw new Error('缺少有效账号 ID，已拒绝将账号巡检内容写入机器级轨迹');
     }
     const accountId = requireAccountId(options.accountId);
-    const provider = options.provider || this.getActiveProvider();
+    const provider = Object.hasOwn(options, 'provider') ? options.provider : this.getActiveProvider();
     if (!provider) {
       return { ...patrolData, aiSummary: null, aiError: '未配置默认模型或本机 CLI，已展示规则巡检结果' };
     }
@@ -1226,6 +1208,8 @@ class AgentEngine {
     const baseTrace = {
       taskType: 'patrol_summary',
       taskLabel: 'AI 巡检总结',
+      scanBatchId: patrolData.batchId,
+      scanCheckedAt: patrolData.checkedAt,
       accountId,
       repoKey: null,
       repoName: '',

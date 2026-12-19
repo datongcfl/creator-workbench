@@ -54,11 +54,11 @@ function component(name, api = {}) {
   const otherModules = new Proxy(globals, { get: (o, k) => k in o ? o[k] : String(k) });
   const listeners = new Map();
   const localModuleCache = new Map();
-  const localModuleIds = new Set(['./PatrolJobCard', './PatrolContractsView', './PatrolGuardrailsView', './patrol-ui']);
+  const localModuleIds = new Set(['./PatrolJobCard', './PatrolContractsView', './PatrolGuardrailsView', './patrol-ui', './patrol-policy-queue', './components/patrol-policy-queue']);
   const sandboxFor = (mod, fromFilename) => ({
     module: mod, exports: mod.exports,
     require: id => resolveRequire(id, fromFilename),
-    window: { workbenchAPI: api, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
+    window: { workbenchAPI: api, setInterval, clearInterval, addEventListener: (n, f) => listeners.set(n, f), removeEventListener: n => listeners.delete(n) },
     document: { activeElement: null, documentElement: { style: {} } }, Error, Date, console, setTimeout,
   });
   const resolveRequire = (id, fromFilename) => {
@@ -88,6 +88,7 @@ function component(name, api = {}) {
     async effects() { while (pending.length) pending.shift()(); await tick(); },
     unmount() { for (const slot of slots) slot?.cleanup?.(); },
     listeners,
+    module: id => resolveRequire(id, filename),
   };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -780,12 +781,14 @@ test('patrol policy saves serialize and rapid scope chips keep both changes', as
   chip('功能').props.onClick();
   await tick();
   assert.equal(calls.length, 1);
-  assert.deepEqual([...calls[0].patch.scopes], ['deps', 'bugfix']);
+  assert.deepEqual({ ...calls[0].patch }, { toggleScope: 'bugfix' });
   pending[0].resolve({ 'repo:1': { ...workspace.policies['repo:1'], scopes: ['deps', 'bugfix'] } });
   await tick();
   await tick();
   assert.equal(calls.length, 2);
-  assert.deepEqual([...calls[1].patch.scopes], ['deps', 'bugfix', 'feature']);
+  assert.deepEqual({ ...calls[1].patch }, { toggleScope: 'feature' });
+  tree = view.render(props);
+  assert.equal(chip('功能').props['aria-pressed'], true, 'the earlier save reply cannot roll back the newer queued intent');
   pending[1].resolve({ 'repo:1': { ...workspace.policies['repo:1'], scopes: ['deps', 'bugfix', 'feature'] } });
   await tick();
   tree = view.render(props);
@@ -952,6 +955,89 @@ test('App shares one snapshot across the inbox badge, inbox rows, repository lis
   assert.deepEqual(section('WorkspacePane').repos.map(row => row.id), ['2', '3'], 'late IPC cannot modify the committed batch');
 });
 
+test('PR04 policy queue remembers order across views and does not send queued edits after account stop', async () => {
+  const { createPatrolPolicyQueue } = component('App').module('./components/patrol-policy-queue');
+  const calls = [];
+  const queue = createPatrolPolicyQueue((id, patch) => {
+    const d = deferred(); calls.push({ ...d, id, patch }); return d.promise;
+  });
+  const id = 'repo:1010';
+  const fromFirstView = [];
+  const first = queue.subscribe(() => fromFirstView.push(queue.snapshot()[id]?.cadenceDays));
+  const a = queue.enqueue(id, { cadenceDays: 14 });
+  const b = queue.enqueue(id, { cadenceDays: 30 });
+  first();
+  const fromSecondView = [];
+  queue.subscribe(() => fromSecondView.push(queue.snapshot()[id]?.cadenceDays));
+  assert.equal(queue.snapshot()[id].cadenceDays, 30);
+  const c = queue.enqueue(id, { cadenceDays: 0 });
+  await tick();
+  assert.deepEqual(calls.map(x => x.patch.cadenceDays), [14]);
+  for (const [index, value] of [14, 30, 0].entries()) {
+    calls[index].resolve({ [id]: { cadenceDays: value, scopes: [], enabled: true } });
+    await tick();
+    assert.equal(queue.snapshot()[id]?.cadenceDays, 0);
+  }
+  assert.deepEqual(await Promise.all([a, b, c]), [true, true, true]);
+  assert.deepEqual(calls.map(x => x.patch.cadenceDays), [14, 30, 0]);
+  assert.deepEqual(fromFirstView, [14, 30]);
+  assert.ok(fromSecondView.every(value => value === 0));
+
+  const outstanding = queue.enqueue(id, { cadenceDays: 14 });
+  const whoMustNotWrite = queue.enqueue(id, { cadenceDays: 7 });
+  await tick();
+  queue.stop();
+  calls[3].resolve({ [id]: { cadenceDays: 14, scopes: [], enabled: true } });
+  assert.deepEqual(await Promise.all([outstanding, whoMustNotWrite]), [false, false]);
+  assert.equal(calls.length, 4);
+  assert.equal(queue.snapshot()[id], undefined);
+});
+
+test('PR04 scheduled scan commits one dashboard batch and cannot be undone by a late foreground reply', async () => {
+  const waits = [];
+  let onScheduled;
+  const unsub = () => noop;
+  const view = component('App', {
+    loadDashboardData: () => { const d = deferred(); waits.push(d); return d.promise; },
+    onDashboardRepos: unsub, onScheduledDashboard: fn => { onScheduled = fn; return noop; },
+    onState: unsub, onFocusSearch: unsub, onToggleAppearance: unsub,
+    requestState: noop, setRightHost: noop, getRepoMeta: async () => ({}), getModelConfig: async () => null,
+  });
+  const section = name => nodes(view.render()).find(n => n.type === name).props;
+  const nav = (value) => nodes(view.render()).find(n => n.props.label === '工作台功能区').props.onChange(value);
+  const badge = () => nodes(view.render()).find(n => n.props.value === 'inbox' && n.props.label === '审片').props['data-badge'];
+  const snap = (batchSequence, count) => ({
+    batchSequence, repos: { items: Array.from({ length: count }, (_, i) => ({ id: String(i + 1), name: 'synthetic-' + i })) },
+    summary: { totalRepos: count }, stars: { items: [] }, activity: { featured: [], events: [] },
+    inbox: { items: Array.from({ length: count }, (_, i) => ({ id: String(i + 1), title: 'synthetic-' + i, kind: 'pr' })),
+      prCount: count, issueCount: 0, totalCount: count }, patrol: { totalRepos: count, openPrs: count },
+    state: 'complete', dataError: null, inboxError: null,
+  });
+  view.render(); await view.effects();
+  waits[0].resolve(snap(1, 1)); await tick();
+  const olderForeground = section('TopBar').onRefreshData();
+  onScheduled(snap(3, 3)); await tick();
+  assert.equal(badge(), '3');
+  nav('patrol');
+  assert.equal(section('PatrolPane').dashboardSource.report.totalRepos, 3);
+  waits[1].resolve(snap(2, 2)); await olderForeground;
+  onScheduled(snap(1, 1)); await tick();
+  assert.equal(badge(), '3');
+  assert.equal(section('PatrolPane').dashboardSource.report.totalRepos, 3);
+  nav('repos');
+  assert.equal(section('WorkspacePane').repos.length, 3);
+  const newerForeground = section('TopBar').onRefreshData();
+  waits[2].resolve(snap(4, 4)); await newerForeground;
+  assert.equal(badge(), '4');
+  assert.equal(section('WorkspacePane').repos.length, 4);
+  const interruptedForeground = section('TopBar').onRefreshData();
+  onScheduled(snap(6, 6)); await tick();
+  waits[3].reject(new Error('synthetic delayed IPC failure'));
+  await interruptedForeground;
+  assert.equal(badge(), '6');
+  assert.equal(section('WorkspacePane').repos.length, 6, 'a late IPC failure without a batch number cannot discard the confirmed scheduled batch');
+});
+
 test('inbox distinguishes verified empty, filter empty, history, partial, and failed', async () => {
   const { view, props } = await inbox();
   const state = overrides => nodes(view.render({ ...props, ...overrides })).find(n => n.type === 'EmptyState');
@@ -1034,4 +1120,93 @@ test('a manual patrol failure cannot describe a newly committed healthy global s
   const recovered = view.render({ ...props, dashboardSource: { batch: second, report: second.patrol, error: null, pending: false } });
   assert.equal(nodes(recovered).some(n => typeof n.props.description === 'string' && /synthetic scan could not read its source/.test(n.props.description)), false);
   assert.equal(nodes(recovered).some(n => n.props.title === '本次巡检失败'), false);
+});
+
+
+test('PR04 each visible task cancels only its own ID, and the other remains after a completion', async () => {
+  const sent = [];
+  const view = component('AiEngineBar', { cancelAiRun: async id => { sent.push(id); return { cancelled: true, count: 1 }; } });
+  const run = (id, providerName) => ({ id, providerName, providerKind: 'cli', taskLabel: id, stepLabel: 'working', startedAt: new Date().toISOString(), status: 'running' });
+  const a = run('task-a', 'first');
+  const b = run('task-b', 'second');
+  const activity = (runs) => ({ activeRun: runs.at(-1) || null, activeRuns: runs, latestTrace: null });
+  const props = { aiActivity: activity([a,b]), onNotify: noop, config: null };
+  view.render(props); await view.effects();
+  let tree = view.render(props);
+  assert.equal(nodes(tree).filter(n => n.props['data-testid'] === 'ai-activity-banner').length, 2);
+  const banner = nodes(tree).find(n => n.props['data-run-id'] === 'task-a');
+  assert.match(text(banner), /first/);
+  await button(banner, '取消').props.onClick();
+  assert.deepEqual(sent, ['task-a']);
+  tree = view.render({ ...props, aiActivity: activity([b]) });
+  assert.equal(nodes(tree).some(n => n.props['data-run-id'] === 'task-a'), false);
+  assert.match(text(nodes(tree).find(n => n.props['data-run-id'] === 'task-b')), /second/);
+  view.unmount();
+});
+
+test('PR04 closing the process drawer during detail read permits a fresh list on reopening', async () => {
+  const pending = deferred();
+  let listReads = 0;
+  const make = (id) => ({ id, taskType: 'patrol_plan', taskLabel: id, status: 'ok',
+    startedAt: '2026-12-19T01:00:00Z', finishedAt: '2026-12-19T01:00:01Z', durationMs: 1000 });
+  const view = component('AiEngineBar', {
+    getAiTraces: async () => ({ items: [make(++listReads === 1 ? 'original-record' : 'new-record')], parseErrorCount: 0 }),
+    getAiTraceDetail: () => pending.promise,
+  });
+  const props = { config: null, aiActivity: { activeRun: null, activeRuns: [], latestTrace: null } };
+  view.render(props); await view.effects();
+  button(view.render(props), '过程记录').props.onClick();
+  view.render(props); await view.effects();
+  const detail = nodes(view.render(props)).find(n => n.props['data-testid'] === 'ai-trace-item').props.onClick();
+  assert.match(text(view.render(props)), /正在读取调用详情/);
+  button(view.render(props), '关闭').props.onClick();
+  view.render(props); await view.effects();
+  button(view.render(props), '过程记录').props.onClick();
+  view.render(props); await view.effects();
+  assert.match(text(view.render(props)), /new-record/);
+  pending.resolve(make('late-record')); await detail; await tick();
+  assert.match(text(view.render(props)), /new-record/);
+  assert.doesNotMatch(text(view.render(props)), /正在读取调用详情|late-record/);
+  view.unmount();
+});
+
+test('PR04 raw rule findings remain available without model or managed workspace and precede job stages', async () => {
+  const findings = Array.from({ length: 30 }, (_, i) => ({
+    id: 'finding-' + i, title: 'Raw finding ' + i, priority: i ? 'P1' : 'P0',
+    repo: 'fixture', reason: 'synthetic', targetUrl: 'https://github.com/test/fixture',
+  }));
+  const report = { batchId: 'new-scan', checkedAt: '2026-12-19T01:00:01Z', findings, totalRepos: 1 };
+  const view = component('PatrolPane', {
+    getPatrolWorkspace: async () => ({
+      policies: {}, rules: [], guardrails: { global: [], byRepo: {} }, jobs: [],
+      jobCounts: { ready: 2, dispatched: 3, accepted: 5 },
+    }),
+  });
+  const props = {
+    hasActiveModel: false, autoPatrolHours: 0, onNotify: noop, onOpenUrl: noop, onUpdateAutoPatrol: noop,
+    dashboardSource: { batch: { patrol: report }, report, error: null, pending: false },
+  };
+  view.render(props); await view.effects();
+  let tree = view.render(props);
+  assert.match(text(tree), /规则巡检发现.*Raw finding 0/);
+  assert.match(text(tree), /待派发\s+2.*已派发\s+3.*已完成\s+5/);
+  assert.ok(text(tree).indexOf('规则巡检发现') < text(tree).indexOf('待派发'));
+  assert.equal(nodes(tree).filter(n => n.props['data-testid'] === 'patrol-raw-finding').length, 24);
+  button(tree, '显示更多发现（已显示 24 / 30）').props.onClick();
+  tree = view.render(props);
+  assert.equal(nodes(tree).filter(n => n.props['data-testid'] === 'patrol-raw-finding').length, 30);
+  assert.match(text(tree), /Raw finding 29/);
+});
+
+test('PR04 an AI result retained when returning to Patrol is marked historical if the active scan changed', async () => {
+  const older = { batchId: 'older-scan', checkedAt: '2026-12-18T01:00:01Z', findings: [], totalRepos: 1 };
+  const newer = { ...older, batchId: 'newer-scan', checkedAt: '2026-12-18T01:30:01Z' };
+  const view = component('PatrolPane');
+  const ai = { generatedAt: '2026-12-18T01:00:18Z', report: older, aiSummary: 'kept output', providerName: 'fixture' };
+  const props = { hasActiveModel: false, autoPatrolHours: 0, onNotify: noop, onOpenUrl: noop, onUpdateAutoPatrol: noop, latestAiResult: ai };
+  const inspect = report => nodes(view.render({ ...props, dashboardSource: { report, batch: {}, error: null, pending: false } }));
+  const card = inspect(newer).find(n => n.props['data-testid'] === 'patrol-ai-conclusion');
+  assert.match(text(card), /生成时间.*扫描批次.*older-scan.*kept output/);
+  assert.ok(nodes(card).some(n => n.props.label === '历史 AI 结论'));
+  assert.ok(inspect(older).some(n => n.props.label === '本次 AI 结论'));
 });

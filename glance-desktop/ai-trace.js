@@ -96,7 +96,13 @@ function normalizeTraceEntry(entry) {
     : `tr_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
   const text = (value, key) => clipRedacted(value == null ? '' : value, LIMITS[key]);
   const repoKey = typeof entry.repoKey === 'string' && REPO_KEY_RE.test(entry.repoKey) ? entry.repoKey : null;
+  const scanBatchId = typeof entry.scanBatchId === 'string' && /^[0-9a-f-]{36}$/i.test(entry.scanBatchId)
+    ? entry.scanBatchId : null;
+  const scanCheckedAt = typeof entry.scanCheckedAt === 'string' && Number.isFinite(Date.parse(entry.scanCheckedAt))
+    ? entry.scanCheckedAt : null;
   return {
+    ...(scanBatchId ? { scanBatchId } : {}),
+    ...(scanCheckedAt ? { scanCheckedAt } : {}),
     id,
     taskType,
     taskLabel: clipRedacted(entry.taskLabel || taskType, 120),
@@ -124,6 +130,8 @@ function toTraceSummary(entry) {
   const normalized = entry && entry.taskType && entry.status ? normalizeTraceEntry(entry) : entry;
   return {
     id: normalized.id,
+    ...(normalized.scanBatchId ? { scanBatchId: normalized.scanBatchId } : {}),
+    ...(normalized.scanCheckedAt ? { scanCheckedAt: normalized.scanCheckedAt } : {}),
     taskType: normalized.taskType,
     taskLabel: normalized.taskLabel,
     accountId: normalized.accountId,

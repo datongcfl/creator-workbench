@@ -88,10 +88,13 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
 }) => {
   const [localConfig, setLocalConfig] = useState<ModelConfigPublic | null>(config ?? null);
   const [switching, setSwitching] = useState(false);
-  const [cancellingRun, setCancellingRun] = useState(false);
-  const [localActiveRun, setLocalActiveRun] = useState<AiActiveRun | null>(null);
+  const [cancellingIds, setCancellingIds] = useState<string[]>([]);
+  const cancellationRequests = useRef(new Set<string>());
+  const [localActiveRuns, setLocalActiveRuns] = useState<AiActiveRun[]>([]);
   const [localLatestTrace, setLocalLatestTrace] = useState<AiTraceSummary | null>(null);
-  const activeRun = aiActivity !== undefined ? aiActivity.activeRun : localActiveRun;
+  const activeRuns = aiActivity === undefined ? localActiveRuns :
+    aiActivity.activeRuns ?? (aiActivity.activeRun ? [aiActivity.activeRun] : []);
+  const hasActiveRuns = activeRuns.length > 0;
   const latestTrace = aiActivity !== undefined ? aiActivity.latestTrace : localLatestTrace;
   const [nowTs, setNowTs] = useState(() => Date.now());
 
@@ -104,6 +107,7 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const detailRequest = useRef(0);
+  const listRequest = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -111,6 +115,7 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     return () => {
       mountedRef.current = false;
       detailRequest.current++;
+      listRequest.current++;
     };
   }, []);
 
@@ -134,9 +139,9 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     if (aiActivity !== undefined) return;
     if (typeof window.workbenchAPI?.onAiActivity !== 'function') return;
     const unsubscribe = window.workbenchAPI.onAiActivity((payload: AiActivityPayload) => {
-      setLocalActiveRun(payload?.activeRun || null);
-      if (payload?.latestTrace) setLocalLatestTrace(payload.latestTrace);
-      if (payload?.activeRun) setNowTs(Date.now());
+      setLocalActiveRuns(payload?.activeRuns ?? (payload?.activeRun ? [payload.activeRun] : []));
+      setLocalLatestTrace(payload?.latestTrace ?? null);
+      if (payload?.activeRun || payload?.activeRuns?.length) setNowTs(Date.now());
     });
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
@@ -144,13 +149,14 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
   }, [aiActivity]);
 
   useEffect(() => {
-    if (!activeRun) return;
+    if (!hasActiveRuns) return;
     setNowTs(Date.now());
     const timer = window.setInterval(() => setNowTs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [activeRun]);
+  }, [hasActiveRuns]);
 
   const loadTraceList = useCallback(async () => {
+    const requestId = ++listRequest.current;
     if (typeof window.workbenchAPI?.getAiTraces !== 'function') {
       setTraces([]);
       setListError('当前会话不支持读取 AI 过程记录');
@@ -160,15 +166,15 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     setListError(null);
     try {
       const res = await window.workbenchAPI.getAiTraces({ limit: 40 });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId !== listRequest.current) return;
       setTraces(Array.isArray(res?.items) ? res.items : []);
       setParseErrorCount(typeof res?.parseErrorCount === 'number' ? res.parseErrorCount : 0);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId !== listRequest.current) return;
       setListError(friendlyError(err, '读取 AI 过程记录失败'));
       setTraces([]);
     } finally {
-      if (mountedRef.current) setListLoading(false);
+      if (mountedRef.current && requestId === listRequest.current) setListLoading(false);
     }
   }, []);
 
@@ -235,37 +241,36 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
     }
   };
 
-  const elapsedSeconds = activeRun
-    ? Math.max(0, Math.floor((nowTs - Date.parse(activeRun.startedAt)) / 1000))
-    : 0;
-
-  const handleCancelRun = async () => {
-    if (!activeRun || cancellingRun) return;
+  const handleCancelRun = async (run: AiActiveRun) => {
+    if (run.status === 'cancelling' || cancellationRequests.current.has(run.id)) return;
     if (typeof window.workbenchAPI?.cancelAiRun !== 'function') {
       onNotify?.('当前会话不支持取消 AI 任务', 'error');
       return;
     }
-    setCancellingRun(true);
+    cancellationRequests.current.add(run.id);
+    setCancellingIds(ids => [...ids, run.id]);
     try {
-      const res = await window.workbenchAPI.cancelAiRun(activeRun.id);
+      const res = await window.workbenchAPI.cancelAiRun(run.id);
       if (!mountedRef.current) return;
-      if (res?.cancelled) {
-        onNotify?.('已请求取消当前 AI 任务，正在终止底层请求…');
-      } else {
-        onNotify?.('当前 AI 任务已结束，无需取消');
-      }
+      if (res?.cancelled) onNotify?.(`已请求停止「${run.taskLabel}」，正在终止底层请求…`);
+      else onNotify?.(`「${run.taskLabel}」已结束，无需取消`);
     } catch (err) {
       if (mountedRef.current) onNotify?.(friendlyError(err, '取消 AI 任务失败'), 'error');
     } finally {
-      if (mountedRef.current) setCancellingRun(false);
+      cancellationRequests.current.delete(run.id);
+      if (mountedRef.current) setCancellingIds(ids => ids.filter(id => id !== run.id));
     }
   };
 
   const closeDrawer = () => {
+    detailRequest.current++;
+    listRequest.current++;
     setDrawerOpen(false);
     setDetail(null);
     setDetailError(null);
-    detailRequest.current++;
+    setDetailLoading(false);
+    setListError(null);
+    setListLoading(false);
   };
 
   const backToList = () => {
@@ -312,7 +317,7 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
           )}
         </div>
         <div className="wb-ai-engine-actions">
-          {latestTrace && !activeRun && (
+          {latestTrace && !hasActiveRuns && (
             <button
               type="button"
               className="wb-ai-latest-trace"
@@ -339,11 +344,11 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
         </div>
       </div>
 
-      {activeRun && (
-        <div className="wb-ai-activity-banner" data-testid="ai-activity-banner" role="status">
+      {activeRuns.map((run) => (
+        <div key={run.id} className="wb-ai-activity-banner" data-testid="ai-activity-banner" data-run-id={run.id} role="status">
           <span className="wb-ai-activity-dot" aria-hidden="true" />
           <span className="wb-ai-activity-text">
-            AI 执行中：{runEngineLabel(activeRun)} · {activeRun.stepLabel || activeRun.taskLabel} · 已耗时 {elapsedSeconds}s
+            {run.status === 'cancelling' ? '正在取消' : 'AI 执行中'}：{runEngineLabel(run)} · {run.stepLabel || run.taskLabel} · 已耗时 {Math.max(0, Math.floor((nowTs - Date.parse(run.startedAt)) / 1000))}s
           </span>
           <Button
             label="取消"
@@ -351,11 +356,11 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
             size="sm"
             icon={<X size={13} />}
             data-testid="ai-cancel-run-btn"
-            isLoading={cancellingRun}
-            onClick={() => { void handleCancelRun(); }}
+            isLoading={cancellingIds.includes(run.id) || run.status === 'cancelling'}
+            onClick={() => { void handleCancelRun(run); }}
           />
         </div>
-      )}
+      ))}
 
       {drawerOpen && (
         <div
@@ -414,6 +419,12 @@ export const AiEngineBar: React.FC<AiEngineBarProps> = ({
                 <div className="wb-meta-wrap">
                   调用目标：{detail.providerTarget || '—'} · 记录 ID：{detail.id}
                 </div>
+                {(detail.taskType === 'patrol_plan' || detail.taskType === 'patrol_summary') && (
+                  <div className="wb-meta-wrap">
+                    生成于 {formatTime(detail.finishedAt)} · 扫描批次：{detail.scanBatchId || '旧记录未保存批次'}
+                    {detail.scanCheckedAt ? ` · 扫描时间：${formatTime(detail.scanCheckedAt)}` : ''}
+                  </div>
+                )}
                 {detail.parsedSummary && (
                   <div className="wb-ai-trace-section">
                     <div className="wb-panel-label">结构化结论摘要</div>

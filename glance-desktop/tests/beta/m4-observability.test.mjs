@@ -443,6 +443,8 @@ test('deep patrol refuses missing accountId and keeps patrol content out of mach
   engine.callProvider = async () => '重点建议：先处理 alpha 的 P0 巡检项。';
   const patrolData = {
     stale: true,
+    batchId: '9876aa00-5500-4422-bb55-12345678aaac',
+    checkedAt: '2026-12-18T04:00:00.000Z',
     findings: [{ priority: 'P0', repo: 'alpha', title: 'private title', reason: 'private reason' }],
   };
   await assert.rejects(() => engine.runDeepPatrol(patrolData, true), /缺少有效账号 ID/);
@@ -458,6 +460,10 @@ test('deep patrol refuses missing accountId and keeps patrol content out of mach
   const stored = fs.readFileSync(accountFile, 'utf8');
   assert.match(stored, /patrol_summary/);
   assert.match(stored, /"accountId":"101"/);
+  const trace = AiTraceStore.getTraceDetail(dir, result.traceId, { accountId: '101', includeMachine: false });
+  assert.equal(trace.scanBatchId, patrolData.batchId);
+  assert.equal(trace.scanCheckedAt, patrolData.checkedAt);
+  assert.ok(Number.isFinite(Date.parse(trace.finishedAt)));
   assert.equal(stored.includes('ai-traces-machine'), false);
 });
 
@@ -548,14 +554,14 @@ test('M3.5 review regressions keep split trace drawer inside wb-body, lift AI ac
   const app = fs.readFileSync(path.join(process.cwd(), 'renderer/src/App.tsx'), 'utf8');
   assert.match(app, /const \[aiActivity, setAiActivity\]/);
   assert.match(app, /window\.workbenchAPI\.onAiActivity\(\(payload: AiActivityPayload\)/);
-  assert.match(app, /setAiActivity\(\{ activeRun: null, latestTrace: null \}\)/);
+  assert.match(app, /setAiActivity\(\{ activeRun: null, activeRuns: \[\], latestTrace: null \}\)/);
   assert.match(app, /<PatrolPane[\s\S]*?aiActivity=\{aiActivity\}/);
   const bar = fs.readFileSync(path.join(process.cwd(), 'renderer/src/components/AiEngineBar.tsx'), 'utf8');
   assert.match(bar, /aiActivity\?: AiActivityPayload/);
-  assert.match(bar, /aiActivity !== undefined \? aiActivity\.activeRun/);
+  assert.match(bar, /aiActivity\.activeRuns \?\? \(aiActivity\.activeRun/);
   const main = fs.readFileSync(path.join(process.cwd(), 'main.js'), 'utf8');
   assert.match(main, /function finishAiRun\(runId, latestTrace = null\)/);
-  assert.match(main, /if \(activeAiRun && activeAiRun\.id === runId\) activeAiRun = null;/);
+  assert.match(main, /aiTasks\.finish\(runId, trace\);/);
   assert.match(main, /const trace = \(!accountStopped && !quitting && latestTrace\) \? toTraceSummary\(latestTrace\) : null;/);
   const smoke = fs.readFileSync(path.join(process.cwd(), 'scripts/smoke-beta-driver.mjs'), 'utf8');
   assert.match(smoke, /await waitFor\(activate\('分屏'\), 'M4 split-mode control before trace drawer check'\)/);

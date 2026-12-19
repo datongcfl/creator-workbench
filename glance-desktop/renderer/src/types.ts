@@ -180,6 +180,7 @@ export interface PatrolFinding {
 }
 
 export interface PatrolReport {
+  batchId?: string;
   checkedAt: string;
   stale?: boolean;
   staleError?: string | null;
@@ -215,6 +216,7 @@ export interface PatrolPolicy {
 }
 
 export type PatrolPoliciesMap = Record<string, PatrolPolicy>;
+export type PatrolPolicyPatch = Partial<PatrolPolicy> & { toggleScope?: PatrolScope; toggleEnabled?: true };
 
 export interface PatrolRule {
   id: string;
@@ -323,11 +325,14 @@ export interface MaintenanceJob {
   generatedBy?: JobGeneratedBy | null;
 }
 
+export type PatrolJobCounts = { ready: number; dispatched: number; accepted: number };
+
 export interface PatrolWorkspace {
   policies: PatrolPoliciesMap;
   rules: PatrolRule[];
   guardrails: GuardrailMap;
   jobs: MaintenanceJob[];
+  jobCounts?: PatrolJobCounts;
   baselineCapturedAt: string | null;
 }
 
@@ -343,10 +348,12 @@ export interface PatrolDeltaSummary {
 }
 
 export interface GeneratePatrolJobsResult {
+  generatedAt?: string | null;
   snapshot?: DashboardDataResponse;
   report: PatrolReport;
   deltaSummary: PatrolDeltaSummary;
   jobs: MaintenanceJob[];
+  jobCounts?: PatrolJobCounts;
   aiUsed: boolean;
   providerId?: string | null;
   providerName: string | null;
@@ -386,6 +393,7 @@ export interface PartCandidate {
 }
 
 export interface PartsHuntResult extends SourceMeta {
+  ruleBaseline?: PartsHuntResult;
   scope: { query: string; repoKey: string | null };
   mode: 'rule' | 'ai';
   providerId?: string | null;
@@ -466,6 +474,8 @@ export interface OutboundMcpInfo {
 }
 
 export interface AiTraceSummary {
+  scanBatchId?: string;
+  scanCheckedAt?: string;
   id: string;
   taskType: 'patrol_plan' | 'patrol_summary' | 'parts_search_terms' | 'parts_eval' | 'inbox_review' | 'model_test';
   taskLabel: string;
@@ -498,6 +508,7 @@ export interface AiTraceListResult {
 
 export interface AiActiveRun {
   id: string;
+  status?: 'running' | 'cancelling';
   taskType: string;
   taskLabel: string;
   stepLabel: string;
@@ -512,6 +523,7 @@ export interface AiActiveRun {
 
 export interface AiActivityPayload {
   activeRun: AiActiveRun | null;
+  activeRuns?: AiActiveRun[];
   latestTrace: AiTraceSummary | null;
 }
 
@@ -596,6 +608,7 @@ export interface InboxSnapshot extends SourceMeta {
 }
 
 export interface DashboardDataResponse {
+  batchSequence?: number;
   refreshFailed: boolean; refreshError: string | null;
   state: 'complete' | 'partial' | 'stale' | 'failed'; dataError: string | null;
   connectionNotice: FirstRunNotice | null;
@@ -611,6 +624,7 @@ export interface DashboardDataResponse {
 
 export interface WorkbenchAPI {
   loadDashboardData: (forceRefresh?: boolean, requestId?: number) => Promise<DashboardDataResponse>;
+  onScheduledDashboard: (callback: (data: DashboardDataResponse) => void) => () => void;
   onDashboardRepos: (callback: (update: { requestId: number; data: { items: RepoItem[] } & SourceMeta }) => void) => () => void;
   setMode: (mode: ViewMode) => void;
   setRightHost: (host: 'github' | 'panel') => void;
@@ -656,13 +670,14 @@ export interface WorkbenchAPI {
     repo: string; number: number; kind: 'pr' | 'issue'; forceAi?: boolean; providerId?: string | null;
     rowVersion: Pick<InboxItem, 'title' | 'updatedAt' | 'headRefOid'>;
   }) => Promise<{ detail: InboxDetail; review: ReviewCard }>;
-  runPatrol: (deep?: boolean, forceRefresh?: boolean) => Promise<PatrolReport>;
+  runPatrol: (deep?: boolean, forceRefresh?: boolean, providerId?: string | null) => Promise<PatrolReport>;
   huntParts: (params: {
     query: string;
     repoContext?: { name?: string; language?: string; description?: string; repoKey?: string } | null;
     useAi?: boolean;
     repoKey?: string | null;
     providerId?: string | null;
+    includeRuleBaseline?: boolean;
   }) => Promise<PartsHuntResult>;
   getPartsCatalog: () => Promise<PartCatalogEntry[]>;
   savePartCatalogItem: (input: PartCatalogInput) => Promise<PartCatalogEntry[]>;
@@ -671,7 +686,7 @@ export interface WorkbenchAPI {
     part: { fullName: string; url: string; licenseName: string; stance: PartStance | null };
     goal?: string;
     gateLevel?: GateLevel;
-  }) => Promise<{ job: MaintenanceJob; jobs: MaintenanceJob[]; deduplicated: boolean }>;
+  }) => Promise<{ job: MaintenanceJob; jobs: MaintenanceJob[]; jobCounts?: PatrolJobCounts; deduplicated: boolean }>;
   createWorkOrder: (params: {
     repoKey: string;
     category: PatrolScope;
@@ -681,7 +696,7 @@ export interface WorkbenchAPI {
     rationale?: string;
     proposedSteps?: string[];
     preferredProviderId?: string | null;
-  }) => Promise<{ job: MaintenanceJob; jobs: MaintenanceJob[]; deduplicated: boolean }>;
+  }) => Promise<{ job: MaintenanceJob; jobs: MaintenanceJob[]; jobCounts?: PatrolJobCounts; deduplicated: boolean }>;
   getModelConfig: () => Promise<ModelConfigPublic>;
   saveModelProvider: (provider: ModelProviderInput) => Promise<ModelConfigPublic>;
   deleteModelProvider: (id: string) => Promise<ModelConfigPublic>;
@@ -700,11 +715,11 @@ export interface WorkbenchAPI {
   updateAgentSettings: (patch: { dailyLimit?: number; autoPatrolHours?: number; mcpLocalActionsEnabled?: boolean }) => Promise<ModelConfigPublic>;
   cancelAiRun: (runId?: string) => Promise<{ cancelled: boolean; count: number }>;
   getPatrolWorkspace: () => Promise<PatrolWorkspace>;
-  savePatrolPolicy: (repoKey: string, patch: Partial<PatrolPolicy>) => Promise<PatrolPoliciesMap>;
+  savePatrolPolicy: (repoKey: string, patch: PatrolPolicyPatch) => Promise<PatrolPoliciesMap>;
   savePatrolRule: (ruleInput: Partial<PatrolRule> & { deleteId?: string }) => Promise<PatrolRule[]>;
   saveRepoGuardrail: (repoKey: string, guardrailInput: { id?: string; rule?: string; active?: boolean; delete?: boolean; deleteId?: string; source?: string }) => Promise<GuardrailMap>;
-  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string; providerId?: string | null }) => Promise<GeneratePatrolJobsResult>;
-  updateMaintenanceJob: (jobId: string, patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean; markPartAvoid?: boolean }) => Promise<{ jobs: MaintenanceJob[]; guardrails: GuardrailMap; partsCatalog: PartCatalogEntry[] }>;
+  generatePatrolJobs: (params: { forceRefresh?: boolean; useAi?: boolean; repoKey?: string; providerId?: string | null; defaultProviderId?: string | null }) => Promise<GeneratePatrolJobsResult>;
+  updateMaintenanceJob: (jobId: string, patch: { status: MaintenanceJobStatus; feedbackNote?: string; promoteToGuardrail?: boolean; markPartAvoid?: boolean }) => Promise<{ jobs: MaintenanceJob[]; jobCounts?: PatrolJobCounts; guardrails: GuardrailMap; partsCatalog: PartCatalogEntry[] }>;
   getAuditLog: (params?: { limit?: number; repo?: string }) => Promise<AuditLogResponse>;
   getAiTraces: (params?: { limit?: number; taskType?: string | null; status?: string | null }) => Promise<AiTraceListResult>;
   getAiTraceDetail: (id: string) => Promise<AiTraceEntry | null>;

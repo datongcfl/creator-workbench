@@ -1,8 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const stateFile = dir => join(dir, 'fixture-state');
+export const identityGate = dir => join(dir, 'fixture-hold-identity');
+export const identityHeld = dir => join(dir, 'fixture-held-identity');
 export const legacyAuditFile = dir => join(dir, 'github-audit-log.jsonl');
 export const legacyAuditContents = '{"action":"synthetic historical audit"}\r\n';
 export const legacyNoteFile = dir => join(dir, 'repo-meta.json');
@@ -66,6 +68,11 @@ export function createFakeGh(dir) {
     if (subcommand === 'api') {
       const identity = state === 'switched' ? { id: 202, login: 'synthetic-second' } : { id: 101, login: 'synthetic-beta' };
       if (endpoint === 'user') {
+        if (existsSync(identityGate(dir))) {
+          writeFileSync(identityHeld(dir), 'holding a synthetic identity read');
+          const deadline = Date.now() + 4000;
+          while (existsSync(identityGate(dir)) && Date.now() < deadline) await sleep(25);
+        }
         if (state === 'star-only') await sleep(250);
         return JSON.stringify(identity);
       }

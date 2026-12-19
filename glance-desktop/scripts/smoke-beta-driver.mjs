@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
+import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
@@ -16,7 +16,7 @@ const activate = label => `(() => {
   return true;
 })()`;
 
-export async function runBetaSmoke(mainWindow, dir) {
+export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSyntheticPatrol) {
   const { webContents } = mainWindow;
   async function waitFor(script, label) {
     const deadline = Date.now() + 14_000;
@@ -35,6 +35,19 @@ export async function runBetaSmoke(mainWindow, dir) {
   const jobsFile = join(memoryDir, 'maintenance-jobs.json');
   const partsCatalogFile = join(memoryDir, 'parts-catalog.json');
   const diagnosticsFile = join(dir, 'runtime-diagnostics.json');
+  const holdNextIdentity = () => {
+    rmSync(identityHeld(dir), { force: true });
+    writeFileSync(identityGate(dir), 'hold one normal verification while the desktop changes');
+  };
+  const releaseIdentity = () => rmSync(identityGate(dir), { force: true });
+  const changeSelect = (selector, value) => `(() => {
+    const input = (${selector});
+    if (!input || input.disabled || !Array.from(input.options).some(option => option.value === ${JSON.stringify(value)})) return false;
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`;
+
   const readJsonFile = (file) => JSON.parse(readFileSync(file, 'utf8'));
   async function waitForDisk(check, label) {
     const deadline = Date.now() + 14_000;
@@ -437,6 +450,97 @@ export async function runBetaSmoke(mainWindow, dir) {
       && !document.querySelector('[data-testid="ai-activity-banner"]'));
   })()`, 'M4 latest CLI trace summary after run finishes');
 
+  await waitFor(`(() => {
+    const findings = document.querySelector('[data-testid="patrol-findings"]');
+    const visible = [...(findings?.querySelectorAll('[data-testid="patrol-raw-finding"]') || [])];
+    return document.querySelector('[data-testid="patrol-no-managed-banner"]') &&
+      document.querySelector('[data-testid="ai-engine-empty"]') &&
+      visible.some(el => el.textContent.includes(${JSON.stringify(alphaRepo)})) &&
+      visible.some(el => el.textContent.includes(${JSON.stringify(secondaryRepo)}));
+  })()`, 'PR04 rule findings are visible before any contract or model is enabled');
+
+  // Run deferred synthetic work through the actual main-process task controller.
+  // No provider process is started and nothing is sent to an external service.
+  const syntheticTask = (name, kind) => {
+    let active;
+    const begin = new Promise(resolve => { active = resolve; });
+    const done = runSyntheticAiTask({ id: name, name, kind }, ({ run, signal, updateStep, record }) =>
+      new Promise((resolve, reject) => {
+        const finished = () => {
+          signal.removeEventListener('abort', stopped);
+          // Only material from the synthetic task reaches this temporary account profile.
+          record({ parsedSummary: '合成任务完成，未调用模型' }).then(() => resolve({}), reject);
+        };
+        const stopped = () => { signal.removeEventListener('abort', stopped); reject(new Error('synthetic cancellation')); };
+        active({ id: run.id, signal, finished, updateStep });
+        if (signal.aborted) stopped();
+        else signal.addEventListener('abort', stopped, { once: true });
+      })).then(() => ({ ok: true }), error => ({ ok: false, code: error.code }));
+    return { begin, done };
+  };
+  const firstNative = syntheticTask('合成任务甲', 'cli');
+  const secondNative = syntheticTask('合成任务乙', 'api');
+  const [nativeA, nativeB] = await Promise.all([firstNative.begin, secondNative.begin]);
+  const taskBanners = (ids) => `(() => JSON.stringify([...document.querySelectorAll('[data-testid="ai-activity-banner"]')].map(el => el.dataset.runId)) === JSON.stringify(${JSON.stringify(ids)}))()`;
+  await waitFor(taskBanners([nativeA.id, nativeB.id]), 'PR04 two native registry runs are shown');
+  await waitFor(activate('配件'), 'PR04 switch tabs while both runs are live');
+  await waitFor(taskBanners([nativeA.id, nativeB.id]), 'PR04 both native runs survive switching panes');
+  await waitFor(`(() => {
+    const run = [...document.querySelectorAll('[data-run-id]')].find(el => el.dataset.runId === ${JSON.stringify(nativeA.id)});
+    const button = run?.querySelector('[data-testid="ai-cancel-run-btn"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`, 'PR04 cancel only the first task through the real trusted IPC button');
+  assert.deepEqual(await firstNative.done, { ok: false, code: 'AI_RUN_CANCELLED' });
+  assert.equal(nativeB.signal.aborted, false);
+  nativeB.updateStep('乙仍在执行');
+  await waitFor(taskBanners([nativeB.id]), 'PR04 second native task survives the first task finishing');
+  await waitFor(`document.querySelector('[data-testid="ai-activity-banner"]')?.textContent.includes('乙仍在执行') === true`, 'PR04 the remaining task still receives its own progress');
+  nativeB.finished();
+  assert.deepEqual(await secondNative.done, { ok: true });
+  await waitFor(taskBanners([]), 'PR04 both independent native lifecycles settled');
+  await waitFor(activate('巡检'), 'PR04 return to the original raw findings pane');
+  await waitFor(activate('过程记录'), 'PR04 open the real trace list');
+  await waitFor(`(() => {
+    const drawer = document.querySelector('[data-testid="ai-trace-drawer"]');
+    const item = drawer?.querySelector('[data-testid="ai-trace-item"]');
+    const close = [...(drawer?.querySelectorAll('button') || [])].find(el => el.textContent.trim() === '关闭');
+    if (!item || !close) return false;
+    item.click();
+    close.click();
+    return true;
+  })()`, 'PR04 close the real drawer while a detail request is pending');
+  await waitFor(activate('过程记录'), 'PR04 reopen the drawer without resuming the closed detail');
+  await waitFor(`(() => {
+    const drawer = document.querySelector('[data-testid="ai-trace-drawer"]');
+    return Boolean(drawer?.querySelector('[data-testid="ai-trace-list"] [data-testid="ai-trace-item"]') &&
+      !drawer.textContent.includes('正在读取调用详情'));
+  })()`, 'PR04 native drawer reopens to a usable list');
+  await waitFor(activate('关闭'), 'PR04 leave the trace drawer before work-order checks');
+
+  // Tick the REAL scheduler with a synthetic source change. No model or contract has been configured.
+  await webContents.executeJavaScript('window.workbenchAPI.updateAgentSettings({ autoPatrolHours: 24 })');
+  const usageFile = join(dir, 'agent-usage.json');
+  const priorUsage = existsSync(usageFile) ? readJsonFile(usageFile) : {};
+  writeFileSync(usageFile, JSON.stringify({ ...priorUsage, date: new Date().toISOString().slice(0, 10),
+    calls: priorUsage.calls || 0, lastPatrolAt: '2000-01-01T00:00:00Z' }));
+  writeFileSync(stateFile(dir), 'queue-two');
+  await tickSyntheticPatrol();
+  assert.notEqual(readJsonFile(usageFile).lastPatrolAt, '2000-01-01T00:00:00Z', 'the configured scheduler advanced only after a successful rule scan');
+  await waitFor(`(() => {
+    const titles = [...document.querySelectorAll('[data-testid="patrol-raw-finding"]')].map(el => el.textContent);
+    const nav = [...document.querySelectorAll('[data-badge]')].find(el => el.textContent.trim() === '审片');
+    return titles.some(title => title.includes('#31')) && titles.some(title => title.includes('#32')) &&
+      document.querySelector('[data-testid="patrol-no-managed-banner"]') &&
+      document.querySelector('[data-testid="ai-engine-empty"]') && nav?.dataset.badge === '2';
+  })()`, 'PR04 scheduled rule findings and inbox badge arrive from the same batch');
+  assert.equal(existsSync(jobsFile) ? (readJsonFile(jobsFile).jobs || []).length : 0, 0, 'scheduled scan never creates work orders without contracts');
+  writeFileSync(stateFile(dir), 'populated');
+  await webContents.executeJavaScript('window.workbenchAPI.updateAgentSettings({ autoPatrolHours: 0 })');
+
+  console.log('BETA_PR04_NATIVE_TASKS_AND_FINDINGS_PASSED');
+
   await waitFor(activate('概览'), 'M4 overview control after split trace and live board checks');
   await waitFor(`document.querySelector('.wb-overview-shell') != null`, 'M4 overview layout restored');
 
@@ -453,6 +557,39 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1010']?.enabled === true, 'alpha contract');
   await waitFor(enableContract(secondaryRepo), 'enable secondary contract');
   await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1011']?.enabled === true, 'secondary contract');
+  await waitFor(`(() => {
+    const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(alphaRepo)});
+    const b = [...(card?.querySelectorAll('button') || [])];
+    const a = b.find(el => el.textContent.trim() === '修Bug');
+    const c = b.find(el => el.textContent.trim() === '功能');
+    if (!a || !c) return false;
+    a.click();
+    c.click();
+    return true;
+  })()`, 'PR04 enqueue two scope changes from the same live render');
+  await waitForDisk(() => {
+    const scopes = readJsonFile(policiesFile).byRepo?.['repo:1010']?.scopes || [];
+    return scopes.includes('bugfix') && scopes.includes('feature');
+  }, 'PR04 both rapid edits survived on disk');
+
+  const cadenceSelect = `(() => {
+    const card = [...document.querySelectorAll('.wb-repo-card-inner')].find(el => el.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(alphaRepo)});
+    return [...(card?.querySelectorAll('select') || [])].find(el => [...el.options].some(option => option.textContent === '每 30 天'));
+  })()`;
+  holdNextIdentity();
+  try {
+    await waitFor(changeSelect(cadenceSelect, '14'), 'edit the first cadence before the deferred check');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'first edit is awaiting its ordinary account check');
+    await waitFor(changeSelect(cadenceSelect, '30'), 'queue a newer edit before leaving the pane');
+    await waitFor(activate('仓库'), 'leave patrol while the first two edits are pending');
+    await waitFor(activate('巡检'), 'return to patrol with the same account queue');
+    await waitFor(activate('托管契约'), 'reopen the contract list');
+    await waitFor(`(${cadenceSelect})?.value === '30'`, 'reopened pane shows the still-pending most recent cadence');
+    await waitFor(changeSelect(cadenceSelect, '0'), 'latest cadence set after remount');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1010']?.cadenceDays === 0, 'queue commits latest cadence even across mounts');
+  await waitFor(`(${cadenceSelect})?.value === '0'`, 'latest authoritative cadence remains on screen');
+
   await waitFor(activate('维护工单'), 'patrol jobs tab');
   await waitFor(activate('立即扫描（规则）'), 'rule scan button');
   const alphaTitle = `${alphaRepo} 缺少中文简介`;
@@ -467,6 +604,10 @@ export async function runBetaSmoke(mainWindow, dir) {
     return jobs.some(job => job.title === alphaTitle && job.status === 'ready') &&
       jobs.some(job => job.title === secondaryTitle && job.status === 'ready');
   }, 'rule jobs');
+  await waitFor(`(() => {
+    const strip = document.querySelector('[data-testid="patrol-summary-strip"]');
+    return strip?.textContent.includes('待派发 2') && strip.textContent.includes('已派发 0') && strip.textContent.includes('已完成 0');
+  })()`, 'PR04 native stage counts distinguish ready, dispatched and completed');
   const initialJobs = readJsonFile(jobsFile).jobs;
   const alphaFingerprint = initialJobs.find(job => job.title === alphaTitle).fingerprint;
   const secondaryFingerprint = initialJobs.find(job => job.title === secondaryTitle).fingerprint;
@@ -536,10 +677,16 @@ export async function runBetaSmoke(mainWindow, dir) {
     const job = jobs.find(item => item.fingerprint === secondaryFingerprint);
     return job?.status === 'dismissed' && rules.some(rule => rule.repoKey === 'repo:1011' && rule.category === 'hygiene' && rule.fingerprint === secondaryFingerprint && rule.action === 'snooze');
   }, 'snooze rule and dismissed status');
-  await waitFor(`!document.body.textContent.includes(${JSON.stringify(alphaTitle)}) && !document.body.textContent.includes(${JSON.stringify(secondaryTitle)})`, 'handled jobs leave active list');
+  // The original findings remain visible; these assertions apply to the active job cards only.
+  const hasHandledActiveJob = `[...document.querySelectorAll('.wb-patrol-card')].some(el => el.textContent.includes(${JSON.stringify(alphaTitle)}) || el.textContent.includes(${JSON.stringify(secondaryTitle)}))`;
+  await waitFor(`!(${hasHandledActiveJob})`, 'handled jobs leave active list');
+  await waitFor(`(() => {
+    const titles = [...document.querySelectorAll('[data-testid="patrol-raw-finding"]')].map(el => el.textContent);
+    return titles.some(title => title.includes(${JSON.stringify(alphaTitle)})) && titles.some(title => title.includes(${JSON.stringify(secondaryTitle)}));
+  })()`, 'handling maintenance jobs does not hide their original findings');
   await waitFor(activate('立即扫描（规则）'), 'rescan after reject and snooze');
   await waitFor(`document.body.textContent.includes('本次扫描未发现需要新建或更新的维护工单')`, 'rescan reports no new work');
-  assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(alphaTitle)}) || document.body.textContent.includes(${JSON.stringify(secondaryTitle)})`), false, 'rejected or snoozed jobs must not resurrect');
+  assert.equal(await webContents.executeJavaScript(hasHandledActiveJob), false, 'rejected or snoozed jobs must not resurrect');
   const jobsAfterRescan = readJsonFile(jobsFile).jobs || [];
   assert.equal(jobsAfterRescan.some(job => job.status === 'ready' || job.status === 'dispatched'), false);
   assert.equal(jobsAfterRescan.filter(job => job.fingerprint === alphaFingerprint).length, 1);
@@ -920,6 +1067,117 @@ export async function runBetaSmoke(mainWindow, dir) {
   await waitFor(activate('仓库'), 'return to repository cards');
   await waitFor(`document.querySelector('[data-testid="beta-first-sync"]')?.textContent.includes(${JSON.stringify(legacyNoteMarker)})`, 'restored note shown on its repository card');
 
+  // Observe the provider actually spawned by these real buttons; only an isolated Node fixture runs.
+  const providerCalls = join(dir, 'fixture-ai-provider-calls.jsonl');
+  const sampleProvider = join(dir, 'fixture-ai-provider.cjs');
+  writeFileSync(sampleProvider, String.raw`
+    const { appendFileSync } = require('node:fs');
+    const [id, output, partName] = process.argv.slice(2);
+    let prompt = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => { prompt += chunk; });
+    process.stdin.on('end', () => {
+      const kind = prompt.includes('draftReply') ? 'inbox'
+        : prompt.includes('searchTerms') ? 'parts-terms'
+        : prompt.includes('evaluations') ? 'parts-fit' : 'patrol';
+      appendFileSync(output, JSON.stringify({ id, kind }) + '\n');
+      const body = kind === 'inbox' ? { summary: 'synthetic review from ' + id, verdict: 'changes' }
+        : kind === 'parts-terms' ? { searchTerms: 'json parser' }
+        : kind === 'parts-fit' ? { summary: 'synthetic matching', evaluations: [{ fullName: partName, fitScore: 96 }] }
+        : { jobs: [] };
+      console.log(JSON.stringify(body));
+    });
+  `);
+  const offlineCli = id => ({
+    id, name: id, kind: 'cli', command: process.env.WORKBENCH_BETA_SMOKE_NODE,
+    args: [sampleProvider, id, providerCalls, syntheticPartName], model: id,
+  });
+  writeFileSync(damagedModelFile(dir), JSON.stringify({ activeId: 'audit-a', providers: [offlineCli('audit-a'), offlineCli('audit-b')] }));
+  const callRows = () => existsSync(providerCalls)
+    ? readFileSync(providerCalls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const engineSelect = "document.querySelector('[data-testid=ai-engine-select]')";
+  const expectEngine = (id) => waitFor(`(${engineSelect})?.value === ${JSON.stringify(id)}`, 'engine selector shows ' + id);
+  const switchEngine = async id => {
+    await waitFor(changeSelect(engineSelect, id), 'switch displayed engine to ' + id);
+    await expectEngine(id);
+  };
+  const expectTaskEngine = (id, step) => waitFor(`(() => {
+    const notices = [...document.querySelectorAll('[data-testid=ai-activity-banner]')];
+    return notices.some(node => node.textContent.includes(${JSON.stringify(id)}) && node.textContent.includes(${JSON.stringify(step)}));
+  })()`, 'preflight has its own cancellable task on ' + id);
+  writeFileSync(stateFile(dir), 'queue-one');
+  await waitFor(activate('审片'), 'open inbox for engine admission checks');
+  await waitFor(activate('刷新审片队列'), 'load the synthetic review');
+  await waitFor(activate('synthetic queue item 21'), 'open a version-matched rule review');
+  await webContents.executeJavaScript('window.workbenchAPI.setActiveModel("audit-a")');
+  await expectEngine('audit-a');
+  holdNextIdentity();
+  try {
+    await waitFor(activate('用 audit-a 复核'), 'submit inbox AI on the displayed A engine');
+    await expectTaskEngine('audit-a', '正在核对账号与审片版本');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'preflight is actually pending');
+    await switchEngine('audit-b');
+    assert.equal(callRows().length, 0, 'provider is not called before its preflight completes');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => callRows().some(row => row.id === 'audit-a' && row.kind === 'inbox'), 'inbox actually reached admitted A');
+  await waitFor(`document.body.textContent.includes('synthetic review from audit-a')`, 'review conclusion matches actual admitted engine');
+  assert.equal(callRows().some(row => row.id === 'audit-b'), false);
+
+  // Cancelling before preflight must not start a second model process or consume a slot.
+  const beforeCancelCalls = readJsonFile(usageFile).calls;
+  holdNextIdentity();
+  try {
+    await waitFor(activate('用 audit-b 复核'), 'start a second inbox review');
+    await expectTaskEngine('audit-b', '正在核对账号与审片版本');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'second preflight reached the held check');
+    await waitFor(activate('取消'), 'cancel the second task before sending to the engine');
+    await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'cancelled preflight stops without waiting for provider');
+  } finally { releaseIdentity(); }
+  assert.equal(readJsonFile(usageFile).calls, beforeCancelCalls);
+  assert.equal(callRows().length, 1);
+
+  await waitFor(activate('配件'), 'open the actual accessory search');
+  const setSearch = `(() => {
+    const input = document.querySelector('[data-testid="parts-query-input"]');
+    if (!input) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '查询合成配件');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`;
+  await waitFor(setSearch, 'enter a distinct synthetic accessory query');
+  writeFileSync(stateFile(dir), 'populated');
+  holdNextIdentity();
+  try {
+    await waitFor(activate('AI 选型推荐'), 'submit accessory task on B before rule lookup');
+    await expectTaskEngine('audit-b', '正在核对账号与配件目标');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'accessory preflight is pending');
+    await switchEngine('audit-a');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => callRows().some(row => row.id === 'audit-b' && row.kind.startsWith('parts-')), 'accessory command actually used B');
+  await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'accessory task completely settles');
+  assert.equal(callRows().some(row => row.id === 'audit-a' && row.kind.startsWith('parts-')), false);
+
+  await waitFor(activate('巡检'), 'open patrol with selected default A');
+  await expectEngine('audit-a');
+  await webContents.executeJavaScript(`(async () => {
+    await window.workbenchAPI.savePatrolPolicy('repo:1011', { enabled: false });
+    await window.workbenchAPI.savePatrolPolicy('repo:1010', { preferredProviderId: 'audit-b' });
+  })()`);
+  holdNextIdentity();
+  try {
+    await waitFor(activate('AI 生成维护单'), 'submit planning for the contract assigned B');
+    await expectTaskEngine('audit-b', '正在读取巡检批次与核对账号');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'contract preflight is pending');
+    // Release normally before the new contract save: the old task already captured its assignment.
+    const nextContract = webContents.executeJavaScript("window.workbenchAPI.savePatrolPolicy('repo:1010', { preferredProviderId: 'audit-a' })");
+    releaseIdentity();
+    await nextContract;
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => callRows().some(row => row.id === 'audit-b' && row.kind === 'patrol'), 'planning actually reached captured contract engine B');
+  await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'patrol task completely settles');
+  assert.equal(callRows().some(row => row.id === 'audit-a' && row.kind === 'patrol'), false);
+  console.log('BETA_PR04_ENGINE_ADMISSION_AND_POLICY_ORDER_PASSED');
+
   // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
   await waitFor(activate('接入'), 'preview section before late old-account read');
   await waitFor(activate('边界与数据'), 'boundary tab before late old-account read');
@@ -986,7 +1244,7 @@ export async function runBetaSmoke(mainWindow, dir) {
   assert.equal(existsSync(join(dir, '.bridge-session-token')), false, 'bridge session token must never be written to disk');
   await sleep(1500);
   for (const hidden of [alphaRepo, betaRepo, secondaryRepo, scopedMetaRow.note, legacyNoteMarker, unselectedLegacyMarker])
-    assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(hidden)})`), false);
+    assert.equal(await webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(hidden)})`), false, `desktop state must not expose old synthetic material after account stop: ${hidden}`);
   assert.equal(readFileSync(legacyNoteFile(dir), 'utf8'), legacyNoteContents);
   assert.equal(readFileSync(legacyNoteFile(dir) + '.bak', 'utf8'), legacyNoteBackup);
   assert.equal(readFileSync(legacyAuditFile(dir), 'utf8'), legacyAuditContents);

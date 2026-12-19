@@ -89,18 +89,26 @@ function extractNodeEntryFromCmdShim(shimPath) {
   }
   if (text.length > 64 * 1024) return null;
   const pattern = /(?:%~dp0|%dp0%)\\?([^"\r\n]+?\.(?:m?js|cjs))/gi;
+  const realShimDir = fs.realpathSync(path.dirname(shimPath));
+  const allowedRoots = [
+    path.join(realShimDir, 'node_modules'),
+    path.join(path.dirname(realShimDir), 'node_modules'),
+  ].map((root) => root.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '') + '/');
   let match;
   while ((match = pattern.exec(text)) !== null) {
     const relative = match[1].trim().replace(/\\/g, '/');
-    if (!relative || relative.split('/').includes('..')) continue;
+    if (!relative) continue;
     const target = path.resolve(path.dirname(shimPath), relative);
-    const normalized = target.replace(/\\/g, '/').toLowerCase();
-    if (!normalized.includes('/node_modules/')) continue;
+    let realTarget;
     try {
-      if (fs.statSync(target).isFile()) return target;
+      realTarget = fs.realpathSync(target);
+      if (!fs.statSync(realTarget).isFile()) continue;
     } catch {
-      // Try the next candidate.
+      continue;
     }
+    const normalized = realTarget.replace(/\\/g, '/').toLowerCase();
+    if (!allowedRoots.some((root) => normalized.startsWith(root))) continue;
+    return target;
   }
   return null;
 }

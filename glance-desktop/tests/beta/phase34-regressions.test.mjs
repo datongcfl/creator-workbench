@@ -64,6 +64,27 @@ test('whitelisted Windows batch shim resolves to a direct Node entry without she
   assert.equal(launch.resolvedPath, shim);
 });
 
+test('whitelisted Windows batch shim resolves sibling node_modules path but rejects traversal', (t) => {
+  const dir = scratch(t);
+  const bin = path.join(dir, 'bin');
+  const shim = path.join(bin, 'codex.cmd');
+  const entry = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, 'console.log("ok")');
+  fs.writeFileSync(shim, '@"%~dp0..\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+  const launch = resolveSafeCommand(shim, ['exec', '-']);
+  assert.equal(launch.command, process.execPath);
+  assert.equal(launch.args[0], entry);
+  assert.deepEqual(launch.args.slice(1), ['exec', '-']);
+
+  const outside = path.join(dir, 'outside', 'node_modules', 'evil.js');
+  fs.mkdirSync(path.dirname(outside), { recursive: true });
+  fs.writeFileSync(outside, 'console.log("nope")');
+  fs.writeFileSync(shim, '@"%~dp0..\\..\\outside\\node_modules\\evil.js" %*\r\n');
+  assert.throws(() => resolveSafeCommand(shim, []), /无法安全解析/);
+});
+
 test('agent provider keys are encrypted with safeStorage and baseUrl is allowlisted', (t) => {
   const dir = scratch(t);
   const fakeStorage = {

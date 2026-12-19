@@ -19,7 +19,7 @@ const { huntPartsWithMemory } = require('./parts-advisor');
 const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
 const { decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
-const { BRIDGE_BASE, isAccountStoppedMessage, waitForBridgeReady } = require('./bridge-startup');
+const { BRIDGE_BASE, isAccountStoppedMessage, isAccountVerificationMessage, waitForBridgeReady } = require('./bridge-startup');
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
 const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
@@ -47,6 +47,8 @@ const RENDERER_INDEX = path.join(__dirname, 'dist-renderer', 'index.html');
 
 let currentOwner = '';
 let currentAccountId = null;
+let accountVerified = false;
+let verificationEpoch = 0;
 let accountStopped = false;
 let repoMetaReadyAccountId = null;
 let legacyRecoveryPreview = null;
@@ -211,10 +213,15 @@ async function ensureBridgeService() {
   child.on('error', () => {}); // Startup listener reports errors; absorb late errors during cleanup.
   let bridgeReady = false;
   let stopQueued = false;
+  let verificationQueued = null;
   child.on('message', (message) => {
-    if (!isAccountStoppedMessage(message, BRIDGE_SESSION_TOKEN)) return;
-    if (bridgeReady) stopForAccountChange();
-    else stopQueued = true;
+    if (isAccountStoppedMessage(message, BRIDGE_SESSION_TOKEN)) {
+      if (bridgeReady) stopForAccountChange();
+      else stopQueued = true;
+    } else if (isAccountVerificationMessage(message, BRIDGE_SESSION_TOKEN)) {
+      if (bridgeReady) applyAccountVerification(message);
+      else verificationQueued = message;
+    }
   });
   try {
     await waitForBridgeReady(child, BRIDGE_SESSION_TOKEN);
@@ -228,6 +235,7 @@ async function ensureBridgeService() {
     child.stderr.resume();
   }
   if (stopQueued) stopForAccountChange();
+  else if (verificationQueued) applyAccountVerification(verificationQueued);
   child.once('exit', () => {
     if (!quitting) {
       if (betaSmokeDir) { console.error('BETA_SMOKE_FAILED: synthetic bridge exited'); app.exit(1); }
@@ -249,9 +257,31 @@ function updateBridgeOwner(owner) {
   }
 }
 
+function applyAccountVerification({ verified, accountId, owner }) {
+  if (accountStopped || quitting) return;
+  verificationEpoch++;
+  if (verified && currentAccountId && currentAccountId !== accountId) {
+    stopForAccountChange();
+    return;
+  }
+  if (verified && currentAccountId !== accountId) {
+    currentAccountId = accountId;
+    partsSearchCache.clear();
+    if (cachedRepos.accountId !== accountId) cachedRepos = { accountId: null, byKey: new Map() };
+  }
+  const changed = accountVerified !== verified || (verified && currentOwner !== owner);
+  accountVerified = verified;
+  if (verified && currentOwner !== owner) updateBridgeOwner(owner);
+  else if (changed) {
+    refreshRuntimeDiagnostics();
+    pushState();
+  }
+}
+
 function stopForAccountChange() {
   if (accountStopped) return;
   accountStopped = true;
+  accountVerified = false;
   repoMetaReadyAccountId = null;
   legacyRecoveryPreview = null;
   currentOwner = '';
@@ -293,7 +323,7 @@ function addRecentRuntimeError(source, message) {
 function buildRuntimeDiagnostics(overrides = {}) {
   const userDataDir = app.getPath('userData');
   const stopped = Boolean(accountStopped);
-  const accountId = stopped ? null : currentAccountId;
+  const accountId = stopped || !accountVerified ? null : currentAccountId;
   const bound = Boolean(accountId && !stopped);
   let models = {
     activeId: null,
@@ -677,23 +707,24 @@ async function bridgeJson(pathname, method = 'GET', body = undefined, options = 
   return json;
 }
 async function checkedAccountId() {
-  const session = await bridgeJson('/api/whoami');
-  const id = canonicalId(session?.accountId);
-  if (accountStopped || !id) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
-  if (currentAccountId && currentAccountId !== id) {
-    stopForAccountChange();
-    throw new Error('GH_ACCOUNT_CHANGED|GitHub CLI 账号已变更，已停止同步');
+  const epoch = verificationEpoch;
+  try {
+    const session = await bridgeJson('/api/whoami');
+    const id = canonicalId(session?.accountId);
+    const owner = typeof session?.owner === 'string' && /^[A-Za-z0-9-]+$/.test(session.owner) ? session.owner : null;
+    if (accountStopped || !id || !owner) throw new Error('GitHub CLI 账号未能核验，暂不可访问仓库备注与本地路径');
+    if (currentAccountId && currentAccountId !== id) {
+      stopForAccountChange();
+      throw new Error('GH_ACCOUNT_CHANGED|GitHub CLI 账号已变更，已停止同步');
+    }
+    // Do not let a delayed HTTP reply override a newer bridge verification result.
+    if (epoch === verificationEpoch) applyAccountVerification({ verified: true, accountId: id, owner });
+    if (!accountVerified) throw new Error('正在确认 GitHub CLI 账号，请重试同步');
+    return id;
+  } catch (error) {
+    if (epoch === verificationEpoch) applyAccountVerification({ verified: false });
+    throw error;
   }
-  updateBridgeOwner(session.owner);
-  const changed = currentAccountId !== id;
-  currentAccountId = id;
-  if (changed) {
-    partsSearchCache.clear();
-    if (cachedRepos.accountId !== id) cachedRepos = { accountId: null, byKey: new Map() };
-  }
-  if (changed || !accountStopped) refreshRuntimeDiagnostics();
-  if (changed) pushState();
-  return id;
 }
 
 async function readLegacyRecoveryInputs() {
@@ -760,7 +791,7 @@ function pushState() {
     sortBy: prefs.sortBy,
     overviewCols: prefs.overviewCols,
     owner: currentOwner,
-    accountId: accountStopped ? null : currentAccountId,
+    accountId: accountStopped || !accountVerified ? null : currentAccountId,
     accessEpoch,
     accountNotice: accountStopped ? firstRunNotice('GH_ACCOUNT_CHANGED') : null,
     prefsReadError,
@@ -1163,7 +1194,7 @@ function registerIpc() {
     const dashboardRepos = data.repos?.items;
     if (!accountStopped && Array.isArray(dashboardRepos)) {
       try {
-        const accountId = currentAccountId || await checkedAccountId();
+        const accountId = accountVerified && currentAccountId ? currentAccountId : await checkedAccountId();
         if (!accountStopped && accountId) {
           cacheAccountRepos(accountId, dashboardRepos);
           if (!data.repos?.stale && !data.repos?.partial && !data.repos?.truncated) refreshReposIndex(accountId, dashboardRepos);
@@ -1519,7 +1550,7 @@ function registerIpc() {
       betaError = err?.message || '本地巡检设置读取失败，原文件未改动';
     }
     const dir = app.getPath('userData');
-    const accountId = accountStopped ? null : currentAccountId;
+    const accountId = accountStopped || !accountVerified ? null : currentAccountId;
     let mcpAuthorizationStatus = accountStopped ? 'stopped' : accountId ? 'off' : 'pending';
     if (accountId) {
       try {
@@ -1620,7 +1651,7 @@ function registerIpc() {
     const dir = app.getPath('userData');
     if (Object.hasOwn(next, 'mcpLocalActionsEnabled')) {
       const accountId = await checkedAccountId();
-      if (accountStopped || quitting || currentAccountId !== accountId) throw accountChangedError();
+      if (accountStopped || quitting || !accountVerified || currentAccountId !== accountId) throw accountChangedError();
       saveBoundMcpAuthorization(dir, accountId, next.mcpLocalActionsEnabled);
     }
     if (Object.hasOwn(next, 'autoPatrolHours')) saveBetaSettings(dir, { autoPatrolHours: next.autoPatrolHours });

@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const beta = require('../glance-desktop/beta-policy.js');
 const { canonicalId, createAccountSession } = require('../glance-desktop/account-session.js');
 const { GhReadError, classifyGhFailure, publicBridgeFailure } = require('../glance-desktop/first-run-status.js');
-const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessage } = require('../glance-desktop/bridge-startup.js');
+const { BRIDGE_HOST: HOST, BRIDGE_PORT: PORT, readyMessage, accountStoppedMessage, accountVerificationMessage } = require('../glance-desktop/bridge-startup.js');
 const { AuditLog, safeAppendAudit } = require('../glance-desktop/audit-log.js');
 const { timingSafeMatch } = require('../glance-desktop/crypto-utils.js');
 const partsSearchCore = require('../glance-desktop/parts-search-core.js');
@@ -215,7 +215,7 @@ export function createBridge(options = {}) {
     inflight.clear();
     cachedOwner = '';
     options.onAccountStopped?.();
-  });
+  }, options.onAccountVerification);
   const withAccountRead = (work) => account.read(work);
   const withAccountPartsRead = (work) => account.readSearch(work);
 
@@ -1398,6 +1398,13 @@ if (isMainModule) {
   const fixture = smoke ? await import('../glance-desktop/scripts/smoke-beta-fixture.mjs') : null;
   let readySent = false;
   let stopQueued = false;
+  let verificationQueued = null;
+  function notifyAccountVerification(result) {
+    const message = accountVerificationMessage(token, result);
+    if (!message) return;
+    if (!readySent) { verificationQueued = message; return; }
+    if (process.connected && process.send) process.send(message, () => {});
+  }
   function notifyAccountStopped() {
     stopQueued = true;
     if (!readySent || !process.connected || !process.send) return;
@@ -1408,6 +1415,7 @@ if (isMainModule) {
     sessionToken: token,
     requireSessionToken: true,
     onAccountStopped: notifyAccountStopped,
+    onAccountVerification: notifyAccountVerification,
     ...(fixture ? { runGhRaw: fixture.createFakeGh(smokeDir), initialOwner: '' } : {}),
   });
   const server = startBridgeServer(bridge, { sessionToken: token, requireSessionToken: true, ...(smoke ? { refreshIntervalMs: 500 } : {}) });
@@ -1418,6 +1426,8 @@ if (isMainModule) {
         process.send(message);
         readySent = true;
         if (stopQueued) notifyAccountStopped();
+        else if (verificationQueued) process.send(verificationQueued, () => {});
+        verificationQueued = null;
       }
     });
     server.once('error', (err) => {

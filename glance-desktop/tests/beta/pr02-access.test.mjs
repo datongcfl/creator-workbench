@@ -36,7 +36,7 @@ test('PR02 local MCP permission is not inherited from an unbound legacy switch o
   assert.equal(readBoundMcpAuthorization(dir,'202'), false);
   assert.equal(effectiveMcpAuthorization(dir, live, policy), true);
   for (const snapshot of [{...live,appRunning:false},{...live,appPid:undefined},{...live,mcpLocalActionsEnabled:false},
-    {...live,account:{...live.account,accountId:'202'}}, {...live,account:{...live.account,stopped:true}}]) {
+    {...live,account:{...live.account,bound:false}}, {...live,account:{...live.account,accountId:'202'}}, {...live,account:{...live.account,stopped:true}}]) {
     assert.equal(effectiveMcpAuthorization(dir,snapshot,policy), false);
   }
   saveBoundMcpAuthorization(dir,'101',false);
@@ -55,4 +55,48 @@ test('PR02 model config honors the engine actually selected at use time, includi
   const restarted = new AgentEngine(dir);
   assert.equal(restarted.getPublicModelConfig().activeId,'two');
   assert.equal(restarted.getActiveProvider().id,'two');
+});
+
+test('PR02 grants are independent across A enable, B enable, B revoke and reopen', t => {
+  const dir = scratch(t), file = path.join(dir, 'beta-settings.json');
+  const historical = {autoPatrolHours:168, mcpLocalActionsEnabled:true, mcpAccountId:'101'};
+  fs.writeFileSync(file, JSON.stringify(historical));
+  assert.equal(readBoundMcpAuthorization(dir,'101'),true);
+  assert.equal(readBoundMcpAuthorization(dir,'202'),false);
+  saveBoundMcpAuthorization(dir,'202',true);
+  assert.equal(readBoundMcpAuthorization(dir,'101'),true);
+  assert.equal(readBoundMcpAuthorization(dir,'202'),true);
+  saveBoundMcpAuthorization(dir,'202',false);
+  assert.equal(readBoundMcpAuthorization(dir,'101'),true);
+  assert.equal(readBoundMcpAuthorization(dir,'202'),false);
+  const saved = JSON.parse(fs.readFileSync(file,'utf8'));
+  for (const [key, value] of Object.entries(historical)) assert.equal(saved[key], value, key);
+  assert.deepEqual(saved.mcpAuthorizationByAccount, {'101':true, '202':false});
+  saveBoundMcpAuthorization(dir,'101',false);
+  assert.equal(readBoundMcpAuthorization(dir,'101'),false);
+});
+
+test('PR02 transient missing CLI proof is not a known account switch and reports same-account recovery', async () => {
+  const { createAccountSession } = require('../../account-session');
+  const { GhReadError } = require('../../first-run-status');
+  let identity = {id:101,login:'alpha'}, failure = null, stops = 0;
+  const observed = [];
+  const session = createAccountSession(async () => {
+    if (failure) throw new GhReadError(failure);
+    return identity;
+  }, () => stops++, result => observed.push(result));
+  await session.verify();
+  for (const code of ['GH_UNAVAILABLE','GH_NOT_LOGGED_IN','GH_AUTH_REJECTED']) {
+    failure = code;
+    await assert.rejects(session.verify(), { code });
+    assert.equal(session.current.id, '101');
+    assert.equal(observed.at(-1)?.verified, false);
+    assert.equal(stops, 0);
+    failure = null;
+    assert.equal((await session.verify()).id,'101');
+    assert.deepEqual(observed.at(-1), {verified:true,accountId:'101',owner:'alpha'});
+  }
+  identity = {id:202,login:'other'};
+  await assert.rejects(session.verify(), { code:'GH_ACCOUNT_CHANGED' });
+  assert.equal(stops,1);
 });

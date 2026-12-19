@@ -3,39 +3,53 @@ function canonicalId(value) {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
   return typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null;
 }
-function createAccountSession(readIdentity, onStop) {
+function createAccountSession(readIdentity, onStop, onVerification) {
   let pinned = null;
   let stopped = false;
   let inflightVerify = null;
   let clock = 0;
+  let latestVerdict = 0;
+  let previousVerified = null;
+  function reportVerification(startedAt, identity) {
+    if (startedAt < latestVerdict || stopped) return;
+    latestVerdict = startedAt;
+    const verified = Boolean(identity);
+    if (previousVerified === verified) return;
+    previousVerified = verified;
+    onVerification?.(verified ? { verified, accountId: identity.id, owner: identity.login } : { verified });
+  }
   const tick = () => { clock += 1; return clock; };
   function assertActive() { if (stopped) throw new GhReadError('GH_ACCOUNT_CHANGED'); }
   function stop() {
     if (!stopped) { stopped = true; onStop?.(); }
     assertActive();
   }
-  async function runVerify() {
+  async function runVerify(startedAt) {
     assertActive();
     let info;
     try { info = await readIdentity(); }
     catch (err) {
       assertActive();
-      if (pinned && ['GH_NOT_LOGGED_IN', 'GH_AUTH_REJECTED'].includes(err?.code)) stop();
+      reportVerification(startedAt, null);
       throw err;
     }
     assertActive();
     const id = canonicalId(info?.id);
     const login = typeof info?.login === 'string' && /^[A-Za-z0-9-]+$/.test(info.login) ? info.login : null;
-    if (!id || !login) throw new GhReadError('GH_UNAVAILABLE');
+    if (!id || !login) {
+      reportVerification(startedAt, null);
+      throw new GhReadError('GH_UNAVAILABLE');
+    }
     if (pinned && (pinned.id !== id || pinned.login.toLowerCase() !== login.toLowerCase())) stop();
     pinned ||= Object.freeze({ id, login });
+    reportVerification(startedAt, pinned);
     return pinned;
   }
   function verify({ since = 0 } = {}) {
     assertActive();
     if (inflightVerify && inflightVerify.startedAt >= since) return inflightVerify.promise;
     const startedAt = tick();
-    const promise = runVerify().finally(() => {
+    const promise = runVerify(startedAt).finally(() => {
       if (inflightVerify?.promise === promise) inflightVerify = null;
     });
     inflightVerify = { promise, startedAt };

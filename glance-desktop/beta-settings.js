@@ -1,12 +1,14 @@
 const path = require('node:path');
-const { readJson, writeJson, withFileLock } = require('./guarded-json');
+const { readJson, writeJson, withFileLock, isRecord } = require('./guarded-json');
 const canonicalAccountId = value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value) ? value : null;
 const hours = (value) => [0, 24, 168].includes(value);
 const valid = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
   (!Object.hasOwn(value, 'autoPatrolHours') || hours(value.autoPatrolHours)) &&
   (!Object.hasOwn(value, 'mcpLocalActionsEnabled') || typeof value.mcpLocalActionsEnabled === 'boolean') &&
   (!Object.hasOwn(value, 'mcpAccountId') || (value.mcpLocalActionsEnabled === true && canonicalAccountId(value.mcpAccountId))) &&
-  Object.keys(value).every((key) => ['autoPatrolHours', 'mcpLocalActionsEnabled', 'mcpAccountId'].includes(key)));
+  (!Object.hasOwn(value, 'mcpAuthorizationByAccount') || (isRecord(value.mcpAuthorizationByAccount) &&
+    Object.entries(value.mcpAuthorizationByAccount).every(([id, enabled]) => canonicalAccountId(id) && typeof enabled === 'boolean'))) &&
+  Object.keys(value).every((key) => ['autoPatrolHours', 'mcpLocalActionsEnabled', 'mcpAccountId', 'mcpAuthorizationByAccount'].includes(key)));
 function rawSettings(dir) {
   return readJson(path.join(dir, 'beta-settings.json'), {}, valid);
 }
@@ -30,7 +32,9 @@ function readBetaLocalActions(dir) {
 function readBoundMcpAuthorization(dir, accountId) {
   if (!canonicalAccountId(accountId)) return false;
   const saved = rawSettings(dir);
-  return saved.mcpLocalActionsEnabled === true && saved.mcpAccountId === accountId;
+  return Object.hasOwn(saved, 'mcpAuthorizationByAccount')
+    ? saved.mcpAuthorizationByAccount[accountId] === true
+    : saved.mcpLocalActionsEnabled === true && saved.mcpAccountId === accountId;
 }
 function saveBetaSettings(dir, settings, confirmedAccountId = null) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
@@ -48,9 +52,16 @@ function saveBetaSettings(dir, settings, confirmedAccountId = null) {
   }
   const current = rawSettings(dir);
   const next = { ...current, ...settings };
-  if (Object.hasOwn(settings, 'mcpLocalActionsEnabled')) {
-    if (settings.mcpLocalActionsEnabled && confirmedAccountId) next.mcpAccountId = confirmedAccountId;
-    else delete next.mcpAccountId;
+  if (confirmedAccountId) {
+    // Preserve the original legacy fields and migrate only an attributable grant
+    // when making the first account-specific change. The map is authoritative.
+    const prior = current.mcpAuthorizationByAccount || (current.mcpLocalActionsEnabled === true && current.mcpAccountId
+      ? { [current.mcpAccountId]: true } : {});
+    next.mcpAuthorizationByAccount = { ...prior, [confirmedAccountId]: settings.mcpLocalActionsEnabled };
+    if (Object.hasOwn(current, 'mcpLocalActionsEnabled')) next.mcpLocalActionsEnabled = current.mcpLocalActionsEnabled;
+    else delete next.mcpLocalActionsEnabled;
+  } else if (Object.hasOwn(settings, 'mcpLocalActionsEnabled')) {
+    delete next.mcpAccountId;
   }
   if (!Object.hasOwn(next, 'autoPatrolHours')) {
     try { next.autoPatrolHours = legacyCadence(dir); }
@@ -60,7 +71,7 @@ function saveBetaSettings(dir, settings, confirmedAccountId = null) {
       // authorization can still be changed without touching the damaged file.
     }
   }
-  if (!Object.hasOwn(next, 'mcpLocalActionsEnabled')) next.mcpLocalActionsEnabled = false;
+  if (!confirmedAccountId && !Object.hasOwn(next, 'mcpLocalActionsEnabled')) next.mcpLocalActionsEnabled = false;
   writeJson(path.join(dir, 'beta-settings.json'), next, valid);
   return next;
 }

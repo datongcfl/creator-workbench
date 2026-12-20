@@ -245,6 +245,11 @@ const s02Part = {
 };
 const s02Original = 'line one\nline two';
 const s02Edited = 'line one\nline two!';
+const s02Legacy = {
+  ...s02Part, fullName: 'synthetic/s02-legacy-cr-note',
+  url: 'https://github.com/synthetic/s02-legacy-cr-note',
+};
+const s02LegacyEdited = 'legacy first\rlegacy second!';
 
 async function smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk) {
   const { catalogFile, readPart, mcpCall, card, button, field, noteInput, edit, openCatalog } =
@@ -255,8 +260,10 @@ async function smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk)
   assert.equal(second.noteStatus, 'appended');
   assert.deepEqual(readPart(), second.item);
   assert.equal(second.item.note, s02Original);
+  const legacy = await mcpCall({ ...s02Legacy, note: 'legacy first\rlegacy second', appendNote: false });
+  assert.equal(legacy.item.note, 'legacy first\rlegacy second', 'import a legitimate synthetic legacy bare-CR note');
 
-  await waitFor(activate('仓库'), 'S02 reload its fresh note fixture');
+  await waitFor(activate('仓库'), 'S02 reload its fresh note fixtures');
   await openCatalog();
   const open = () => waitFor(button(s02Part.fullName, '编辑'), 'S02 open the note editor');
   const save = () => waitFor(button(s02Part.fullName, '保存配件'), 'S02 save the actual form');
@@ -304,6 +311,24 @@ async function smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk)
   assert.deepEqual(readFileSync(catalogFile), bytes);
   assert.deepEqual(readFileSync(catalogFile + '.bak'), backup);
   await waitFor(button(s02Part.fullName, '取消编辑'), 'discard only the synthetic over-cap draft');
+
+  await waitFor(button(s02Legacy.fullName, '编辑'), 'S02 open the fresh legacy bare-CR note');
+  const oldNote = field(s02Legacy.fullName, noteInput);
+  await waitFor(`Boolean(${oldNote})`, 'S02 legacy text input mounted');
+  const shown = await webContents.executeJavaScript(`(${oldNote})?.value`);
+  assert.equal(shown, 'legacy first\nlegacy second', 'S02 the textarea displays bare CR as a line break');
+  await edit(s02Legacy.fullName, noteInput, shown + '!');
+  await waitFor(button(s02Legacy.fullName, '保存配件'), 'S02 save only a punctuation edit on the legacy note');
+  await waitForDisk(() => readPart(s02Legacy.fullName)?.note === s02LegacyEdited, 'S02 legacy bare CR remains byte-exact on disk');
+  const legacyBytes = readFileSync(catalogFile);
+  const legacyBackup = readFileSync(catalogFile + '.bak');
+  const legacyDuplicate = await mcpCall({ ...s02Legacy, note: 'legacy first' });
+  assert.equal(legacyDuplicate.saved, false, 'S02 legacy first line also remains a whole existing line');
+  assert.equal(legacyDuplicate.noteStatus, 'unchanged');
+  assert.equal(legacyDuplicate.item.note, s02LegacyEdited);
+  assert.deepEqual(readFileSync(catalogFile), legacyBytes);
+  assert.deepEqual(readFileSync(catalogFile + '.bak'), legacyBackup);
+  console.log('BETA_S02_BARE_CR_DEDUPE_PASSED');
 }
 
 const condition = (state, text) => `(() => {
@@ -1710,14 +1735,22 @@ export async function runAccessRestartSmoke(mainWindow, dir, account) {
     } else assert.equal(entry, undefined, 'S01 records remain scoped to the original account on restart');
   }
   const multilineNote = catalog.find(row => row.fullName === s02Part.fullName);
+  const legacyNote = catalog.find(row => row.fullName === s02Legacy.fullName);
   if (account === '101') {
     assert.equal(multilineNote.note, s02Edited);
+    assert.equal(legacyNote.note, s02LegacyEdited);
     assert.deepEqual(multilineNote.tags, ['s02-fixture']);
     const { openCatalog, button, field, noteInput } = catalogFixtureActions(dir, check, s02Part);
     await openCatalog();
     await check(button(s02Part.fullName, '编辑'), 'S02 real editor reopens after restart');
     await check(`(${field(s02Part.fullName, noteInput)})?.value === ${JSON.stringify(s02Edited)}`, 'S02 visually preserved lines after restart');
-  } else assert.equal(multilineNote, undefined, 'S02 note remains account-scoped after restart');
+    await check(button(s02Legacy.fullName, '编辑'), 'S02 legacy editor reopens after restart');
+    await check(`(${field(s02Legacy.fullName, noteInput)})?.value === ${JSON.stringify('legacy first\nlegacy second!')}`,
+      'S02 legacy note renders both exact lines after restart');
+  } else {
+    assert.equal(multilineNote, undefined, 'S02 note remains account-scoped after restart');
+    assert.equal(legacyNote, undefined, 'S02 legacy note remains account-scoped after restart');
+  }
   console.log('BETA_S02_RESTART_PASSED:' + account);
   console.log('BETA_S01_RESTART_PASSED:' + account);
   console.log('BETA_ACCESS_RESTART_PASSED:' + account);

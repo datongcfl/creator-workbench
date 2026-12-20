@@ -1159,3 +1159,37 @@ test('Follow-up A R01 100 same-record rounds: two real stdio writers, both recei
   assert.equal(final.note, readPart(dir, name).note);
   assert.deepEqual(new Set(final.note.split('\n')), new Set(noteLines(99)));
 });
+
+test('S02 MCP whole-line comparison matches LF, CRLF, and legacy bare CR without rewriting stored separators', async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  const client = await startCatalogMcp(t, dir);
+  for (const [name, separator] of [['lf', '\n'], ['crlf', '\r\n'], ['bare-cr', '\r']]) {
+    const fixture = 's02-dedupe-' + name;
+    const raw = ['line one', 'line two!', 'line three'].join(separator);
+    const older = await saveCatalogTool(client, fixture, 'older test note');
+    assert.equal(older.data.saved, true);
+    const seeded = await saveCatalogTool(client, fixture, raw, { appendNote: false });
+    assert.equal(seeded.data.saved, true);
+    assert.equal(readPart(dir, fixture).note, raw);
+    const previous = fs.readFileSync(catalogPath(dir));
+    const backup = fs.readFileSync(catalogPath(dir) + '.bak');
+    for (const repeated of ['line one', 'line two!\nline three']) {
+      const outcome = await saveCatalogTool(client, fixture, repeated);
+      assert.equal(outcome.data.saved, false, name + ': whole existing line or group must not be appended');
+      assert.equal(outcome.data.noteStatus, 'unchanged');
+      assert.equal(outcome.data.item.note, raw);
+      assert.deepEqual(fs.readFileSync(catalogPath(dir)), previous);
+      assert.deepEqual(fs.readFileSync(catalogPath(dir) + '.bak'), backup);
+    }
+    const append = await saveCatalogTool(client, fixture, 'line four');
+    assert.equal(append.data.saved, true);
+    assert.equal(append.data.noteStatus, 'appended');
+    assert.equal(append.data.item.note, raw + '\nline four', 'a true append keeps all old separator bytes');
+  }
+  const trailing = 's02-trailing-cr';
+  const seeded = await saveCatalogTool(client, trailing, 'first\r\r', { appendNote: false });
+  assert.equal(seeded.data.item.note, 'first\r\r');
+  const append = await saveCatalogTool(client, trailing, 'next');
+  assert.equal(append.data.item.note, 'first\r\rnext', 'append does not turn a pre-existing bare CR boundary into CRLF');
+});

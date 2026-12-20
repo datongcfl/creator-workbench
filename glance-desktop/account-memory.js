@@ -425,7 +425,7 @@ function publicWorkspaceSnapshot(memory) {
 
 function normalizePolicy(existing, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('维护契约修改无效');
-  const allowed = ['enabled', 'scopes', 'cadenceDays', 'preferredProviderId', 'autonomyLevel', 'verifyCommands', 'notes', 'toggleScope', 'toggleEnabled'];
+  const allowed = ['enabled', 'scopes', 'cadenceDays', 'preferredProviderId', 'autonomyLevel', 'verifyCommands', 'notes', 'toggleScope', 'toggleEnabled', 'setScope'];
   if (Object.keys(patch).some((key) => !allowed.includes(key))) throw new Error('维护契约包含不支持的字段');
   const base = validPolicy(existing)
     ? existing
@@ -442,6 +442,17 @@ function normalizePolicy(existing, patch) {
     if (!SCOPES.includes(patch.toggleScope) || Object.hasOwn(patch, 'scopes')) throw new Error('维护范围切换参数无效');
     const scope = patch.toggleScope;
     patch = { ...patch, scopes: base.scopes.includes(scope) ? base.scopes.filter(value => value !== scope) : [...base.scopes, scope] };
+  }
+  if (Object.hasOwn(patch, 'setScope')) {
+    const requested = patch.setScope;
+    if (!isRecord(requested) || Object.keys(requested).length !== 2 || !SCOPES.includes(requested.scope) ||
+        typeof requested.enabled !== 'boolean' || Object.hasOwn(patch, 'scopes') || Object.hasOwn(patch, 'toggleScope')) {
+      throw new Error('维护范围设置参数无效');
+    }
+    const { scope, enabled } = requested;
+    patch = { ...patch, scopes: enabled
+      ? (base.scopes.includes(scope) ? [...base.scopes] : [...base.scopes, scope])
+      : base.scopes.filter(value => value !== scope) };
   }
   if (Object.hasOwn(patch, 'toggleEnabled')) {
     if (patch.toggleEnabled !== true || Object.hasOwn(patch, 'enabled')) throw new Error('托管开关切换参数无效');

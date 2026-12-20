@@ -963,12 +963,12 @@ test('patrol policy saves serialize and rapid scope chips keep both changes', as
   chip('功能').props.onClick();
   await tick();
   assert.equal(calls.length, 1);
-  assert.deepEqual({ ...calls[0].patch }, { toggleScope: 'bugfix' });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].patch)), { setScope: { scope: 'bugfix', enabled: true } });
   pending[0].resolve({ 'repo:1': { ...workspace.policies['repo:1'], scopes: ['deps', 'bugfix'] } });
   await tick();
   await tick();
   assert.equal(calls.length, 2);
-  assert.deepEqual({ ...calls[1].patch }, { toggleScope: 'feature' });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1].patch)), { setScope: { scope: 'feature', enabled: true } });
   tree = view.render(props);
   assert.equal(chip('功能').props['aria-pressed'], true, 'the earlier save reply cannot roll back the newer queued intent');
   pending[1].resolve({ 'repo:1': { ...workspace.policies['repo:1'], scopes: ['deps', 'bugfix', 'feature'] } });
@@ -1437,4 +1437,147 @@ test('PR04 an AI result retained when returning to Patrol is marked historical i
   assert.match(text(card), /生成时间.*扫描批次.*older-scan.*kept output/);
   assert.ok(nodes(card).some(n => n.props.label === '历史 AI 结论'));
   assert.ok(inspect(older).some(n => n.props.label === '本次 AI 结论'));
+});
+
+const followupContractRepo = { id: '201', name: 'followup-contract', description: '' };
+const followupContractKey = 'repo:201';
+const contractTestProps = {
+  autoPatrolHours: 0, repos: [followupContractRepo], providers: [], onNotify: noop, onUpdateAutoPatrol: noop, onOpenUrl: noop,
+  dashboardSource: { batch: null, report: null, error: null, pending: false },
+};
+const openContracts = async (view, extraProps = {}) => {
+  const props = { ...contractTestProps, ...extraProps };
+  view.render(props);
+  await view.effects();
+  nodes(view.render(props)).find(node => node.type === 'SegmentedControl' && node.props.label === '巡检视图切换').props.onChange('contracts');
+  let tree = view.render(props);
+  const configure = nodes(tree).find(node => node.type === 'Button' && node.props.label === '配置');
+  if (configure) configure.props.onClick();
+  return () => view.render(props);
+};
+const contractField = (tree, id) => nodes(tree).find(node => node.props['data-contract-field'] === id);
+const cadenceControl = tree => nodes(tree).find(node => node.type === 'select' && nodes(node).some(item => item.props.value === '30'));
+const verifyControl = tree => nodes(tree).find(node => node.type === 'TextInput' && node.props.label.startsWith('验收命令'));
+const pressContract = (tree, label) => nodes(tree).find(node => node.type === 'Button' && node.props.label === label).props.onClick();
+const followupMemory = require('../../account-memory.js');
+
+for (const failure of ['enabled', 'cadenceDays', null]) {
+  test(`R05 field receipt and single retry survive remount: ${failure ?? 'all succeeded'}`, async t => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const dir = mkdtempSync(path.join(tmpdir(), 'wb-contract-fields-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const user = '61';
+    const calls = [];
+    const first = deferred();
+    const memoryState = () => followupMemory.readAccountMemory(dir, user);
+    const policy = () => memoryState().policies.byRepo[followupContractKey];
+    const api = {
+      getPatrolWorkspace: async () => followupMemory.publicWorkspaceSnapshot(memoryState()),
+      savePatrolPolicy: async (key, patch) => {
+        calls.push({ ...patch });
+        if (calls.length === 1) await first.promise;
+        if (calls.length <= 2 && failure && (Object.hasOwn(patch, failure) ||
+            (failure === 'enabled' && Object.hasOwn(patch, 'toggleEnabled')))) {
+          throw new Error('合成写入暂不可用');
+        }
+        return followupMemory.savePatrolPolicy(dir, user, key, patch);
+      },
+    };
+    const view = component('PatrolPane', api);
+    const queue = view.module('./patrol-policy-queue').createPatrolPolicyQueue(api.savePatrolPolicy);
+    const render = await openContracts(view, { policyQueue: queue });
+    pressContract(render(), '开启维护');
+    cadenceControl(render()).props.onChange({ target: { value: '14' } });
+    await tick();
+    assert.equal(calls.length, 1, 'same repo edits are still serialized');
+    view.unmount();
+    const remounted = component('PatrolPane', api);
+    const recovered = await openContracts(remounted, { policyQueue: queue });
+    first.resolve();
+    await tick();
+    await tick();
+    assert.equal(policy().enabled, failure !== 'enabled');
+    assert.equal(policy().cadenceDays, failure === 'cadenceDays' ? 7 : 14);
+    if (failure) {
+      assert.match(text(recovered()), /部分字段未确认/);
+      const bad = contractField(recovered(), failure);
+      assert.match(text(bad), /合成写入暂不可用/);
+      const good = contractField(recovered(), failure === 'enabled' ? 'cadenceDays' : 'enabled');
+      assert.match(text(good), /已保存/);
+      pressContract(bad, '仅重试此项');
+      await tick();
+      assert.equal(calls.length, 3);
+      assert.deepEqual(Object.keys(calls[2]), [failure], 'retry writes only the failed field and uses an explicit desired value');
+      assert.equal(policy().enabled, true);
+      assert.equal(policy().cadenceDays, 14);
+      assert.doesNotMatch(text(recovered()), /部分字段未确认|合成写入暂不可用/);
+    } else {
+      assert.match(text(contractField(recovered(), 'enabled')), /已保存/);
+      assert.match(text(contractField(recovered(), 'cadenceDays')), /已保存/);
+      assert.doesNotMatch(text(recovered()), /部分字段未确认|合成写入暂不可用/);
+    }
+  });
+}
+
+test('R06 slow successful save acknowledges exactly the submitted verify edit; newer and retyped drafts survive', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(path.join(tmpdir(), 'wb-contract-drafts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = '61';
+  followupMemory.savePatrolPolicy(dir, user, followupContractKey, { enabled: true });
+  const calls = [];
+  const memoryState = () => followupMemory.readAccountMemory(dir, user);
+  const commands = () => memoryState().policies.byRepo[followupContractKey].verifyCommands;
+  const api = {
+    getPatrolWorkspace: async () => followupMemory.publicWorkspaceSnapshot(memoryState()),
+    savePatrolPolicy: (key, patch) => {
+      const saved = followupMemory.savePatrolPolicy(dir, user, key, patch);
+      const gate = deferred();
+      calls.push(gate);
+      return gate.promise.then(() => saved);
+    },
+  };
+  const view = component('PatrolPane', api);
+  const queue = view.module('./patrol-policy-queue').createPatrolPolicyQueue(api.savePatrolPolicy);
+  const render = await openContracts(view, { policyQueue: queue });
+  verifyControl(render()).props.onChange('npm test');
+  pressContract(render(), '保存验收命令');
+  await tick();
+  assert.deepEqual(commands(), ['npm test']);
+  verifyControl(render()).props.onChange('npm run lint');
+  calls[0].resolve();
+  await tick();
+  assert.equal(verifyControl(render()).props.value, 'npm run lint');
+  pressContract(render(), '保存验收命令');
+  await tick();
+  assert.deepEqual(commands(), ['npm run lint']);
+  verifyControl(render()).props.onChange('npm test');
+  verifyControl(render()).props.onChange('npm run lint');
+  calls[1].resolve();
+  await tick();
+  assert.match(text(render()), /未提交草稿/, 'retyping the same value produces a new edit version');
+  pressContract(render(), '保存验收命令');
+  await tick();
+  calls[2].resolve();
+  await tick();
+  assert.equal(verifyControl(render()).props.value, 'npm run lint');
+  assert.doesNotMatch(text(render()), /未提交草稿/, 'normal no-new-edit success clears the submitted draft');
+});
+
+test('R05 a repeated scope patch is idempotent and cannot undo unrelated scope changes', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(path.join(tmpdir(), 'wb-contract-scope-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = '61';
+  const save = patch => followupMemory.savePatrolPolicy(dir, user, followupContractKey, patch);
+  save({ setScope: { scope: 'bugfix', enabled: true } });
+  save({ setScope: { scope: 'feature', enabled: true } });
+  const again = save({ setScope: { scope: 'bugfix', enabled: true } });
+  assert.deepEqual(again[followupContractKey].scopes, ['deps', 'hygiene', 'bugfix', 'feature']);
+  const removed = save({ setScope: { scope: 'bugfix', enabled: false } });
+  assert.deepEqual(removed[followupContractKey].scopes, ['deps', 'hygiene', 'feature']);
+  assert.throws(() => save({ setScope: { scope: 'bugfix', enabled: true }, toggleScope: 'feature' }), /维护范围设置参数无效/);
 });

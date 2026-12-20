@@ -216,7 +216,7 @@ export interface PatrolPolicy {
 }
 
 export type PatrolPoliciesMap = Record<string, PatrolPolicy>;
-export type PatrolPolicyPatch = Partial<PatrolPolicy> & { toggleScope?: PatrolScope; toggleEnabled?: true };
+export type PatrolPolicyPatch = Partial<PatrolPolicy> & { toggleScope?: PatrolScope; toggleEnabled?: true; setScope?: { scope: PatrolScope; enabled: boolean } };
 
 export interface PatrolRule {
   id: string;

@@ -5,7 +5,7 @@ const {
   isValidRepoKey,
 } = require('./account-memory');
 const { ANTI_TOOL_GUARD, activeGuardrailEntries } = require('./patrol-planner');
-const { scanLocalRepository } = require('./repo-local-scanner');
+const { scanLocalRepository, dependencyOverview } = require('./repo-local-scanner');
 const { redactSensitiveText } = require('./ai-trace');
 
 const isRecord = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -137,7 +137,7 @@ function buildSearchSystemPrompt() {
   ].join('\n');
 }
 
-function buildSearchUserPrompt({ query, repoContext, repoName, deps, avoidEntries }) {
+function buildSearchUserPrompt({ query, repoContext, repoName, deps, dependencyScan = deps ? { dependencies: deps } : null, avoidEntries }) {
   const context = isRecord(repoContext) ? repoContext : {};
   const lines = [
     `用户找配件需求：${clip(query, 120)}`,
@@ -147,7 +147,8 @@ function buildSearchUserPrompt({ query, repoContext, repoName, deps, avoidEntrie
     lines.push(`主要语言：${clip(context.language, 60)}`);
   }
   if (context.description) lines.push(`仓库简介：${clip(context.description, 300)}`);
-  lines.push(`本地依赖摘要（最多 20 项）：${deps.slice(0, 20).join('、') || '无'}`);
+  const dependencies = dependencyOverview(dependencyScan, 20);
+  lines.push(`本地依赖摘要：${dependencies.detail}：${dependencies.list}`);
   const avoidText = avoidEntries.slice(0, 15)
     .map((entry) => `${entry.fullName}${entry.note ? `（${clip(entry.note, 80)}）` : ''}`)
     .join('；');
@@ -167,7 +168,7 @@ function buildEvalSystemPrompt() {
   ].join('\n');
 }
 
-function buildEvalUserPrompt({ query, repoContext, repoName, deps, activeRules, candidates }) {
+function buildEvalUserPrompt({ query, repoContext, repoName, deps, dependencyScan = deps ? { dependencies: deps } : null, activeRules, candidates }) {
   const context = isRecord(repoContext) ? repoContext : {};
   const lines = [
     `用户找配件需求：${clip(query, 120)}`,
@@ -177,7 +178,8 @@ function buildEvalUserPrompt({ query, repoContext, repoName, deps, activeRules, 
     lines.push(`主要语言：${clip(context.language, 60)}`);
   }
   if (context.description) lines.push(`仓库简介：${clip(context.description, 300)}`);
-  lines.push(`本地依赖摘要（最多 20 项）：${deps.slice(0, 20).join('、') || '无'}`);
+  const dependencies = dependencyOverview(dependencyScan, 20);
+  lines.push(`本地依赖摘要：${dependencies.detail}：${dependencies.list}`);
   lines.push('已应用红线（必须遵守）：');
   let ruleBudget = 2200;
   const ruleLines = [];
@@ -332,7 +334,9 @@ async function huntPartsWithMemory(options = {}) {
   const manifests = Array.isArray(scan?.manifests) && scan.manifests.length
     ? scan.manifests.join('、')
     : '本地清单';
-  const localContextSummary = scan ? `已参考 ${manifests}（${deps.length} 项依赖）` : null;
+  const localSummary = dependencyOverview(scan, 40);
+  const localLabel = localSummary.total === null ? localSummary.label : `${localSummary.total} 项依赖`;
+  const localContextSummary = scan ? `已参考 ${manifests}（${localLabel}）` : null;
 
   let searchTerms = '';
   let aiError = null;
@@ -403,7 +407,7 @@ async function huntPartsWithMemory(options = {}) {
         query,
         repoContext: context,
         repoName: context.name || '',
-        deps,
+        dependencyScan: scan,
         avoidEntries,
       });
       let rawText = '';
@@ -502,7 +506,7 @@ async function huntPartsWithMemory(options = {}) {
       query,
       repoContext: context,
       repoName: context.name || '',
-      deps,
+      dependencyScan: scan,
       activeRules,
       candidates: annotated,
     });

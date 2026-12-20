@@ -711,6 +711,60 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   await waitForDisk(() => readJsonFile(policiesFile).byRepo?.['repo:1010']?.cadenceDays === 0, 'queue commits latest cadence even across mounts');
   await waitFor(`(${cadenceSelect})?.value === '0'`, 'latest authoritative cadence remains on screen');
 
+  // Save through the actual contract fields and IPC; the commands here are
+  // ordinary profile text. The verification fixture never executes them.
+  const contractCard = `[...document.querySelectorAll('.wb-repo-card-inner')].find(row => row.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(alphaRepo)})`;
+  const commandInput = `(${contractCard})?.querySelector('input[placeholder="npm test"]')`;
+  const changeCommand = value => `(() => {
+    const input = ${commandInput};
+    if (!input) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`;
+  const contractState = (field, state) => `(${contractCard})?.querySelector('[data-contract-field="${field}"]')?.dataset.contractState === '${state}'`;
+  const clickRetry = field => `(() => {
+    const button = (${contractCard})?.querySelector('[data-contract-field="${field}"] button');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`;
+  const policyOnDisk = () => readJsonFile(policiesFile).byRepo['repo:1010'];
+
+  await waitFor(changeCommand('x'.repeat(161)), 'R05 enter a legitimately overlong verification text');
+  await waitFor(activate('保存验收命令'), 'R05 send invalid text via save form');
+  await waitFor(changeSelect(cadenceSelect, '14'), 'R05 commit a different valid field');
+  await waitForDisk(() => policyOnDisk()?.cadenceDays === 14, 'R05 cadence committed');
+  await waitFor(`${contractState('verifyCommands', 'failed')} && ${contractState('cadenceDays', 'saved')}`, 'R05 separate failure and success are both visible');
+  assert.deepEqual(policyOnDisk().verifyCommands, []);
+  await waitFor(activate('仓库'), 'R05 leave the contract screen');
+  await waitFor(activate('巡检'), 'R05 return to the original patrol screen');
+  await waitFor(activate('托管契约'), 'R05 reopen contracts');
+  await waitFor(`${contractState('verifyCommands', 'failed')} && ${contractState('cadenceDays', 'saved')}`, 'R05 keep both field results on remount');
+  await waitFor(clickRetry('verifyCommands'), 'R05 retry just the failed verify field');
+  await waitFor(contractState('verifyCommands', 'failed'), 'R05 an unchanged invalid value fails honestly even on retry');
+  assert.equal(policyOnDisk().cadenceDays, 14);
+
+  await waitFor(changeCommand('npm test'), 'R06 type the first verification text');
+  holdNextIdentity();
+  try {
+    await waitFor(activate('保存验收命令'), 'R06 submit the first version through the real form');
+    await waitForDisk(() => existsSync(identityHeld(dir)), 'R06 backend identity fixture holds the submitted write');
+    await waitFor(changeCommand('npm run lint'), 'R06 type a later draft while the first save is pending');
+  } finally { releaseIdentity(); }
+  await waitForDisk(() => policyOnDisk().verifyCommands[0] === 'npm test', 'R06 only the submitted text was committed');
+  await waitFor(`(${commandInput})?.value === 'npm run lint' && ${contractState('verifyCommands', 'saved')}`, 'R06 the late first result cannot discard the new unsaved draft');
+  await waitFor(activate('保存验收命令'), 'R06 save the retained version separately');
+  await waitForDisk(() => policyOnDisk().verifyCommands[0] === 'npm run lint', 'R06 later draft can be saved normally');
+  await waitFor(`(${commandInput})?.value === 'npm run lint' && ${contractState('verifyCommands', 'saved')} &&
+      !(${contractCard})?.textContent.includes('未提交草稿')`, 'R06 normal successful save acknowledges only its own submitted draft');
+  await waitFor(changeCommand(''), 'restore the pre-test empty verification array');
+  await waitFor(activate('保存验收命令'), 'save the empty verification array');
+  await waitForDisk(() => policyOnDisk().verifyCommands.length === 0, 'verification text restored');
+  await waitFor(changeSelect(cadenceSelect, '0'), 'restore the pre-test policy cadence');
+  await waitForDisk(() => policyOnDisk().cadenceDays === 0, 'policy cadence restored');
+  console.log('BETA_FOLLOWUP_C_CONTRACT_RECEIPTS_AND_DRAFTS_PASSED');
+
   await waitFor(activate('维护工单'), 'patrol jobs tab');
   await waitFor(activate('立即扫描（规则）'), 'rule scan button');
   const alphaTitle = `${alphaRepo} 缺少中文简介`;

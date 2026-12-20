@@ -1619,10 +1619,10 @@ test('S01 the real catalog form submits exactly edited fields, preserving origin
 
   open();
   stance().props.onChange({ target: { value: 'preferred' } });
-  textField('配件标签').props.onChange('new-tag');
+  textField('标签内容').props.onChange('new-tag');
   save();
   await tick();
-  assert.deepEqual(sent[1], { fullName, stance: 'preferred', tags: ['new-tag'],
+  assert.deepEqual(sent[1], { fullName, stance: 'preferred', tags: ['old-tag', 'new-tag'],
     expectedFields: { stance: 'watch', tags: ['old-tag'] } });
   assert.equal(sent.length, 2);
 });
@@ -1658,4 +1658,53 @@ test('S02 multiline input preserves old blank lines and break bytes on a punctua
   assert.deepEqual(sent, [{
     fullName, expectedFields: { note: original.note }, note: original.note + '!\nnew line',
   }], 'only the note is sent; older separators persist and the newly entered line uses LF');
+});
+
+test('S03 tag form treats new and existing commas and spaces literally, and leaves note bytes out of the patch', async () => {
+  const fullName = 'synthetic/s03-literal-tag-form';
+  const original = { fullName, url: 'https://github.com/' + fullName, description: '', language: '',
+    licenseName: '', safeLicense: false, adoptedInRepos: [], stance: 'watch',
+    note: 'first\r\nsecond', tags: ['dark mode', 'client,server'] };
+  const sent = [];
+  const view = component('PartsHunterPane', {
+    getPartsCatalog: async () => [original],
+    savePartCatalogItem: async input => { sent.push(JSON.parse(JSON.stringify(input))); return [original]; },
+  });
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop };
+  const render = () => view.render(props);
+  const tagInput = () => nodes(render()).find(node => node.type === 'TextArea' && node.props.label === '标签内容');
+  render();
+  await view.effects();
+  nodes(render()).find(node => node.type === 'SegmentedControl' && node.props.label === '配件视图切换').props.onChange('catalog');
+  render();
+  await view.effects();
+  button(render(), '编辑').props.onClick();
+  tagInput().props.onChange('DARK MODE');
+  button(render(), '保存配件').props.onClick();
+  await tick();
+  assert.match(text(render()), /这个标签已存在/);
+  assert.equal(tagInput().props.value, 'DARK MODE', 'rejected duplicate retains its draft');
+  assert.deepEqual(sent, []);
+
+  tagInput().props.onChange('client, web mode');
+  // Save also applies a valid pending tag if the user did not click the
+  // optional draft-only Add button first. It is still exactly one literal tag.
+  button(render(), '保存配件').props.onClick();
+  await tick();
+  assert.deepEqual(sent, [{
+    fullName, tags: ['dark mode', 'client,server', 'client, web mode'],
+    expectedFields: { tags: ['dark mode', 'client,server'] },
+  }]);
+  assert.equal(original.note, 'first\r\nsecond');
+
+  button(render(), '编辑').props.onClick();
+  tagInput().props.onChange('pending tag');
+  nodes(render()).find(node => node.props['aria-label'] === '编辑标签 client,server').props.onClick();
+  assert.equal(tagInput().props.value, 'client,server');
+  button(render(), '保存配件').props.onClick();
+  await tick();
+  assert.deepEqual(sent[1], {
+    fullName, tags: ['dark mode', 'client,server', 'pending tag'],
+    expectedFields: { tags: ['dark mode', 'client,server'] },
+  }, 'selecting another tag does not silently discard a valid already typed tag');
 });

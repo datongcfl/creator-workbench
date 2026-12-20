@@ -644,9 +644,27 @@ body,
   color: var(--color-text-secondary);
   font-size: var(--wb-size-meta);
   line-height: 1.4;
-  white-space: normal;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.wb-tag-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 1px 3px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.wb-tag-action:focus-visible { outline: 1px solid var(--color-border-emphasized); }
+.wb-tag-error { color: var(--wb-color-danger); }
 
 .wb-meta {
   font-size: var(--wb-size-meta);

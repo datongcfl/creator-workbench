@@ -1193,3 +1193,21 @@ test('S02 MCP whole-line comparison matches LF, CRLF, and legacy bare CR without
   const append = await saveCatalogTool(client, trailing, 'next');
   assert.equal(append.data.item.note, 'first\r\rnext', 'append does not turn a pre-existing bare CR boundary into CRLF');
 });
+
+test('S03 no note-only or guarded tag edit renormalizes retained accepted catalog tag strings', async t => {
+  const dir = scratch(t);
+  const fullName = 'synthetic/s03-legacy-literal-tags';
+  const user = 101;
+  const legacy = [' dark mode ', 'client,server', 'two\r\nlines'];
+  memory.savePartCatalogItem(dir, user, catalogFixture('s03-legacy-literal-tags', 'original note'));
+  const before = readPart(dir, 's03-legacy-literal-tags');
+  memory.writeMemoryFile(dir, user, 'parts', { version: 1, items: [{ ...before, tags: legacy }] });
+  memory.savePartCatalogItem(dir, user, { fullName, note: 'only note', expectedFields: { note: before.note } });
+  assert.deepEqual(readPart(dir, 's03-legacy-literal-tags').tags, legacy);
+  memory.savePartCatalogItem(dir, user, {
+    fullName, tags: [...legacy, ' new literal '], expectedFields: { tags: legacy },
+  });
+  const after = readPart(dir, 's03-legacy-literal-tags');
+  assert.deepEqual(after.tags, [...legacy, 'new literal']);
+  assert.equal(after.note, 'only note');
+});

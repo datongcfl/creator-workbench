@@ -10,7 +10,7 @@ import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/Segme
 import { Skeleton } from '@astryxdesign/core/Skeleton';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { ExternalLink, Search, Sparkles, Trash2 } from 'lucide-react';
+import { ExternalLink, Pencil, Search, Sparkles, Trash2, X } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
 import type {
   AiActivityPayload,
@@ -87,25 +87,14 @@ const PartsViewTab: React.FC<{ value: PartsView; children: string; testId: strin
   <SegmentedControlItem value={value} label={children} data-testid={testId} />
 );
 
-function parseTagsInput(value: string): string[] {
-  const seen = new Set<string>();
-  const tags: string[] = [];
-  for (const raw of value.split(/[,，\s]+/)) {
-    const tag = raw.trim();
-    if (!tag) continue;
-    const key = tag.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    tags.push(tag);
-  }
-  return tags;
-}
-
 type CatalogEditor = {
   base: Pick<PartCatalogEntry, 'fullName' | 'stance' | 'note' | 'tags'>;
   stance: PartStance;
   note: string;
-  tagsInput: string;
+  tags: string[];
+  tagText: string;
+  editingTag: string | null;
+  tagError: string | null;
 };
 
 function noteForTextArea(note: string) {
@@ -141,25 +130,34 @@ function beginCatalogEdit(entry: PartCatalogEntry): CatalogEditor {
   const { fullName, stance, note, tags } = entry;
   return {
     base: { fullName, stance, note, tags: [...tags] },
-    stance, note: noteForTextArea(note), tagsInput: tags.join(', '),
+    stance, note: noteForTextArea(note), tags: [...tags], tagText: '', editingTag: null, tagError: null,
   };
 }
 
+function settleCatalogTag(draft: CatalogEditor): CatalogEditor {
+  const { tags, tagText, editingTag } = draft;
+  const reset = { ...draft, tagText: '', editingTag: null, tagError: null };
+  if (editingTag === null && !tagText.trim()) return reset;
+  if (editingTag !== null && tagText === noteForTextArea(editingTag)) return reset;
+  const tag = (editingTag === null ? tagText : noteFromTextArea(tagText, editingTag)).trim();
+  if (tag.length < 1 || tag.length > 32) return { ...draft, tagError: '单个标签需为 1–32 字。' };
+  if (tags.some(old => old !== editingTag && old.toLowerCase() === tag.toLowerCase())) {
+    return { ...draft, tagError: '这个标签已存在。' };
+  }
+  if (editingTag === null && tags.length >= 8) return { ...draft, tagError: '最多保留 8 个标签。' };
+  return { ...reset, tags: editingTag === null ? [...tags, tag] : tags.map(old => old === editingTag ? tag : old) };
+}
+
 function catalogEditorPatch(draft: CatalogEditor): PartCatalogInput | null {
-  const { base, stance, note, tagsInput } = draft;
+  const { base, stance, note, tags } = draft;
   const values: Partial<Pick<PartCatalogEntry, 'stance' | 'note' | 'tags'>> = {};
   const expectedFields: typeof values = {};
   if (stance !== base.stance) { values.stance = stance; expectedFields.stance = base.stance; }
   const storedNote = noteFromTextArea(note, base.note);
   if (storedNote !== base.note) { values.note = storedNote; expectedFields.note = base.note; }
-  // The existing tag input is not a reversible encoding: never parse its
-  // untouched presentation back into data. A later task owns tag editing UX.
-  if (tagsInput !== base.tags.join(', ')) {
-    const tags = parseTagsInput(tagsInput);
-    if (tags.length !== base.tags.length || tags.some((tag, index) => tag !== base.tags[index])) {
-      values.tags = tags;
-      expectedFields.tags = base.tags;
-    }
+  if (tags.length !== base.tags.length || tags.some((tag, index) => tag !== base.tags[index])) {
+    values.tags = tags;
+    expectedFields.tags = base.tags;
   }
   return Object.keys(values).length ? { fullName: base.fullName, ...values, expectedFields } : null;
 }
@@ -241,9 +239,20 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogBusyName, setCatalogBusyName] = useState<string | null>(null);
   const [catalogEditor, setCatalogEditor] = useState<CatalogEditor | null>(null);
-  const editCatalog = (patch: Partial<Pick<CatalogEditor, 'note' | 'stance' | 'tagsInput'>>) => {
+  const editCatalog = (patch: Partial<Omit<CatalogEditor, 'base'>>) => {
     setCatalogEditor(current => current ? { ...current, ...patch } : current);
   };
+  const commitTag = () => setCatalogEditor(current => current ? settleCatalogTag(current) : current);
+  const startTagEdit = (tag: string) => setCatalogEditor(current => {
+    if (!current || current.editingTag === tag) return current;
+    const completed = settleCatalogTag(current);
+    if (completed.tagError) return completed;
+    return { ...completed, editingTag: tag, tagText: noteForTextArea(tag) };
+  });
+  const removeTag = (tag: string) => setCatalogEditor(current => current ? ({
+    ...current, tags: current.tags.filter(old => old !== tag), tagError: null,
+    ...(current.editingTag === tag ? { editingTag: null, tagText: '' } : {}),
+  }) : current);
 
   const [jobForm, setJobForm] = useState<JobFormState | null>(null);
   const [jobBusy, setJobBusy] = useState(false);
@@ -476,7 +485,12 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       notify('当前会话不支持保存个人配件库', 'error');
       return;
     }
-    const patch = catalogEditorPatch(catalogEditor);
+    const editorWithPendingTag = settleCatalogTag(catalogEditor);
+    if (editorWithPendingTag.tagError) {
+      setCatalogEditor(editorWithPendingTag);
+      return;
+    }
+    const patch = catalogEditorPatch(editorWithPendingTag);
     if (!patch) {
       setCatalogEditor(null);
       notify('没有需要保存的改动', 'info');
@@ -1015,13 +1029,38 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                               placeholder="记录适用场景、坑点或接入注意事项..."
                               size="sm"
                             />
-                            <TextInput
-                              label="配件标签（逗号或空格分隔）"
-                              value={catalogEditor.tagsInput}
-                              onChange={tagsInput => editCatalog({ tagsInput })}
-                              placeholder="如：markdown, editor, 暗色主题"
-                              size="sm"
-                            />
+                            <div className="wb-panel-section" data-testid="catalog-tag-editor">
+                              <div className="wb-part-tags" aria-label="当前标签">
+                                {catalogEditor.tags.map(tag => (
+                                  <span key={tag} className="wb-part-tag">
+                                    <button type="button" className="wb-tag-action" aria-label={`编辑标签 ${tag}`}
+                                      onClick={() => startTagEdit(tag)}>
+                                      {tag}<Pencil size={11} aria-hidden="true" />
+                                    </button>
+                                    <button type="button" className="wb-tag-action" aria-label={`移除标签 ${tag}`}
+                                      onClick={() => removeTag(tag)}><X size={12} aria-hidden="true" /></button>
+                                  </span>
+                                ))}
+                              </div>
+                              <TextArea
+                                label="标签内容"
+                                description="每次只输入一个标签；空格和逗号会保留。"
+                                value={catalogEditor.tagText}
+                                onChange={tagText => editCatalog({ tagText, tagError: null })}
+                                placeholder="如：dark mode"
+                                rows={1}
+                                size="sm"
+                              />
+                              {catalogEditor.tagError && <div className="wb-meta wb-tag-error" role="status">{catalogEditor.tagError}</div>}
+                              <div className="wb-card-actions">
+                                <Button label={catalogEditor.editingTag !== null ? '确认修改' : '添加标签'}
+                                  variant="secondary" size="sm" onClick={commitTag} />
+                                {catalogEditor.editingTag !== null && (
+                                  <Button label="取消修改标签" variant="ghost" size="sm"
+                                    onClick={() => editCatalog({ editingTag: null, tagText: '', tagError: null })} />
+                                )}
+                              </div>
+                            </div>
                             <div className="wb-card-actions">
                               <Button label="取消编辑" variant="ghost" size="sm" onClick={() => setCatalogEditor(null)} />
                               <Button

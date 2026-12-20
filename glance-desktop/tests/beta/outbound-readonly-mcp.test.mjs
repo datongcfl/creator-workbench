@@ -606,6 +606,170 @@ test('MCP diagnostics distinguishes a missing snapshot and a corrupt snapshot in
   }
 });
 
+function authorizeFixtureCatalog(dir) {
+  require('../../beta-settings').saveBoundMcpAuthorization(dir, '101', true);
+  writeRuntimeDiagnostics(dir, {
+    ...emptyRuntimeDiagnostics(APP_VERSION), appPid: process.pid, appRunning: true,
+    account: { bound: true, accountId: '101', owner: 'synthetic-catalog', stopped: false },
+    mcpLocalActionsEnabled: true,
+  });
+}
+async function startCatalogMcp(t, dir) {
+  const client = startMcpClient(dir);
+  t.after(() => client.close());
+  const reply = await client.request('initialize', {
+    protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'fixture-catalog', version: '1' },
+  });
+  assert.equal(reply.error, undefined);
+  client.notify('notifications/initialized');
+  return client;
+}
+const catalogFixture = (name, note, extra = {}) => ({
+  fullName: 'synthetic/' + name, url: 'https://github.com/synthetic/' + name, stance: 'watch', note, ...extra,
+});
+const saveCatalogTool = (client, name, note, extra) =>
+  callTool(client, 'workbench_save_part_catalog_item', catalogFixture(name, note, extra));
+const readPart = (dir, name, account = 101) => memory.readMemoryFile(dir, account, 'parts').items
+  .find(item => item.fullName.toLowerCase() === ('synthetic/' + name).toLowerCase());
+const catalogPath = dir => path.join(dir, 'workbench-memory-accounts', '101', 'parts-catalog.json');
+
+async function holdCatalogTransaction(t, dir) {
+  const release = path.join(dir, 'allow-catalog-transaction');
+  const fixture = `
+const fs = require('node:fs');
+const { withAccountMemoryWrite } = require('./account-memory');
+withAccountMemoryWrite(process.argv[1], 101, () => {
+  process.send('locked');
+  const until = Date.now() + 7000;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(process.argv[2])) {
+    if (Date.now() >= until) throw new Error('synthetic contention timed out');
+    Atomics.wait(wait, 0, 0, 10);
+  }
+});`;
+  const holder = spawn(process.execPath, ['-e', fixture, dir, release], {
+    cwd: desktopDir, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+  });
+  const done = new Promise(resolve => holder.once('exit', resolve));
+  t.after(() => { if (holder.exitCode === null) holder.kill(); return done; });
+  await new Promise((resolve, reject) => {
+    holder.once('message', value => value === 'locked' ? resolve() : reject(new Error('unexpected lock signal')));
+    holder.once('error', reject);
+    holder.once('exit', code => reject(new Error('fixture exited before acquiring the lock: '+code)));
+  });
+  return async () => { fs.writeFileSync(release, 'go'); assert.equal(await done, 0); fs.rmSync(release); };
+}
+
+test('Follow-up A R01 two stdio MCP processes keep both same-key appends after a third save and restart', { timeout: 30000 }, async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  memory.savePartCatalogItem(dir, 202, catalogFixture('shared', 'other account only'));
+  const left = await startCatalogMcp(t, dir);
+  const right = await startCatalogMcp(t, dir);
+  for (let i = 0; i < 4; i++) {
+    const name = i === 0 ? 'shared' : 'shared-' + i;
+    memory.savePartCatalogItem(dir, 101, catalogFixture(name, 'seed'));
+    const release = await holdCatalogTransaction(t, dir);
+    let completed = false;
+    const calls = Promise.all([
+      saveCatalogTool(left, name, 'left'),
+      saveCatalogTool(right, name, 'right', { fullName: 'Synthetic/' + name.toUpperCase() }),
+    ]).finally(() => { completed = true; });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const stillWaiting = !completed;
+    await release();
+    assert.ok(stillWaiting, 'both real callers are blocked behind the existing account writer');
+    const results = await calls;
+    for (const response of results) {
+      assert.equal(response.error, undefined);
+      assert.equal(response.data.saved, true);
+    }
+    assert.deepEqual(new Set(readPart(dir, name).note.split('\n')), new Set(['seed', 'left', 'right']));
+    assert.ok(results.some(r => r.data.item.note === readPart(dir, name).note),
+      'the final writer must return exactly the note it committed');
+    const third = await saveCatalogTool(left, name, 'third');
+    assert.equal(third.error, undefined);
+    assert.equal(third.data.item.note, readPart(dir, name).note);
+    assert.deepEqual(new Set(readPart(dir, name).note.split('\n')), new Set(['seed', 'left', 'right', 'third']));
+  }
+  assert.equal((await left.close()).code, 0);
+  assert.equal((await right.close()).code, 0);
+  const restarted = await startCatalogMcp(t, dir);
+  const catalog = await callTool(restarted, 'workbench_list_parts_catalog', {});
+  assert.equal(catalog.error, undefined);
+  assert.equal(catalog.data.items.length, 4);
+  for (const entry of catalog.data.items) {
+    assert.deepEqual(new Set(entry.note.split('\n')), new Set(['seed', 'left', 'right', 'third']));
+  }
+  assert.equal(readPart(dir, 'shared', 202).note, 'other account only');
+});
+
+test('Follow-up A R02 MCP cap is all-or-nothing at exact, one-short and full lengths', async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  const client = await startCatalogMcp(t, dir);
+  for (const [name, total, addition] of [['exact', 995, 'abcd'], ['short', 996, 'abcd'], ['full', 1000, 'a'], ['separator', 999, 'a']]) {
+    const seed = '界'.repeat(total);
+    memory.savePartCatalogItem(dir, 101, catalogFixture(name, seed));
+    const primary = fs.readFileSync(catalogPath(dir));
+    const backup = fs.existsSync(catalogPath(dir) + '.bak') ? fs.readFileSync(catalogPath(dir) + '.bak') : null;
+    const response = await saveCatalogTool(client, name, addition);
+    if (name === 'exact') {
+      assert.equal(response.error, undefined);
+      assert.equal(response.data.saved, true);
+      assert.equal(response.data.item.note, seed + '\n' + addition);
+      assert.equal(readPart(dir, name).note.length, 1000);
+    } else {
+      assert.match(response.error?.message ?? '', /1000.*(?:未追加|未保存|保留)/);
+      assert.deepEqual(fs.readFileSync(catalogPath(dir)), primary, 'failed append changes no catalog bytes');
+      if (backup) assert.deepEqual(fs.readFileSync(catalogPath(dir) + '.bak'), backup);
+      else assert.equal(fs.existsSync(catalogPath(dir) + '.bak'), false);
+      assert.equal(readPart(dir, name).note, seed);
+    }
+  }
+});
+
+test('Follow-up A R02 full entries are explicit no-ops, substrings append, and replace stays explicit', async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  const client = await startCatalogMcp(t, dir);
+  const seed = '完整前缀文本\r\nblock A\r\nblock B';
+  memory.savePartCatalogItem(dir, 101, catalogFixture('entry', seed));
+  const before = fs.readFileSync(catalogPath(dir));
+  const duplicate = await saveCatalogTool(client, 'entry', 'block A\nblock B');
+  assert.equal(duplicate.error, undefined);
+  assert.equal(duplicate.data.saved, false);
+  assert.equal(duplicate.data.noteStatus, 'unchanged');
+  assert.equal(duplicate.data.item.note, seed);
+  assert.deepEqual(fs.readFileSync(catalogPath(dir)), before);
+  assert.equal(fs.existsSync(catalogPath(dir) + '.bak'), false, 'a pure duplicate does not write a backup either');
+
+  const substring = await saveCatalogTool(client, 'entry', '前缀');
+  assert.equal(substring.error, undefined);
+  assert.equal(substring.data.saved, true);
+  assert.equal(substring.data.noteStatus, 'appended');
+  assert.equal(substring.data.item.note, seed + '\n前缀');
+  const duplicateWithStance = await saveCatalogTool(client, 'entry', '前缀', { stance: 'preferred' });
+  assert.equal(duplicateWithStance.data.saved, true, 'stance change actually saved');
+  assert.equal(duplicateWithStance.data.noteStatus, 'unchanged', 'no note change reported separately');
+  assert.equal(duplicateWithStance.data.item.note, substring.data.item.note);
+
+  const replaced = await saveCatalogTool(client, 'entry', '人工明确替换', { appendNote: false });
+  assert.equal(replaced.error, undefined);
+  assert.equal(replaced.data.noteStatus, 'replaced');
+  assert.equal(replaced.data.item.note, '人工明确替换');
+  const cleared = await saveCatalogTool(client, 'entry', '', { appendNote: false });
+  assert.equal(cleared.error, undefined);
+  assert.equal(cleared.data.item.note, '', 'explicit replacement may still clear a note');
+  assert.equal(readPart(dir, 'entry').note, '');
+
+  memory.savePartCatalogItem(dir, 101, catalogFixture('full-dup', 'x'.repeat(1000)));
+  const fullDup = await saveCatalogTool(client, 'full-dup', 'x'.repeat(1000));
+  assert.equal(fullDup.error, undefined, 'full but already present is not an overflow');
+  assert.equal(fullDup.data.saved, false);
+  assert.equal(fullDup.data.noteStatus, 'unchanged');
+});
+
 test('M3.6 gated local actions stay read-only by default and allow only append catalog, ready work orders and new guardrails when enabled', async (t) => {
   const dir = scratch(t);
   const LOCAL_DISABLED = 'MCP 本地动作授权未开启：请在桌面端「接入 → 边界与数据」开启后重试';

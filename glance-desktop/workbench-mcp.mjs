@@ -22,7 +22,7 @@ const {
   indexedRepoPrivacy,
   writeMemoryFile,
   readAccountMemory,
-  savePartCatalogItem,
+  savePartCatalogItemWithResult,
   saveRepoGuardrail,
   isValidRepoKey,
   isValidGuardrailKey,
@@ -397,7 +397,7 @@ const TOOLS = [
         stance: { type: 'string', enum: [...PART_STANCES] },
         tags: { type: 'array', items: { type: 'string' } },
         note: { type: 'string' },
-        appendNote: { type: 'boolean', description: 'Preserve existing note and append new note (default true)' },
+        appendNote: { type: 'boolean', description: 'Append a complete note without truncation (default true). Set false to explicitly replace it.' },
         removeAdoptedRepos: { type: 'array', items: { type: 'string' } },
         caller: { type: 'string' },
       },
@@ -602,41 +602,19 @@ async function executeLocalAction(name, input) {
         throw new Error('appendNote 必须为布尔值');
       }
       const fullName = input.fullName.trim();
-      const envelope = readMemoryFile(USER_DATA_DIR, accountId, 'parts');
-      const existing = (envelope.items || []).find((item) => item.fullName.toLowerCase() === fullName.toLowerCase()) || null;
       const payload = { ...input };
       delete payload.caller;
       delete payload.appendNote;
-      if (Object.hasOwn(payload, 'note') && typeof payload.note !== 'string') throw new Error('配件备注无效');
-      if (input.appendNote !== false && typeof payload.note === 'string') {
-        if (!payload.note.trim()) {
-          // Default append mode must never wipe an existing manual note with an empty update.
-          delete payload.note;
-        } else {
-          const newNote = payload.note.trim();
-          const oldNote = existing?.note?.trim() || '';
-          if (oldNote) {
-            if (oldNote.includes(newNote)) {
-              payload.note = oldNote;
-            } else {
-              const room = 1000 - oldNote.length - 1;
-              payload.note = room > 0 ? `${oldNote}\n${newNote.slice(0, room)}` : oldNote;
-            }
-          } else {
-            payload.note = newNote;
-          }
-        }
-      }
       if (Object.hasOwn(input, 'removeAdoptedRepos')) {
         if (!Array.isArray(input.removeAdoptedRepos) || input.removeAdoptedRepos.some((key) => !isValidRepoKey(key))) {
           throw new Error('removeAdoptedRepos 必须为 repo:<id> 数组');
         }
       }
-      const items = savePartCatalogItem(USER_DATA_DIR, accountId, payload);
-      const item = items.find((entry) => entry.fullName.toLowerCase() === fullName.toLowerCase()) || null;
+      const { items, item, saved, noteStatus } = savePartCatalogItemWithResult(USER_DATA_DIR, accountId, payload, { appendNote: input.appendNote !== false });
       return {
         accountId,
-        saved: true,
+        saved,
+        noteStatus,
         item,
         totalCount: items.length,
         auditMeta: { repoKey: null, target: fullName },

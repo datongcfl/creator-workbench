@@ -14,6 +14,7 @@ const JOB_STATUSES = Object.freeze(['ready', 'dispatched', 'accepted', 'rejected
 const MAX_JOBS = 100;
 const MAX_BASELINE_FINGERPRINTS = 500;
 const MAX_PARTS = 300;
+const MAX_PART_NOTE_LENGTH = 1000;
 const MAX_REPOS_INDEX = 500;
 const PART_STANCES = Object.freeze(['preferred', 'watch', 'avoid']);
 const FULL_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -171,7 +172,7 @@ function validPartEntry(value) {
     Array.isArray(value.tags) && value.tags.length <= 8 &&
     value.tags.every((tag) => isText(tag, 32, 1)) &&
     unique(value.tags.map((tag) => tag.toLowerCase())) &&
-    isText(value.note, 1000) &&
+    isText(value.note, MAX_PART_NOTE_LENGTH) &&
     Array.isArray(value.adoptedInRepos) && value.adoptedInRepos.length <= 50 &&
     value.adoptedInRepos.every((repoKey) => typeof repoKey === 'string' && REPO_KEY_RE.test(repoKey)) &&
     unique(value.adoptedInRepos) &&
@@ -610,7 +611,30 @@ function saveRepoGuardrail(userDataDir, accountId, repoKey, guardrailInput) {
   return { global: envelope.global, byRepo };
 }
 
-function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Date() } = {}) {
+function resolvePartNote(input, existing, appendNote) {
+  if (!Object.hasOwn(input, 'note')) return { note: existing, noteStatus: 'not_provided' };
+  if (typeof input.note !== 'string') throw new Error('配件备注无效');
+  if (!appendNote) {
+    if (input.note.length > MAX_PART_NOTE_LENGTH) throw new Error('配件备注无效');
+    return { note: input.note, noteStatus: input.note === existing ? 'unchanged' : 'replaced' };
+  }
+  const added = input.note.trim();
+  // Match only whole lines (or a whole contiguous group of lines). CRLF
+  // normalization is for comparison only; never trim or rewrite old bytes.
+  const lines = value => value.replace(/\r\n/g, '\n');
+  if (!added || ('\n' + lines(existing) + '\n').includes('\n' + lines(added) + '\n')) {
+    return { note: existing, noteStatus: 'unchanged' };
+  }
+  const separator = existing && !existing.endsWith('\n') ? '\n' : '';
+  const note = existing + separator + added;
+  if (note.length > MAX_PART_NOTE_LENGTH) {
+    throw new Error(`配件备注超过 ${MAX_PART_NOTE_LENGTH} 字符上限，本次未追加；原备注保留。`);
+  }
+  return { note, noteStatus: 'appended' };
+}
+
+function updatePartCatalogItem(userDataDir, accountId, input,
+  { now = () => new Date(), appendNote = false, reportNoop = false } = {}) {
   if (!isRecord(input)) throw new Error('配件库条目无效');
   const envelope = readMemoryFile(userDataDir, accountId, 'parts');
   if (Object.hasOwn(input, 'deleteFullName')) {
@@ -621,7 +645,7 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
     if (nextItems.length !== envelope.items.length) {
       writeMemoryFile(userDataDir, accountId, 'parts', { version: MEMORY_VERSION, items: nextItems });
     }
-    return nextItems;
+    return { items: nextItems, item: null, saved: nextItems.length !== envelope.items.length, noteStatus: 'not_provided' };
   }
 
   const fullName = typeof input.fullName === 'string' ? input.fullName.trim() : '';
@@ -647,7 +671,7 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
   if (typeof safeLicense !== 'boolean') throw new Error('配件许可安全标记无效');
   const stance = Object.hasOwn(input, 'stance') ? input.stance : (existing?.stance ?? 'watch');
   if (!PART_STANCES.includes(stance)) throw new Error('配件定位无效，仅支持 preferred、watch、avoid');
-  const note = readText('note', 1000, existing?.note ?? '', '配件备注');
+  const { note, noteStatus } = resolvePartNote(input, existing?.note ?? '', appendNote);
 
   const rawTags = Object.hasOwn(input, 'tags')
     ? input.tags
@@ -707,6 +731,12 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
     updatedAt: nowIso,
   };
   if (!validPartEntry(nextEntry)) throw new Error('配件库字段无效');
+  if (reportNoop && existing && Object.entries(nextEntry).every(([key, value]) =>
+    key === 'updatedAt' || (Array.isArray(value)
+      ? value.length === existing[key].length && value.every((item, index) => item === existing[key][index])
+      : value === existing[key]))) {
+    return { items: envelope.items, item: existing, saved: false, noteStatus };
+  }
   if (!existing && envelope.items.length >= MAX_PARTS) {
     throw new Error('个人配件库已达 300 条上限，请先删除不需要的条目');
   }
@@ -714,7 +744,17 @@ function savePartCatalogItem(userDataDir, accountId, input, { now = () => new Da
     ? envelope.items.map((item, index) => (index === existingIndex ? nextEntry : item))
     : [...envelope.items, nextEntry];
   writeMemoryFile(userDataDir, accountId, 'parts', { version: MEMORY_VERSION, items: nextItems });
-  return nextItems;
+  return { items: nextItems, item: nextEntry, saved: true, noteStatus };
+}
+
+// Both desktop replacement and MCP append read, merge and return the stored
+// row under the same account transaction, not a caller's earlier snapshot.
+const changePartCatalogItem = serializedMemoryWriter(updatePartCatalogItem);
+function savePartCatalogItem(userDataDir, accountId, input, options) {
+  return changePartCatalogItem(userDataDir, accountId, input, options).items;
+}
+function savePartCatalogItemWithResult(userDataDir, accountId, input, { appendNote = false } = {}) {
+  return changePartCatalogItem(userDataDir, accountId, input, { appendNote, reportNoop: true });
 }
 
 module.exports = {
@@ -750,6 +790,7 @@ module.exports = {
   savePatrolRule,
   saveRepoGuardrail,
   savePartCatalogItem,
+  savePartCatalogItemWithResult,
   normalizeAccountId,
   isValidRepoKey,
   isValidGuardrailKey,
@@ -781,7 +822,5 @@ module.exports.savePatrolPolicy = serializedMemoryWriter(savePatrolPolicy);
 module.exports.savePatrolRule = serializedMemoryWriter(savePatrolRule);
 
 module.exports.saveRepoGuardrail = serializedMemoryWriter(saveRepoGuardrail);
-
-module.exports.savePartCatalogItem = serializedMemoryWriter(savePartCatalogItem);
 
 module.exports.writeReposIndex = serializedMemoryWriter(writeReposIndex);

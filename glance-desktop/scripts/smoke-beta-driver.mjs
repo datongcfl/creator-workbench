@@ -1,10 +1,59 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const expectedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const require = createRequire(import.meta.url);
+const crossWriterPart = {
+  fullName: 'synthetic/followup-cross-writer',
+  url: 'https://github.com/synthetic/followup-cross-writer', stance: 'watch',
+};
+
+async function smokeCatalogCrossWrite(webContents, dir, readPart) {
+  const { runMcpSession } = require('../mcp-client');
+  const desktopSave = patch => webContents.executeJavaScript(
+    `window.workbenchAPI.savePartCatalogItem(${JSON.stringify({ ...crossWriterPart, ...patch })})`);
+  await desktopSave({ note: 'synthetic original note' });
+  const mcpCall = command => runMcpSession({
+    command: process.env.WORKBENCH_BETA_SMOKE_NODE,
+    args: [fileURLToPath(new URL('../workbench-mcp.mjs', import.meta.url))],
+    env: { WORKBENCH_USER_DATA: dir },
+  }, async session => {
+    const result = await session.sendRequest('tools/call', {
+      name: 'workbench_save_part_catalog_item', arguments: { ...crossWriterPart, ...command },
+    });
+    return JSON.parse(result.content[0].text);
+  });
+  const [desktop, mcp] = await Promise.all([
+    desktopSave({ tags: ['desktop-tag'] }),
+    mcpCall({ note: 'MCP concurrent note' }),
+  ]);
+  assert.ok(desktop.find(row => row.fullName === crossWriterPart.fullName)?.tags.includes('desktop-tag'));
+  assert.equal(mcp.noteStatus, 'appended');
+  assert.equal(readPart().note, 'synthetic original note\nMCP concurrent note');
+  assert.deepEqual(readPart().tags, ['desktop-tag']);
+
+  const third = await mcpCall({ note: 'MCP follow-up note' });
+  assert.equal(third.item.note, 'synthetic original note\nMCP concurrent note\nMCP follow-up note');
+  assert.equal(readPart().note, third.item.note);
+  assert.deepEqual(readPart().tags, ['desktop-tag']);
+
+  // A separate seeded row confirms explicit desktop replacement is unchanged.
+  const replaceTarget = {
+    fullName: 'synthetic/followup-desktop-replace',
+    url: 'https://github.com/synthetic/followup-desktop-replace',
+  };
+  await mcpCall({ ...replaceTarget, note: 'synthetic seed' });
+  const replaced = await desktopSave({ ...replaceTarget, note: 'desktop explicit full replacement' });
+  assert.equal(replaced.find(row => row.fullName === replaceTarget.fullName)?.note, 'desktop explicit full replacement');
+  const afterReplace = await mcpCall({ ...replaceTarget, note: 'MCP after replacement' });
+  assert.equal(afterReplace.item.note, 'desktop explicit full replacement\nMCP after replacement');
+}
+
 
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
@@ -1244,6 +1293,10 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   writeFileSync(stateFile(dir), 'slow-owned');
   await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
   await sleep(220);
+  await smokeCatalogCrossWrite(webContents, dir, () =>
+    readJsonFile(partsCatalogFile).items.find(entry => entry.fullName === crossWriterPart.fullName));
+  console.log('BETA_FOLLOWUP_A_CROSS_WRITER_PASSED');
+
   writeFileSync(stateFile(dir), 'switched');
   await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
   await waitForDisk(() => {
@@ -1310,5 +1363,13 @@ export async function runAccessRestartSmoke(mainWindow, dir, account) {
   assert.equal(readSettings().mcpAuthorizationByAccount[account], false);
   assert.equal(readDiagnostics().mcpLocalActionsEnabled, false);
   if (account === '202') assert.equal(readSettings().mcpAuthorizationByAccount['101'], true, 'B revoke does not erase A');
+  const catalog = await webContents.executeJavaScript('window.workbenchAPI.getPartsCatalog()');
+  const crossWriter = catalog.find(row => row.fullName === crossWriterPart.fullName);
+  if (account === '101') {
+    assert.equal(crossWriter?.note, 'synthetic original note\nMCP concurrent note\nMCP follow-up note');
+    assert.deepEqual(crossWriter.tags, ['desktop-tag']);
+    assert.equal(catalog.find(row => row.fullName === 'synthetic/followup-desktop-replace')?.note,
+      'desktop explicit full replacement\nMCP after replacement');
+  } else assert.equal(crossWriter, undefined, 'the other account cannot see the cross-writer test record');
   console.log('BETA_ACCESS_RESTART_PASSED:' + account);
 }

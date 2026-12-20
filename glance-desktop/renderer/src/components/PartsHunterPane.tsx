@@ -87,7 +87,11 @@ const PartsViewTab: React.FC<{ value: PartsView; children: string; testId: strin
   <SegmentedControlItem value={value} label={children} data-testid={testId} />
 );
 
+type CatalogEditorField = 'stance' | 'note' | 'tags' | 'tagInput';
 type CatalogEditor = {
+  id: number;
+  revision: number;
+  changedAt: Record<CatalogEditorField, number>;
   base: Pick<PartCatalogEntry, 'fullName' | 'stance' | 'note' | 'tags'>;
   stance: PartStance;
   note: string;
@@ -96,6 +100,18 @@ type CatalogEditor = {
   editingTag: string | null;
   tagError: string | null;
 };
+type CatalogEditorUpdate = Partial<Pick<CatalogEditor, 'stance' | 'note' | 'tags' | 'tagText' | 'editingTag' | 'tagError'>>;
+type CatalogEditors = { active: string | null; drafts: Record<string, CatalogEditor> };
+
+function reviseCatalogEditor(draft: CatalogEditor, patch: CatalogEditorUpdate): CatalogEditor {
+  const changedAt = { ...draft.changedAt };
+  const revision = draft.revision + 1;
+  if (Object.hasOwn(patch, 'stance')) changedAt.stance = revision;
+  if (Object.hasOwn(patch, 'note')) changedAt.note = revision;
+  if (Object.hasOwn(patch, 'tags')) changedAt.tags = revision;
+  if (Object.hasOwn(patch, 'tagText') || Object.hasOwn(patch, 'editingTag')) changedAt.tagInput = revision;
+  return { ...draft, ...patch, revision, changedAt };
+}
 
 function noteForTextArea(note: string) {
   return note.replace(/\r\n?/g, '\n');
@@ -126,9 +142,10 @@ function noteFromTextArea(note: string, original: string) {
   });
 }
 
-function beginCatalogEdit(entry: PartCatalogEntry): CatalogEditor {
+function beginCatalogEdit(entry: PartCatalogEntry, id: number): CatalogEditor {
   const { fullName, stance, note, tags } = entry;
   return {
+    id, revision: 0, changedAt: { stance: 0, note: 0, tags: 0, tagInput: 0 },
     base: { fullName, stance, note, tags: [...tags] },
     stance, note: noteForTextArea(note), tags: [...tags], tagText: '', editingTag: null, tagError: null,
   };
@@ -136,7 +153,8 @@ function beginCatalogEdit(entry: PartCatalogEntry): CatalogEditor {
 
 function settleCatalogTag(draft: CatalogEditor): CatalogEditor {
   const { tags, tagText, editingTag } = draft;
-  const reset = { ...draft, tagText: '', editingTag: null, tagError: null };
+  const reset = tagText || editingTag !== null
+    ? reviseCatalogEditor(draft, { tagText: '', editingTag: null, tagError: null }) : draft;
   if (editingTag === null && !tagText.trim()) return reset;
   if (editingTag !== null && tagText === noteForTextArea(editingTag)) return reset;
   const tag = (editingTag === null ? tagText : noteFromTextArea(tagText, editingTag)).trim();
@@ -145,7 +163,7 @@ function settleCatalogTag(draft: CatalogEditor): CatalogEditor {
     return { ...draft, tagError: '这个标签已存在。' };
   }
   if (editingTag === null && tags.length >= 8) return { ...draft, tagError: '最多保留 8 个标签。' };
-  return { ...reset, tags: editingTag === null ? [...tags, tag] : tags.map(old => old === editingTag ? tag : old) };
+  return reviseCatalogEditor(reset, { tags: editingTag === null ? [...tags, tag] : tags.map(old => old === editingTag ? tag : old) });
 }
 
 function catalogEditorPatch(draft: CatalogEditor): PartCatalogInput | null {
@@ -160,6 +178,30 @@ function catalogEditorPatch(draft: CatalogEditor): PartCatalogInput | null {
     expectedFields.tags = base.tags;
   }
   return Object.keys(values).length ? { fullName: base.fullName, ...values, expectedFields } : null;
+}
+
+// A reply confirms only the submitted draft. A newly typed value for a
+// different field still owns the baseline the user saw; advancing that
+// baseline to an outside writer’s value would defeat the S01 conflict guard.
+function acceptCatalogSave(current: CatalogEditor, submitted: CatalogEditor,
+  patch: PartCatalogInput, saved: PartCatalogEntry): CatalogEditor | null {
+  if (current.revision === submitted.revision) return null;
+  const stanceChanged = current.changedAt.stance !== submitted.changedAt.stance;
+  const noteChanged = current.changedAt.note !== submitted.changedAt.note;
+  const tagsChanged = current.changedAt.tags !== submitted.changedAt.tags ||
+    current.changedAt.tagInput !== submitted.changedAt.tagInput;
+  return {
+    ...current,
+    base: {
+      ...current.base,
+      stance: Object.hasOwn(patch, 'stance') || !stanceChanged ? saved.stance : current.base.stance,
+      note: Object.hasOwn(patch, 'note') || !noteChanged ? saved.note : current.base.note,
+      tags: Object.hasOwn(patch, 'tags') || !tagsChanged ? [...saved.tags] : current.base.tags,
+    },
+    stance: stanceChanged ? current.stance : saved.stance,
+    note: noteChanged ? current.note : noteForTextArea(saved.note),
+    tags: tagsChanged ? current.tags : [...saved.tags],
+  };
 }
 
 function friendlyError(err: unknown, fallback = '操作失败'): string {
@@ -238,21 +280,47 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogBusyName, setCatalogBusyName] = useState<string | null>(null);
-  const [catalogEditor, setCatalogEditor] = useState<CatalogEditor | null>(null);
-  const editCatalog = (patch: Partial<Omit<CatalogEditor, 'base'>>) => {
-    setCatalogEditor(current => current ? { ...current, ...patch } : current);
+  const [editors, setEditors] = useState<CatalogEditors>({ active: null, drafts: {} });
+  const editorId = useRef(0);
+  const pendingEdits = useRef(new Set<string>());
+  const [pendingEditKeys, setPendingEditKeys] = useState<Set<string>>(() => new Set());
+  const catalogEditor = editors.active ? editors.drafts[editors.active] : null;
+
+  const putEditor = (key: string, id: number | null, change: (current: CatalogEditor) => CatalogEditor | null) => {
+    setEditors(state => {
+      const current = state.drafts[key];
+      if (!current || (id !== null && current.id !== id)) return state;
+      const next = change(current);
+      if (next === current) return state;
+      const drafts = { ...state.drafts };
+      if (next) drafts[key] = next;
+      else delete drafts[key];
+      return { active: !next && state.active === key ? null : state.active, drafts };
+    });
   };
-  const commitTag = () => setCatalogEditor(current => current ? settleCatalogTag(current) : current);
-  const startTagEdit = (tag: string) => setCatalogEditor(current => {
-    if (!current || current.editingTag === tag) return current;
+  const openCatalogEdit = (entry: PartCatalogEntry) => {
+    const key = entry.fullName.toLowerCase();
+    const draft = beginCatalogEdit(entry, ++editorId.current);
+    setEditors(state => ({
+      active: key, drafts: state.drafts[key] ? state.drafts : { ...state.drafts, [key]: draft },
+    }));
+  };
+  const reviseActiveEditor = (change: (current: CatalogEditor) => CatalogEditor | null) => {
+    if (catalogEditor && editors.active) putEditor(editors.active, catalogEditor.id, change);
+  };
+  const editCatalog = (patch: CatalogEditorUpdate) => reviseActiveEditor(current => reviseCatalogEditor(current, patch));
+  const commitTag = () => reviseActiveEditor(settleCatalogTag);
+  const startTagEdit = (tag: string) => reviseActiveEditor(current => {
+    if (current.editingTag === tag) return current;
     const completed = settleCatalogTag(current);
     if (completed.tagError) return completed;
-    return { ...completed, editingTag: tag, tagText: noteForTextArea(tag) };
+    return reviseCatalogEditor(completed, { editingTag: tag, tagText: noteForTextArea(tag) });
   });
-  const removeTag = (tag: string) => setCatalogEditor(current => current ? ({
-    ...current, tags: current.tags.filter(old => old !== tag), tagError: null,
+  const removeTag = (tag: string) => reviseActiveEditor(current => reviseCatalogEditor(current, {
+    tags: current.tags.filter(old => old !== tag), tagError: null,
     ...(current.editingTag === tag ? { editingTag: null, tagText: '' } : {}),
-  }) : current);
+  }));
+  const isCatalogBusy = (name: string) => catalogBusyName === name || pendingEditKeys.has(name.toLowerCase());
 
   const [jobForm, setJobForm] = useState<JobFormState | null>(null);
   const [jobBusy, setJobBusy] = useState(false);
@@ -288,6 +356,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
     // The mutation is authoritative over any refresh that started before it completed.
     catalogRequest.current++;
     setCatalog(items);
+    setCatalogLoading(false);
+    setCatalogError(null);
+  };
+
+  const applySavedCatalogRow = (saved: PartCatalogEntry) => {
+    catalogRequest.current++;
+    setCatalog(items => items.map(item => item.fullName.toLowerCase() === saved.fullName.toLowerCase() &&
+      Date.parse(item.updatedAt) <= Date.parse(saved.updatedAt) ? saved : item));
     setCatalogLoading(false);
     setCatalogError(null);
   };
@@ -479,37 +555,55 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   };
 
   const saveCatalogEdit = async (entry: PartCatalogEntry) => {
-    if (catalogEditor?.base.fullName !== entry.fullName) return;
-    const notify = onNotify.begin?.('catalog-edit:' + entry.fullName.toLowerCase()) ?? onNotify;
+    const key = entry.fullName.toLowerCase();
+    if (catalogEditor?.base.fullName !== entry.fullName || pendingEdits.current.has(key)) return;
+    const notify = onNotify.begin?.('catalog-edit:' + key) ?? onNotify;
     if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
       notify('当前会话不支持保存个人配件库', 'error');
       return;
     }
-    const editorWithPendingTag = settleCatalogTag(catalogEditor);
-    if (editorWithPendingTag.tagError) {
-      setCatalogEditor(editorWithPendingTag);
-      return;
-    }
-    const patch = catalogEditorPatch(editorWithPendingTag);
+    const submitted = settleCatalogTag(catalogEditor);
+    // A pending, valid tag is part of this submission even if the user did
+    // not click Add first. Keep it in the editable array while IPC is in flight.
+    putEditor(key, submitted.id, current => current.revision === catalogEditor.revision ? submitted : current);
+    if (submitted.tagError) return;
+    const patch = catalogEditorPatch(submitted);
     if (!patch) {
-      setCatalogEditor(null);
+      putEditor(key, submitted.id, current => current.revision === submitted.revision ? null : current);
       notify('没有需要保存的改动', 'info');
       return;
     }
-    setCatalogBusyName(entry.fullName);
+    pendingEdits.current.add(key);
+    setPendingEditKeys(new Set(pendingEdits.current));
     try {
       const items = await window.workbenchAPI.savePartCatalogItem(patch);
       if (!mountedRef.current) return;
-      applySavedCatalog(items);
-      setCatalogEditor(null);
+      const saved = Array.isArray(items) ? items.find(item => item.fullName.toLowerCase() === key) : undefined;
+      if (!saved) throw new Error('无法确认刚保存的配件记录，请先刷新核对。');
+      // An older reply for A must not replace the whole catalog after B was saved.
+      applySavedCatalogRow(saved);
+      putEditor(key, submitted.id, current => acceptCatalogSave(current, submitted, patch, saved));
       notify(`已更新 ${entry.fullName} 的配件库记录`);
     } catch (err) {
       if (mountedRef.current) {
+        if (catalogEditor.revision !== submitted.revision) {
+          putEditor(key, submitted.id, current => {
+            // A failed request kept no confirmed tag change. Put the pending
+            // input back exactly as entered unless the user later touched tags.
+            if (current.changedAt.tags !== submitted.changedAt.tags ||
+                current.changedAt.tagInput !== submitted.changedAt.tagInput) return current;
+            return reviseCatalogEditor(current, {
+              tags: catalogEditor.tags, tagText: catalogEditor.tagText,
+              editingTag: catalogEditor.editingTag, tagError: catalogEditor.tagError,
+            });
+          });
+        }
         notify(friendlyError(err, '保存个人配件库失败'), 'error');
         if (err instanceof Error && /PART_(?:NOTE|CATALOG)_CONFLICT\|/.test(err.message)) void refreshCatalog();
       }
     } finally {
-      if (mountedRef.current) setCatalogBusyName(null);
+      pendingEdits.current.delete(key);
+      if (mountedRef.current) setPendingEditKeys(new Set(pendingEdits.current));
     }
   };
 
@@ -524,7 +618,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       const items = await window.workbenchAPI.savePartCatalogItem({ deleteFullName: entry.fullName });
       if (!mountedRef.current) return;
       applySavedCatalog(items);
-      if (catalogEditor?.base.fullName === entry.fullName) setCatalogEditor(null);
+      putEditor(entry.fullName.toLowerCase(), null, () => null);
       if (jobForm?.fullName === entry.fullName) setJobForm(null);
       notify(`已从个人配件库删除 ${entry.fullName}`);
     } catch (err) {
@@ -899,14 +993,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                               label="记为御用"
                               variant="secondary"
                               size="sm"
-                              isDisabled={catalogBusyName === item.fullName}
+                              isDisabled={isCatalogBusy(item.fullName)}
                               onClick={() => { void saveStanceForItem(item, 'preferred'); }}
                             />
                             <Button
                               label="标为避坑"
                               variant="ghost"
                               size="sm"
-                              isDisabled={catalogBusyName === item.fullName}
+                              isDisabled={isCatalogBusy(item.fullName)}
                               onClick={() => { void saveStanceForItem(item, 'avoid'); }}
                             />
                             <Button
@@ -1062,12 +1156,12 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                               </div>
                             </div>
                             <div className="wb-card-actions">
-                              <Button label="取消编辑" variant="ghost" size="sm" onClick={() => setCatalogEditor(null)} />
+                              <Button label="取消编辑" variant="ghost" size="sm" onClick={() => reviseActiveEditor(() => null)} />
                               <Button
                                 label="保存配件"
                                 variant="primary"
                                 size="sm"
-                                isLoading={catalogBusyName === entry.fullName}
+                                isLoading={isCatalogBusy(entry.fullName)}
                                 onClick={() => { void saveCatalogEdit(entry); }}
                               />
                             </div>
@@ -1093,14 +1187,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                                 label="编辑"
                                 variant="ghost"
                                 size="sm"
-                                onClick={() => setCatalogEditor(beginCatalogEdit(entry))}
+                                onClick={() => openCatalogEdit(entry)}
                               />
                               <Button
                                 label="删除"
                                 variant="ghost"
                                 size="sm"
                                 icon={<Trash2 size={12} />}
-                                isDisabled={catalogBusyName === entry.fullName}
+                                isDisabled={isCatalogBusy(entry.fullName)}
                                 onClick={() => { void deleteCatalogItem(entry); }}
                               />
                               {entry.stance !== 'avoid' && (

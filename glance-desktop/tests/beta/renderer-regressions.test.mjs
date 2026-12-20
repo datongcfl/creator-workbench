@@ -1708,3 +1708,36 @@ test('S03 tag form treats new and existing commas and spaces literally, and leav
     expectedFields: { tags: ['dark mode', 'client,server'] },
   }, 'selecting another tag does not silently discard a valid already typed tag');
 });
+
+test('S04 retyping the submitted value is a newer draft version rather than an invitation to close the editor', async () => {
+  const fullName = 'synthetic/s04-same-text-new-version';
+  const original = { fullName, url: 'https://github.com/' + fullName, description: '', language: '', licenseName: '',
+    safeLicense: false, adoptedInRepos: [], stance: 'watch', tags: [], note: 'original',
+    createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:00:00.000Z' };
+  const response = deferred();
+  const sent = [];
+  const view = component('PartsHunterPane', {
+    getPartsCatalog: async () => [original],
+    savePartCatalogItem: async input => { sent.push(JSON.parse(JSON.stringify(input))); return response.promise; },
+  });
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop };
+  const render = () => view.render(props);
+  const note = () => nodes(render()).find(node => node.type === 'TextArea' && node.props.label === '配件备注');
+  render();
+  await view.effects();
+  nodes(render()).find(node => node.type === 'SegmentedControl' && node.props.label === '配件视图切换').props.onChange('catalog');
+  render(); await view.effects();
+  button(render(), '编辑').props.onClick();
+  note().props.onChange('typed');
+  button(render(), '保存配件').props.onClick();
+  assert.deepEqual(sent, [{ fullName, note: 'typed', expectedFields: { note: 'original' } }]);
+  note().props.onChange('a newer intermediate value');
+  note().props.onChange('typed');
+  response.resolve([{ ...original, note: 'typed', updatedAt: '2026-12-20T00:00:01.000Z' }]);
+  await tick();
+  assert.equal(note()?.props.value, 'typed', 'the later edit stays open even when the final text matches what was committed');
+  button(render(), '保存配件').props.onClick();
+  await tick();
+  assert.equal(note(), undefined, 'confirming the identical rebased text needs no new write');
+  assert.equal(sent.length, 1);
+});

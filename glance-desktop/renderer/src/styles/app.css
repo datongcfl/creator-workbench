@@ -580,6 +580,11 @@ body,
   border-radius: 0 4px 4px 0;
 }
 
+.wb-parts-catalog-note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .wb-vis-tag {
   display: inline-flex;
   align-items: center;

@@ -1598,7 +1598,8 @@ test('S01 the real catalog form submits exactly edited fields, preserving origin
   const render = () => view.render(props);
   const open = () => button(render(), '编辑').props.onClick();
   const save = () => button(render(), '保存配件').props.onClick();
-  const textField = label => nodes(render()).find(node => node.type === 'TextInput' && node.props.label.startsWith(label));
+  const textField = label => nodes(render()).find(node =>
+    ['TextInput', 'TextArea'].includes(node.type) && node.props.label.startsWith(label));
   const stance = () => nodes(render()).find(node => node.type === 'select' && node.props['aria-label'] === '配件库定位');
   render();
   await view.effects();
@@ -1624,4 +1625,37 @@ test('S01 the real catalog form submits exactly edited fields, preserving origin
   assert.deepEqual(sent[1], { fullName, stance: 'preferred', tags: ['new-tag'],
     expectedFields: { stance: 'watch', tags: ['old-tag'] } });
   assert.equal(sent.length, 2);
+});
+
+test('S02 multiline input preserves old blank lines and break bytes on a punctuation edit', async () => {
+  const fullName = 'synthetic/s02-mixed-line-endings';
+  const original = { fullName, url: 'https://github.com/' + fullName, description: '', language: '', licenseName: '',
+    safeLicense: false, adoptedInRepos: [], stance: 'watch', tags: ['existing'], note: 'first\r\n\r\nsecond\nthird\rfourth' };
+  const sent = [];
+  const view = component('PartsHunterPane', {
+    getPartsCatalog: async () => [original],
+    savePartCatalogItem: async input => { sent.push(JSON.parse(JSON.stringify(input))); return [original]; },
+  });
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop };
+  const render = () => view.render(props);
+  const field = () => nodes(render()).find(node => node.type === 'TextArea' && node.props.label === '配件备注');
+  render();
+  await view.effects();
+  nodes(render()).find(node => node.type === 'SegmentedControl' && node.props.label === '配件视图切换').props.onChange('catalog');
+  render();
+  await view.effects();
+  button(render(), '编辑').props.onClick();
+  const expectedDisplay = 'first\n\nsecond\nthird\nfourth';
+  assert.equal(field()?.props.value, expectedDisplay, 'the editor displays every line and blank line using browser newlines');
+  button(render(), '保存配件').props.onClick();
+  await tick();
+  assert.deepEqual(sent, [], 'opening and saving without changes does not send normalized line breaks');
+
+  button(render(), '编辑').props.onClick();
+  field().props.onChange(expectedDisplay + '!\nnew line');
+  button(render(), '保存配件').props.onClick();
+  await tick();
+  assert.deepEqual(sent, [{
+    fullName, expectedFields: { note: original.note }, note: original.note + '!\nnew line',
+  }], 'only the note is sent; older separators persist and the newly entered line uses LF');
 });

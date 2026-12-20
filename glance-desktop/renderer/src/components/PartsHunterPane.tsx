@@ -8,6 +8,7 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Skeleton } from '@astryxdesign/core/Skeleton';
+import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { ExternalLink, Search, Sparkles, Trash2 } from 'lucide-react';
 import { AiEngineBar } from './AiEngineBar';
@@ -107,9 +108,41 @@ type CatalogEditor = {
   tagsInput: string;
 };
 
+function noteForTextArea(note: string) {
+  return note.replace(/\r\n?/g, '\n');
+}
+
+function noteFromTextArea(note: string, original: string) {
+  const previous = noteForTextArea(original);
+  if (note === previous) return original;
+  if (!original.includes('\r')) return note;
+
+  // Browsers expose all textarea separators as LF. Preserve the original
+  // bytes for line breaks outside the edited span; new line breaks use LF.
+  let prefix = 0;
+  while (prefix < previous.length && prefix < note.length && previous[prefix] === note[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < previous.length - prefix && suffix < note.length - prefix &&
+      previous[previous.length - suffix - 1] === note[note.length - suffix - 1]) suffix++;
+  const endings = new Map<number, string>();
+  let collapsed = 0;
+  for (const match of original.matchAll(/\r\n|\r|\n/g)) {
+    endings.set((match.index ?? 0) - collapsed, match[0]);
+    collapsed += match[0].length - 1;
+  }
+  return note.replace(/\n/g, (_newline, index: number) => {
+    const unchangedIndex = index < prefix ? index
+      : index >= note.length - suffix ? index + previous.length - note.length : -1;
+    return endings.get(unchangedIndex) ?? '\n';
+  });
+}
+
 function beginCatalogEdit(entry: PartCatalogEntry): CatalogEditor {
   const { fullName, stance, note, tags } = entry;
-  return { base: { fullName, stance, note, tags: [...tags] }, stance, note, tagsInput: tags.join(', ') };
+  return {
+    base: { fullName, stance, note, tags: [...tags] },
+    stance, note: noteForTextArea(note), tagsInput: tags.join(', '),
+  };
 }
 
 function catalogEditorPatch(draft: CatalogEditor): PartCatalogInput | null {
@@ -117,7 +150,8 @@ function catalogEditorPatch(draft: CatalogEditor): PartCatalogInput | null {
   const values: Partial<Pick<PartCatalogEntry, 'stance' | 'note' | 'tags'>> = {};
   const expectedFields: typeof values = {};
   if (stance !== base.stance) { values.stance = stance; expectedFields.stance = base.stance; }
-  if (note !== base.note) { values.note = note; expectedFields.note = base.note; }
+  const storedNote = noteFromTextArea(note, base.note);
+  if (storedNote !== base.note) { values.note = storedNote; expectedFields.note = base.note; }
   // The existing tag input is not a reversible encoding: never parse its
   // untouched presentation back into data. A later task owns tag editing UX.
   if (tagsInput !== base.tags.join(', ')) {
@@ -955,7 +989,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                           {entry.language || '语言未标注'} · {entry.licenseName || '许可未核验'}
                           {entry.safeLicense ? ' · 许可初筛' : ''}
                         </div>
-                        <div className="wb-repo-memo">我的备注：{entry.note || '（暂无备注）'}</div>
+                        <div className="wb-repo-memo wb-parts-catalog-note">我的备注：{entry.note || '（暂无备注）'}</div>
                         <div className="wb-meta-wrap">
                           {entry.stance === 'avoid' && entry.adoptedInRepos.length > 0
                             ? `曾采用仓库（当前已标淘汰）：${adoptedNames}`
@@ -973,8 +1007,9 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                               <option value="watch">备选观察</option>
                               <option value="avoid">踩坑淘汰</option>
                             </select>
-                            <TextInput
+                            <TextArea
                               label="配件备注"
+                              rows={3}
                               value={catalogEditor.note}
                               onChange={note => editCatalog({ note })}
                               placeholder="记录适用场景、坑点或接入注意事项..."

@@ -630,13 +630,13 @@ function resolvePartNote(input, existing, appendNote) {
     return { note: input.note, noteStatus: input.note === existing ? 'unchanged' : 'replaced' };
   }
   const added = input.note.trim();
-  // Match only whole lines (or a whole contiguous group of lines). CRLF
-  // normalization is for comparison only; never trim or rewrite old bytes.
-  const lines = value => value.replace(/\r\n/g, '\n');
+  // Match only whole lines (or a contiguous group). Like the textarea,
+  // recognize LF, CRLF and legacy bare CR without rewriting old bytes.
+  const lines = value => value.replace(/\r\n?/g, '\n');
   if (!added || ('\n' + lines(existing) + '\n').includes('\n' + lines(added) + '\n')) {
     return { note: existing, noteStatus: 'unchanged' };
   }
-  const separator = existing && !existing.endsWith('\n') ? '\n' : '';
+  const separator = existing && !/[\r\n]$/.test(existing) ? '\n' : '';
   const note = existing + separator + added;
   if (note.length > MAX_PART_NOTE_LENGTH) {
     throw new Error(`配件备注超过 ${MAX_PART_NOTE_LENGTH} 字符上限，本次未追加；原备注保留。`);

@@ -48,7 +48,9 @@ test('local JSONL corruption is reported rather than counted as valid history', 
 });
 test('a blocked write never claims its audit was written if disk append failed', async (t) => {
   const failingLog = { append() { throw new Error('synthetic storage failure'); } };
-  assert.match(safeAppendAudit(failingLog, { action: 'repo_star' }), /synthetic storage failure/);
+  const failed = safeAppendAudit(failingLog, { action: 'repo_star' });
+  assert.deepEqual(failed, { audited: false, warning: '本地审计日志写入失败' });
+  assert.doesNotMatch(failed.warning, /synthetic storage failure/);
   const bridge = createBridge({ initialOwner: 'owner', auditLog: failingLog, runGhRaw: async () => { throw new Error('must not call gh'); } });
   const server = startBridgeServer(bridge, { host: '127.0.0.1', port: 0, sessionToken: 'synthetic-session', autoWarmup: false });
   await once(server, 'listening');

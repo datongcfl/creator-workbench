@@ -135,6 +135,21 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [localPane, setLocalPane] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
   const { targetRepoKey, query, result: savedResult, ruleResult = null } = paneState ?? localPane;
   const targetRepo = repos.find((repo) => `repo:${repo.id}` === targetRepoKey);
+  const activeProvider = modelConfig?.providers?.find(provider => provider.id === modelConfig.activeId);
+  let aiDestination = '尚未接入引擎，可在「接入」中配置';
+  if (hasActiveModel && activeProvider?.kind === 'cli') {
+    const commandName = activeProvider.command.split(/[\\/]/).pop() || '已配置命令';
+    aiDestination = `${activeProvider.name} · 本机 CLI ${commandName}；是否联网由该 CLI 决定`;
+  } else if (hasActiveModel && activeProvider?.kind === 'api') {
+    let host = '地址未确认';
+    try {
+      const url = new URL(activeProvider.baseUrl);
+      if (['https:', 'http:'].includes(url.protocol)) host = url.origin;
+    } catch { /* Do not echo a malformed or incomplete URL. */ }
+    aiDestination = `${activeProvider.name} · API ${host} · 模型 ${activeProvider.model || '未设置'}`;
+  }
+  const aiDataNotice = '会按需提交：当前需求、目标仓库名（可能是私库）/语言/简介及本地依赖摘要；提词可用避坑配件名和备注；评估可用红线、公开候选资料、配件备注与定位。';
+
   const missingTarget = Boolean(targetRepoKey && !targetRepo);
   const inputRef = useRef({ query, targetRepoKey, missingTarget });
   inputRef.current = { query, targetRepoKey, missingTarget };
@@ -616,6 +631,12 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
               />
             </div>
           </div>
+          <div className="wb-meta wb-parts-input-notice" data-testid="parts-rule-input-notice">
+            找配件：以检索词和搜索条件在 GitHub 查公开仓库，不调用模型。
+          </div>
+          <div className="wb-meta wb-parts-input-notice" data-testid="parts-ai-input-notice">
+            <strong>主动 AI 选型：</strong>{aiDestination}。{aiDataNotice}
+          </div>
 
           <div className="wb-chip-row">
             {QUICK_NEEDS.map((tag) => {
@@ -679,7 +700,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
             <Banner
               status="warning"
               title="AI 选型已回退规则检索，已保留规则候选"
-              description={aiFailure || result?.aiError || '请稍后重试或切换更快的 AI 引擎'}
+              description={`${aiFailure || result?.aiError || '请稍后重试或切换 AI 引擎'}。重试将使用 ${aiDestination}。${aiDataNotice}`}
               endContent={(
                 <Button
                   label="重试 AI 选型"

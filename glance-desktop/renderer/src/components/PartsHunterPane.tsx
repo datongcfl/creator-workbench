@@ -17,6 +17,7 @@ import type {
   ModelConfigPublic,
   PartCandidate,
   PartCatalogEntry,
+  PartCatalogInput,
   PartsHuntResult,
   PartStance,
   RepoItem,
@@ -99,6 +100,36 @@ function parseTagsInput(value: string): string[] {
   return tags;
 }
 
+type CatalogEditor = {
+  base: Pick<PartCatalogEntry, 'fullName' | 'stance' | 'note' | 'tags'>;
+  stance: PartStance;
+  note: string;
+  tagsInput: string;
+};
+
+function beginCatalogEdit(entry: PartCatalogEntry): CatalogEditor {
+  const { fullName, stance, note, tags } = entry;
+  return { base: { fullName, stance, note, tags: [...tags] }, stance, note, tagsInput: tags.join(', ') };
+}
+
+function catalogEditorPatch(draft: CatalogEditor): PartCatalogInput | null {
+  const { base, stance, note, tagsInput } = draft;
+  const values: Partial<Pick<PartCatalogEntry, 'stance' | 'note' | 'tags'>> = {};
+  const expectedFields: typeof values = {};
+  if (stance !== base.stance) { values.stance = stance; expectedFields.stance = base.stance; }
+  if (note !== base.note) { values.note = note; expectedFields.note = base.note; }
+  // The existing tag input is not a reversible encoding: never parse its
+  // untouched presentation back into data. A later task owns tag editing UX.
+  if (tagsInput !== base.tags.join(', ')) {
+    const tags = parseTagsInput(tagsInput);
+    if (tags.length !== base.tags.length || tags.some((tag, index) => tag !== base.tags[index])) {
+      values.tags = tags;
+      expectedFields.tags = base.tags;
+    }
+  }
+  return Object.keys(values).length ? { fullName: base.fullName, ...values, expectedFields } : null;
+}
+
 function friendlyError(err: unknown, fallback = '操作失败'): string {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
   const match = raw.match(/[A-Z][A-Z0-9_]+\|/);
@@ -175,11 +206,10 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>('all');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogBusyName, setCatalogBusyName] = useState<string | null>(null);
-  const [editingFullName, setEditingFullName] = useState<string | null>(null);
-  const [editStance, setEditStance] = useState<PartStance>('watch');
-  const [editNote, setEditNote] = useState('');
-  const [editNoteBase, setEditNoteBase] = useState('');
-  const [editTags, setEditTags] = useState('');
+  const [catalogEditor, setCatalogEditor] = useState<CatalogEditor | null>(null);
+  const editCatalog = (patch: Partial<Pick<CatalogEditor, 'note' | 'stance' | 'tagsInput'>>) => {
+    setCatalogEditor(current => current ? { ...current, ...patch } : current);
+  };
 
   const [jobForm, setJobForm] = useState<JobFormState | null>(null);
   const [jobBusy, setJobBusy] = useState(false);
@@ -406,32 +436,29 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   };
 
   const saveCatalogEdit = async (entry: PartCatalogEntry) => {
+    if (catalogEditor?.base.fullName !== entry.fullName) return;
     const notify = onNotify.begin?.('catalog-edit:' + entry.fullName.toLowerCase()) ?? onNotify;
     if (typeof window.workbenchAPI.savePartCatalogItem !== 'function') {
       notify('当前会话不支持保存个人配件库', 'error');
       return;
     }
+    const patch = catalogEditorPatch(catalogEditor);
+    if (!patch) {
+      setCatalogEditor(null);
+      notify('没有需要保存的改动', 'info');
+      return;
+    }
     setCatalogBusyName(entry.fullName);
     try {
-      const items = await window.workbenchAPI.savePartCatalogItem({
-        fullName: entry.fullName,
-        url: entry.url,
-        description: entry.description,
-        language: entry.language,
-        licenseName: entry.licenseName,
-        safeLicense: entry.safeLicense,
-        stance: editStance,
-        ...(editNote !== editNoteBase ? { note: editNote, expectedNote: editNoteBase } : {}),
-        tags: parseTagsInput(editTags),
-      });
+      const items = await window.workbenchAPI.savePartCatalogItem(patch);
       if (!mountedRef.current) return;
       applySavedCatalog(items);
-      setEditingFullName(null);
+      setCatalogEditor(null);
       notify(`已更新 ${entry.fullName} 的配件库记录`);
     } catch (err) {
       if (mountedRef.current) {
         notify(friendlyError(err, '保存个人配件库失败'), 'error');
-        if (err instanceof Error && err.message.includes('PART_NOTE_CONFLICT|')) void refreshCatalog();
+        if (err instanceof Error && /PART_(?:NOTE|CATALOG)_CONFLICT\|/.test(err.message)) void refreshCatalog();
       }
     } finally {
       if (mountedRef.current) setCatalogBusyName(null);
@@ -449,7 +476,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       const items = await window.workbenchAPI.savePartCatalogItem({ deleteFullName: entry.fullName });
       if (!mountedRef.current) return;
       applySavedCatalog(items);
-      if (editingFullName === entry.fullName) setEditingFullName(null);
+      if (catalogEditor?.base.fullName === entry.fullName) setCatalogEditor(null);
       if (jobForm?.fullName === entry.fullName) setJobForm(null);
       notify(`已从个人配件库删除 ${entry.fullName}`);
     } catch (err) {
@@ -466,15 +493,14 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   };
 
   const targetMeta = targetRepoKey ? repoMeta[targetRepoKey] : undefined;
-  const filteredCatalog = catalog
-    .filter((entry) => catalogFilter === 'all' || entry.stance === catalogFilter)
-    .filter((entry) => {
-      const keyword = catalogSearch.trim().toLowerCase();
-      if (!keyword) return true;
-      return `${entry.fullName} ${entry.description} ${entry.language} ${entry.note} ${entry.tags.join(' ')}`
-        .toLowerCase()
-        .includes(keyword);
-    });
+  const catalogKeyword = catalogSearch.trim().toLowerCase();
+  const filteredCatalog = catalog.filter((entry) =>
+    // A concurrent update may move a record out of its filter; keep the
+    // active editor visible so conflict feedback never hides its draft.
+    catalogEditor?.base.fullName === entry.fullName ||
+    ((catalogFilter === 'all' || entry.stance === catalogFilter) && (!catalogKeyword ||
+      `${entry.fullName} ${entry.description} ${entry.language} ${entry.note} ${entry.tags.join(' ')}`
+        .toLowerCase().includes(catalogKeyword))));
   const catalogByFullName = new Map(catalog.map((entry) => [entry.fullName.toLowerCase(), entry]));
 
   const renderJobForm = () => {
@@ -935,13 +961,13 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                             ? `曾采用仓库（当前已标淘汰）：${adoptedNames}`
                             : `已采用仓库：${adoptedNames || '尚未记录'}`}
                         </div>
-                        {editingFullName === entry.fullName ? (
+                        {catalogEditor?.base.fullName === entry.fullName ? (
                           <div className="wb-panel-section" style={{ gap: 6, marginTop: 6 }}>
                             <select
                               className="wb-select"
                               aria-label="配件库定位"
-                              value={editStance}
-                              onChange={(e) => setEditStance(e.target.value as PartStance)}
+                              value={catalogEditor.stance}
+                              onChange={(e) => editCatalog({ stance: e.target.value as PartStance })}
                             >
                               <option value="preferred">御用首选</option>
                               <option value="watch">备选观察</option>
@@ -949,20 +975,20 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                             </select>
                             <TextInput
                               label="配件备注"
-                              value={editNote}
-                              onChange={setEditNote}
+                              value={catalogEditor.note}
+                              onChange={note => editCatalog({ note })}
                               placeholder="记录适用场景、坑点或接入注意事项..."
                               size="sm"
                             />
                             <TextInput
                               label="配件标签（逗号或空格分隔）"
-                              value={editTags}
-                              onChange={setEditTags}
+                              value={catalogEditor.tagsInput}
+                              onChange={tagsInput => editCatalog({ tagsInput })}
                               placeholder="如：markdown, editor, 暗色主题"
                               size="sm"
                             />
                             <div className="wb-card-actions">
-                              <Button label="取消编辑" variant="ghost" size="sm" onClick={() => setEditingFullName(null)} />
+                              <Button label="取消编辑" variant="ghost" size="sm" onClick={() => setCatalogEditor(null)} />
                               <Button
                                 label="保存配件"
                                 variant="primary"
@@ -993,13 +1019,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                                 label="编辑"
                                 variant="ghost"
                                 size="sm"
-                                onClick={() => {
-                                  setEditingFullName(entry.fullName);
-                                  setEditStance(entry.stance);
-                                  setEditNote(entry.note);
-                                  setEditNoteBase(entry.note);
-                                  setEditTags(entry.tags.join(', '));
-                                }}
+                                onClick={() => setCatalogEditor(beginCatalogEdit(entry))}
                               />
                               <Button
                                 label="删除"

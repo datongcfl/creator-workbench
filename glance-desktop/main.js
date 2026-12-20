@@ -681,7 +681,7 @@ function toSerializableIpcError(error, fallbackCode = 'MEMORY_OPERATION_FAILED')
     : error?.code === 'UNSAFE_LOCAL_PATH'
       ? 'UNSAFE_LOCAL_PATH'
       : ['STORAGE_BUSY', 'STORAGE_COMMITTED_LOCK_ERROR', 'STORAGE_LOCK_ERROR', 'STORAGE_WRITE_UNCERTAIN',
-        'AI_RUN_CANCELLED', 'AI_QUOTA_EXHAUSTED', 'PART_NOTE_CONFLICT'].includes(error?.code)
+        'AI_RUN_CANCELLED', 'AI_QUOTA_EXHAUSTED', 'PART_NOTE_CONFLICT', 'PART_CATALOG_CONFLICT'].includes(error?.code)
         ? error.code
         : fallbackCode;
   const wrapped = new Error(`${code}|${raw}`);
@@ -1447,12 +1447,12 @@ function registerIpc() {
       if (!isPlainObject(input)) throw new Error('配件库条目无效');
       const allowed = new Set([
         'deleteFullName', 'fullName', 'url', 'description', 'language', 'licenseName',
-        'safeLicense', 'stance', 'tags', 'note', 'expectedNote', 'adoptedInRepos',
+        'safeLicense', 'stance', 'tags', 'note', 'expectedNote', 'expectedFields', 'adoptedInRepos',
       ]);
       if (Object.keys(input).some((key) => !allowed.has(key))) throw new Error('配件库包含不支持的字段');
-      if (Object.hasOwn(input, 'note') !== Object.hasOwn(input, 'expectedNote') ||
-          (Object.hasOwn(input, 'expectedNote') && Object.hasOwn(input, 'deleteFullName'))) {
-        throw new Error('编辑配件备注必须关联打开时的备注，请重新打开编辑');
+      if (!Object.hasOwn(input, 'expectedFields') &&
+          (Object.hasOwn(input, 'tags') || Object.hasOwn(input, 'note') !== Object.hasOwn(input, 'expectedNote'))) {
+        throw new Error('编辑配件必须关联实际改动字段的起点，请重新打开编辑');
       }
       const accountId = await checkedAccountId();
       if (accountStopped || quitting) throw accountChangedError();

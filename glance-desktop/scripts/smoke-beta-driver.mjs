@@ -38,7 +38,7 @@ function catalogFixtureActions(dir, waitFor, defaultPart = crossWriterPart) {
   })()`;
   const field = (name, selector) => `(${card(name)})?.querySelector(${JSON.stringify(selector)})`;
   const noteInput = 'textarea[placeholder="记录适用场景、坑点或接入注意事项..."], input[placeholder="记录适用场景、坑点或接入注意事项..."]';
-  const tagsInput = 'input[placeholder="如：markdown, editor, 暗色主题"]';
+  const tagsInput = 'textarea[placeholder="如：dark mode"], input[placeholder="如：markdown, editor, 暗色主题"]';
   const edit = async (name, selector, value) => waitFor(`(() => {
     const node = ${field(name, selector)};
     if (!node) return false;
@@ -329,6 +329,98 @@ async function smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk)
   assert.deepEqual(readFileSync(catalogFile), legacyBytes);
   assert.deepEqual(readFileSync(catalogFile + '.bak'), legacyBackup);
   console.log('BETA_S02_BARE_CR_DEDUPE_PASSED');
+}
+
+const s03Part = {
+  fullName: 'synthetic/s03-literal-tags',
+  url: 'https://github.com/synthetic/s03-literal-tags', stance: 'watch',
+};
+const s03EditPart = {
+  ...s03Part, fullName: 'synthetic/s03-tag-operations',
+  url: 'https://github.com/synthetic/s03-tag-operations',
+};
+const s03OriginalTags = ['dark mode', 'client,server'];
+const s03AddedTags = [...s03OriginalTags, 'quiet-ui'];
+
+async function smokeCatalogLiteralTags(webContents, dir, waitFor, waitForDisk) {
+  const { catalogFile, readPart, mcpCall, card, button, noteInput, tagsInput, edit, openCatalog } =
+    catalogFixtureActions(dir, waitFor, s03Part);
+  const js = code => webContents.executeJavaScript(code);
+  const open = part => waitFor(button(part.fullName, '编辑'), 'S03 open real catalog form');
+  const save = part => waitFor(button(part.fullName, '保存配件'), 'S03 submit only through the real catalog form');
+  const closed = part => waitFor(`!(${card(part.fullName)})?.querySelector(${JSON.stringify(noteInput)})`,
+    'S03 completed form closes');
+  const inputValue = part => js(`(${card(part.fullName)})?.querySelector(${JSON.stringify(tagsInput)})?.value`);
+  const action = (part, label) => waitFor(`(() => {
+    const row = ${card(part.fullName)};
+    const element = [...(row?.querySelectorAll('button') || [])].find(
+      btn => btn.getAttribute('aria-label') === ${JSON.stringify(label)} && !btn.disabled);
+    if (!element) return false;
+    element.click();
+    return true;
+  })()`, 'S03 ' + label);
+  const capture = async (part, name) => {
+    const target = process.env.WORKBENCH_BETA_SMOKE_CAPTURE_DIR;
+    if (!target) return;
+    await js(`(${card(part.fullName)})?.scrollIntoView({block:'center'})`);
+    writeFileSync(join(target, name), (await webContents.capturePage()).toPNG());
+  };
+  const first = await mcpCall({ note: 'original note', tags: s03OriginalTags });
+  assert.equal(first.saved, true);
+  assert.deepEqual(first.item.tags, s03OriginalTags);
+  const second = await mcpCall({ ...s03EditPart, note: 'only tags should change', tags: s03OriginalTags });
+  assert.deepEqual(second.item.tags, s03OriginalTags);
+  await waitFor(activate('仓库'), 'S03 reload separately seeded temporary records');
+  await openCatalog();
+
+  // S01 already fixed unchanged fields. These are green controls on master,
+  // not proof of an existing failure when the current editor is left untouched.
+  const oldBytes = readFileSync(catalogFile);
+  const oldBackup = readFileSync(catalogFile + '.bak');
+  await open(s03Part); await save(s03Part); await closed(s03Part);
+  assert.deepEqual(readFileSync(catalogFile), oldBytes);
+  assert.deepEqual(readFileSync(catalogFile + '.bak'), oldBackup);
+  assert.deepEqual(readPart().tags, s03OriginalTags);
+  await open(s03Part); await edit(s03Part.fullName, noteInput, 'note only!');
+  await save(s03Part); await closed(s03Part);
+  await waitForDisk(() => readPart()?.note === 'note only!', 'S03 sole note update persists');
+  assert.deepEqual(readPart().tags, s03OriginalTags, 'S01 should already protect complex tags on an untouched tag field');
+
+  await open(s03Part);
+  const usesSeparateTags = await js(`Boolean((${card(s03Part.fullName)})?.querySelector('[data-testid="catalog-tag-editor"]'))`);
+  if (usesSeparateTags) {
+    await edit(s03Part.fullName, tagsInput, 'quiet-ui');
+    await waitFor(button(s03Part.fullName, '添加标签'), 'S03 append just one literal tag to the draft');
+    await capture(s03Part, 's03-one-new-tag.png');
+  } else {
+    await edit(s03Part.fullName, tagsInput, (await inputValue(s03Part)) + ', quiet-ui');
+  }
+  await save(s03Part); await closed(s03Part);
+  await waitForDisk(() => readPart()?.tags.includes('quiet-ui'), 'S03 only new explicit tag is present');
+  assert.deepEqual(readPart().tags, s03AddedTags, 'S03 adding one tag must not split earlier spaces or commas');
+  assert.equal(readPart().note, 'note only!');
+  await waitFor(`(() => {
+    const row = ${card(s03Part.fullName)};
+    const visible = [...(row?.querySelectorAll('.wb-part-tag') || [])].map(el => el.textContent);
+    return JSON.stringify(visible) === JSON.stringify(${JSON.stringify(s03AddedTags)});
+  })()`, 'S03 final catalog displays the identical tag array');
+  await capture(s03Part, 's03-literal-tags-saved.png');
+
+  await open(s03EditPart);
+  await action(s03EditPart, '编辑标签 client,server');
+  await waitFor(`(${card(s03EditPart.fullName)})?.querySelector(${JSON.stringify(tagsInput)})?.value === 'client,server'`,
+    'S03 edit shows the exact existing single tag');
+  await edit(s03EditPart.fullName, tagsInput, 'client,server v2');
+  await waitFor(button(s03EditPart.fullName, '确认修改'), 'S03 confirm the targeted literal tag edit');
+  await save(s03EditPart); await closed(s03EditPart);
+  assert.deepEqual(readPart(s03EditPart.fullName).tags, ['dark mode', 'client,server v2']);
+  await open(s03EditPart); await action(s03EditPart, '移除标签 dark mode');
+  await save(s03EditPart); await closed(s03EditPart);
+  assert.deepEqual(readPart(s03EditPart.fullName).tags, ['client,server v2']);
+  await open(s03EditPart); await action(s03EditPart, '移除标签 client,server v2');
+  await save(s03EditPart); await closed(s03EditPart);
+  assert.deepEqual(readPart(s03EditPart.fullName).tags, []);
+  assert.equal(readPart(s03EditPart.fullName).note, 'only tags should change');
 }
 
 const condition = (state, text) => `(() => {
@@ -1224,27 +1316,14 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
     btn.click();
     return true;
   })()`, 'M3.6 open catalog edit');
-  await waitFor(`(() => {
-    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
-    if (!card) return false;
-    const noteInput = card.querySelector('textarea[placeholder="记录适用场景、坑点或接入注意事项..."]');
-    const tagInput = card.querySelector('input[placeholder="如：markdown, editor, 暗色主题"]');
-    if (!noteInput || !tagInput) return false;
-    const noteSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-    const tagSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    noteSetter.call(noteInput, '手工备注：保留我');
-    noteInput.dispatchEvent(new Event('input', { bubbles: true }));
-    tagSetter.call(tagInput, 'charts, markdown');
-    tagInput.dispatchEvent(new Event('input', { bubbles: true }));
-    return true;
-  })()`, 'M3.6 fill catalog note and tags');
-  await waitFor(`(() => {
-    const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
-    const btn = card && [...card.querySelectorAll('button')].find(el => el.textContent.trim() === '保存配件');
-    if (!btn || btn.disabled) return false;
-    btn.click();
-    return true;
-  })()`, 'M3.6 save catalog edit');
+  const catalogEditor = catalogFixtureActions(dir, waitFor);
+  await catalogEditor.edit(syntheticPartName, catalogEditor.noteInput, '手工备注：保留我');
+  for (const tag of ['charts', 'markdown']) {
+    await catalogEditor.edit(syntheticPartName, catalogEditor.tagsInput, tag);
+    await waitFor(catalogEditor.button(syntheticPartName, '添加标签'), 'M3.6 stage one literal catalog tag');
+    await waitFor(`(${catalogEditor.field(syntheticPartName, catalogEditor.tagsInput)})?.value === ''`, 'M3.6 tag entered independently');
+  }
+  await waitFor(catalogEditor.button(syntheticPartName, '保存配件'), 'M3.6 save catalog edit');
   await waitForDisk(() => {
     const entry = (readJsonFile(partsCatalogFile).items || []).find(item => item.fullName.toLowerCase() === syntheticPartName.toLowerCase());
     return Boolean(entry && entry.note === '手工备注：保留我'
@@ -1644,6 +1723,8 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   console.log('BETA_S01_CATALOG_FIELDS_PASSED');
   await smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk);
   console.log('BETA_S02_MULTILINE_NOTE_PASSED');
+  await smokeCatalogLiteralTags(webContents, dir, waitFor, waitForDisk);
+  console.log('BETA_S03_LITERAL_TAGS_PASSED');
 
   writeFileSync(stateFile(dir), 'switched');
   await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
@@ -1751,6 +1832,18 @@ export async function runAccessRestartSmoke(mainWindow, dir, account) {
     assert.equal(multilineNote, undefined, 'S02 note remains account-scoped after restart');
     assert.equal(legacyNote, undefined, 'S02 legacy note remains account-scoped after restart');
   }
+  const literalTags = catalog.find(row => row.fullName === s03Part.fullName);
+  const clearedTags = catalog.find(row => row.fullName === s03EditPart.fullName);
+  if (account === '101') {
+    assert.deepEqual(literalTags.tags, s03AddedTags);
+    assert.equal(literalTags.note, 'note only!');
+    assert.deepEqual(clearedTags.tags, []);
+    assert.equal(clearedTags.note, 'only tags should change');
+  } else {
+    assert.equal(literalTags, undefined);
+    assert.equal(clearedTags, undefined);
+  }
+  console.log('BETA_S03_RESTART_PASSED:' + account);
   console.log('BETA_S02_RESTART_PASSED:' + account);
   console.log('BETA_S01_RESTART_PASSED:' + account);
   console.log('BETA_ACCESS_RESTART_PASSED:' + account);

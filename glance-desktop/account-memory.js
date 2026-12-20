@@ -726,15 +726,15 @@ function updatePartCatalogItem(userDataDir, accountId, input,
   if (!PART_STANCES.includes(stance)) throw new Error('配件定位无效，仅支持 preferred、watch、avoid');
   const { note, noteStatus } = resolvePartNote(input, existing?.note ?? '', appendNote);
 
-  const rawTags = Object.hasOwn(input, 'tags')
-    ? input.tags
-    : (existing?.tags ?? []);
+  const previousTags = existing?.tags ?? [];
+  const rawTags = Object.hasOwn(input, 'tags') ? input.tags : previousTags;
   if (!Array.isArray(rawTags)) throw new Error('配件标签无效');
   const tags = [];
   const tagSeen = new Set();
   for (const raw of rawTags) {
     if (typeof raw !== 'string') throw new Error('配件标签无效');
-    const tag = raw.trim();
+    // Keep retained legacy values byte-for-byte; only newly entered tags are trimmed.
+    const tag = previousTags.includes(raw) ? raw : raw.trim();
     if (!tag || tag.length > 32) throw new Error('配件标签需为 1~32 字');
     const key = tag.toLowerCase();
     if (!tagSeen.has(key)) {

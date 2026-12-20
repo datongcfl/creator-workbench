@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runCatalogDraftSmoke } from './smoke-catalog-draft.mjs';
 import { legacyAuditFile, legacyAuditContents, damagedModelContents, damagedModelFile, legacyNoteContents, legacyNoteFile, legacyNoteBackup, stateFile, damagedScopedMeta, scopedMetaDir, scopedMetaFile } from './smoke-beta-fixture.mjs';
 
 const options = process.argv.slice(2);
@@ -54,3 +55,5 @@ try {
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 });
 }
+
+await runCatalogDraftSmoke(linuxHeadless);

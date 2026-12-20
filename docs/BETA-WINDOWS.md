@@ -7,7 +7,7 @@
 1. 安装 Node.js 24 LTS 和 GitHub CLI（`winget install --id GitHub.cli -e`）。在新开的 PowerShell 中运行 `node --version`、`gh --version`，确认 PATH 可见。Electron 已随 ZIP 提供。需能访问 GitHub，不要同时启用其他桥接实例。
 2. 用自己的 Windows 账号运行 `gh auth login --hostname github.com`，再用 `gh auth status --hostname github.com` 确认 CLI 账号。内嵌网页的登录状态与 CLI 分开；ZIP 不包含账号或令牌。
 3. 从可信构建来源同时取得 ZIP 和 `manifest.json`。用 `Get-FileHash -Algorithm SHA256 -LiteralPath '<包.zip>'` 比对清单的 `sha256`，确认版本和完整提交号符合预期。解压整个目录，核对包内 `build-info.json` 与外部 `manifest.json` 的 `version`、`commit`、`electronVersion`、`platform` 四个共有字段；外部清单另有 `archive` 和 `sha256`，两份 JSON 不应逐字节比较。四项和 ZIP 哈希都相符后，再运行其中的 `electron.exe`，不要直接从 ZIP 内打开。
-4. 左栏与配件检索对 GitHub 只读；右栏官网使用独立账号，手动操作由该账号发起。本地数据保存在 `%APPDATA%\glance-github-workbench`。关闭应用再备份，不要外传备注、目录路径或旧配置。
+4. 左栏与配件检索对 GitHub 只读；右栏官网使用独立账号，手动操作由该账号发起。配件的规则搜索不调用模型；主动 AI 选型前先在按钮旁核对去向与可能发送的数据。本地数据保存在 `%APPDATA%\glance-github-workbench`。关闭应用再备份，不要外传备注、目录路径或旧配置。
 
 首次启动如果提示找不到 Node.js 或 GitHub CLI，按提示安装，再从新的 PowerShell 确认命令可用后重开应用。只在明确判断 CLI 未登录时提示运行 `gh auth login --hostname github.com`；单纯的 HTTP 403 也可能是权限、限流或网络策略，不等同于没有登录。同步失败后可重试；失败、历史缓存和成功同步后确实为空会分别显示。
 

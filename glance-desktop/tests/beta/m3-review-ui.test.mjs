@@ -54,7 +54,7 @@ function component(name, api = {}) {
     module: mod, exports: mod.exports,
     require: id => id === 'react' ? React : otherModules,
     window: { workbenchAPI: api, addEventListener: noop, removeEventListener: noop },
-    document: { activeElement: null, documentElement: { style: {} } }, Error, Date, console, setTimeout,
+    document: { activeElement: null, documentElement: { style: {} } }, Error, Date, URL, console, setTimeout,
   }, { filename });
   return {
     render(props) { cursor = 0; return mod.exports[name](props); },
@@ -296,4 +296,44 @@ test('M3 review nits keep tab label clean, omit disabled star button and guard P
   assert.match(patrol, /rejectMarkAvoid && rejectPromote/);
   assert.match(patrol, /const mountedRef = useRef\(true\)/);
   assert.match(patrol, /if \(!mountedRef\.current\) return;/);
+});
+
+test('Follow-up B R03 parts search shows no-model and current AI destination and input before either call', async () => {
+  const calls = [];
+  const view = component('PartsHunterPane', {
+    getPartsCatalog: async () => [],
+    huntParts: async input => { calls.push(input); return { mode: 'rule', items: [] }; },
+  });
+  const providers = [
+    { id: 'api', kind: 'api', name: '回环模型', baseUrl: 'http://127.0.0.1:12345/v1?sample=hidden-marker',
+      model: 'fixture-model', apiKeyMasked: 'DO-NOT-PRINT', hasKey: true },
+    { id: 'cli', kind: 'cli', name: '本机替身', command: 'C:\\fixtures\\fixture-cli.exe', args: ['not-for-display'], hasKey: true },
+  ];
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop, hasActiveModel: true, modelConfig: { activeId: 'api', providers } };
+  let tree = view.render(props);
+  await view.effects();
+  tree = view.render(props);
+  const notice = testId => nodes(tree).find(node => node.props?.['data-testid'] === testId);
+  assert.match(text(notice('parts-rule-input-notice')), /GitHub.*不调用模型/);
+  const cloud = text(notice('parts-ai-input-notice'));
+  for (const field of ['回环模型', 'http://127.0.0.1:12345', 'fixture-model', '当前需求', '目标仓库',
+    '依赖摘要', '避坑', '红线', '公开候选', '配件备注']) assert.ok(cloud.includes(field), field);
+  assert.doesNotMatch(cloud, /hidden-marker|DO-NOT-PRINT/);
+  assert.equal(calls.length, 0, 'information is visible before anything is sent');
+  nodes(tree).find(n => n.props?.['data-testid'] === 'parts-query-input').props.onChange('找一个合成组件');
+  tree = view.render(props);
+  button(tree, '找配件').props.onClick();
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].useAi, false);
+  assert.equal(Object.hasOwn(calls[0], 'providerId'), false);
+  tree = view.render({ ...props, modelConfig: { activeId: 'cli', providers } });
+  const local = text(notice('parts-ai-input-notice'));
+  assert.match(local, /本机替身.*fixture-cli\.exe.*联网/);
+  assert.doesNotMatch(local, /not-for-display/);
+  button(tree, 'AI 选型推荐').props.onClick();
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].useAi, true);
+  assert.equal(calls[1].providerId, 'cli', 'the disclosed provider is the one requested');
 });

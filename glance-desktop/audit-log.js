@@ -17,20 +17,16 @@ class AuditLog {
     try {
       size = fs.statSync(this.logPath).size;
     } catch (err) {
-      if (err && err.code === 'ENOENT') return;
-      throw err;
+      return err?.code === 'ENOENT' ? 'not_needed' : 'deferred';
     }
-    if (size === 0 || size + nextBytes <= this.maxBytes) return;
+    if (size === 0 || size + nextBytes <= this.maxBytes) return 'not_needed';
     try {
-      fs.rmSync(this.archivePath, { force: true });
-    } catch {
-      // A replacement archive is best effort; failing to remove it should not lose the active log.
-      return;
-    }
-    try {
+      // Rename atomically replaces the archive. Never unlink it before this
+      // succeeds; if the destination is held open, keep both existing files.
       renameWithRetry(this.logPath, this.archivePath);
+      return 'rotated';
     } catch {
-      // Keep appending to the active log if Windows holds a lock during rotation.
+      return 'deferred';
     }
   }
 
@@ -54,9 +50,9 @@ class AuditLog {
 
     fs.mkdirSync(this.userDataDir, { recursive: true });
     const line = `${JSON.stringify(record)}\n`;
-    this.rotateIfNeeded(Buffer.byteLength(line, 'utf8'));
+    const rotationDeferred = this.rotateIfNeeded(Buffer.byteLength(line, 'utf8')) === 'deferred';
     fs.appendFileSync(this.logPath, line, 'utf8');
-    return record;
+    return { ...record, rotationDeferred };
   }
 
   read(limit = 50, repoFilter = '') {
@@ -111,13 +107,18 @@ class AuditLog {
 
 function safeAppendAudit(auditLog, entry) {
   if (!auditLog || typeof auditLog.append !== 'function') {
-    return '审计日志模块未就绪';
+    return { audited: false, warning: '本地审计日志未就绪' };
   }
   try {
-    auditLog.append(entry);
-    return null;
-  } catch (err) {
-    return err?.message || '本地审计日志写入失败';
+    const receipt = auditLog.append(entry);
+    return {
+      audited: true,
+      warning: receipt?.rotationDeferred === true
+        ? '审计记录已写入；归档轮转暂未完成，已有旧归档保留。'
+        : null,
+    };
+  } catch {
+    return { audited: false, warning: '本地审计日志写入失败' };
   }
 }
 

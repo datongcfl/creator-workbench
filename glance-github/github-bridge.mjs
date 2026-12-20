@@ -1008,61 +1008,31 @@ export function startBridgeServer(
     blockedAuditWindow.push(nowMs);
     return true;
   };
-  const auditBlockedWriteRequest = (pathname, reason) => {
+  const recordDeniedWrite = (pathname, reason, detail) => {
     if (!allowBlockedAudit()) {
       return { audited: false, warning: '拦截日志已限频跳过' };
     }
-    let auditError = null;
     try {
-      auditError = typeof bridge.recordWriteAudit === 'function'
-        ? (bridge.recordWriteAudit({
-            action: mapWritePathToAction(pathname, {}),
-            repo: '',
-            number: null,
-            kind: null,
-            headSha: '',
-            gateRecordId: '',
-            ok: false,
-            blocked: true,
-            error: reason,
-            detail: '本地桥 HTTP 会话鉴权拦截（未读取未鉴权请求体）',
-          }) || null)
-        : '本地审计未配置';
-    } catch (err) {
-      auditError = err?.message || '本地审计日志写入失败';
-    }
-    return auditError
-      ? { audited: false, warning: '本地审计日志写入失败' }
-      : { audited: true, warning: null };
+      const receipt = bridge.recordWriteAudit?.({
+        action: mapWritePathToAction(pathname, {}),
+        repo: '',
+        number: null,
+        kind: null,
+        headSha: '',
+        gateRecordId: '',
+        ok: false,
+        blocked: true,
+        error: reason,
+        detail,
+      });
+      if (receipt && typeof receipt.audited === 'boolean') return receipt;
+    } catch { /* Do not disclose paths or raw local I/O errors to a bridge client. */ }
+    return { audited: false, warning: '本地审计日志写入失败' };
   };
-
-  const auditDeniedWriteRequest = (pathname, reason) => {
-    if (!allowBlockedAudit()) {
-      return { audited: false, warning: '拦截日志已限频跳过' };
-    }
-    let auditError = null;
-    try {
-      auditError = typeof bridge.recordWriteAudit === 'function'
-        ? (bridge.recordWriteAudit({
-            action: mapWritePathToAction(pathname, {}),
-            repo: '',
-            number: null,
-            kind: null,
-            headSha: '',
-            gateRecordId: '',
-            ok: false,
-            blocked: true,
-            error: reason,
-            detail: '只读 Beta 已移除 GitHub 写路由',
-          }) || null)
-        : '本地审计未配置';
-    } catch (err) {
-      auditError = err?.message || '本地审计日志写入失败';
-    }
-    return auditError
-      ? { audited: false, warning: '本地审计日志写入失败' }
-      : { audited: true, warning: null };
-  };
+  const auditBlockedWriteRequest = (pathname, reason) =>
+    recordDeniedWrite(pathname, reason, '本地桥 HTTP 会话鉴权拦截（未读取未鉴权请求体）');
+  const auditDeniedWriteRequest = (pathname, reason) =>
+    recordDeniedWrite(pathname, reason, '只读 Beta 已移除 GitHub 写路由');
 
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
@@ -1091,7 +1061,7 @@ export function startBridgeServer(
         error: reason,
         code: 'SESSION_FORBIDDEN',
         auditedByBridge: Boolean(audit?.audited),
-        ...(audit && !audit.audited ? { auditWarning: audit.warning || '本地审计日志写入失败' } : {}),
+        ...(audit?.warning ? { auditWarning: audit.warning } : {}),
       });
       return;
     }
@@ -1110,7 +1080,7 @@ export function startBridgeServer(
             error: reason,
             code: 'SESSION_FORBIDDEN',
             auditedByBridge: Boolean(audit?.audited),
-            ...(audit && !audit.audited ? { auditWarning: audit.warning || '本地审计日志写入失败' } : {}),
+            ...(audit?.warning ? { auditWarning: audit.warning } : {}),
           });
           return;
         }
@@ -1125,7 +1095,7 @@ export function startBridgeServer(
           error: reason,
           code: 'WRITE_FORBIDDEN',
           auditedByBridge: Boolean(audit?.audited),
-          ...(audit && !audit.audited ? { auditWarning: audit.warning || '本地审计日志写入失败' } : {}),
+          ...(audit?.warning ? { auditWarning: audit.warning } : {}),
         });
         return;
       }

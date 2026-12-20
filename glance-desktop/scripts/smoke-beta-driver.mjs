@@ -1347,6 +1347,20 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   writeFileSync(stateFile(dir), 'slow-owned');
   await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
   await sleep(220);
+  await waitFor(activate('配件'), 'open parts search to inspect the current model notice before any send');
+  await waitFor(`(() => {
+    const ruleNotice = document.querySelector('[data-testid="parts-rule-input-notice"]');
+    const aiNotice = document.querySelector('[data-testid="parts-ai-input-notice"]');
+    const rule = ruleNotice?.textContent || '';
+    const ai = aiNotice?.textContent || '';
+    return ruleNotice && aiNotice && getComputedStyle(ruleNotice).whiteSpace === 'normal'
+      && getComputedStyle(aiNotice).whiteSpace === 'normal' && rule.includes('GitHub') && rule.includes('不调用模型') && ai.includes('engine-b')
+      && ai.includes('本机 CLI') && ai.includes('联网') && ai.includes('目标仓库')
+      && ai.includes('依赖摘要') && ai.includes('红线') && ai.includes('配件备注');
+  })()`, 'rule and current CLI scenario disclose input categories before pressing AI');
+  console.log('BETA_FOLLOWUP_B_PARTS_DISCLOSURE_PASSED');
+  await waitFor(activate('接入'), 'leave parts so the prior A crossover uses a fresh catalog view');
+
   await smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk);
   console.log('BETA_FOLLOWUP_A_CROSS_WRITER_PASSED');
 

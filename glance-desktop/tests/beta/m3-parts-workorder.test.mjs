@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -279,6 +281,71 @@ test('M3 parts advisor keeps rule search zero-model, annotates catalog and local
   assert.equal(result.items[4].catalogEntry.stance, 'avoid');
   assert.match(result.items[4].caution, /SSR 会崩/);
   assert.equal(result.aiError, null);
+});
+
+test('Follow-up B R03 actual loopback model receives only the disclosed fictional parts input', async t => {
+  const dir = scratch(t);
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push({ endpoint: req.url, method: req.method, body: JSON.parse(body) });
+    const answer = requests.length === 1
+      ? { searchTerms: 'fictional markdown kit' }
+      : { evaluations: [{ fullName: 'synthetic/part-candidate', fitScore: 84, fitReason: '合成对照', caution: '' }] };
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const { AgentEngine } = require('../../agent-engine.js');
+  const engine = new AgentEngine(dir, '', '', { safeStorage: null });
+  const model = {
+    id: 'loopback', name: 'Synthetic Loopback', kind: 'api', model: 'fixture',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: 'placeholder-for-local-fixture-only',
+  };
+  saveCatalog(dir, 'synthetic/part-avoid', { stance: 'avoid', note: 'SYNTHETIC_AVOID_NOTE' });
+  saveCatalog(dir, 'synthetic/part-candidate', { stance: 'preferred', note: 'SYNTHETIC_CATALOG_NOTE' });
+  memory.saveRepoGuardrail(dir, 101, 'repo:1010', { rule: 'SYNTHETIC_RULE' });
+  const queries = [];
+  const options = {
+    userDataDir: dir, accountId: 101, query: '测试合成找配件请求', repoKey: 'repo:1010',
+    repoContext: { name: 'SYNTHETIC_TARGET', description: 'SYNTHETIC_DESCRIPTION', language: 'TypeScript',
+      localPath: '/synthetic/MUST_NOT_SEND_PATH', source: 'SYNTHETIC_SOURCE_NOT_SENT' },
+    scanRepository: async () => ({ dependencies: ['SYNTHETIC_DEP@1.0'], git: { dirtyCount: 7 } }),
+    provider: model, callProvider: engine.callProvider.bind(engine),
+    searchBridge: async args => {
+      queries.push(args);
+      return { effectiveQuery: args.searchTerms || 'fixture', items: [partRow('synthetic/part-candidate')] };
+    },
+  };
+  const rule = await huntPartsWithMemory({ ...options, useAi: false });
+  assert.equal(rule.mode, 'rule');
+  assert.equal(requests.length, 0, 'normal search never reaches even the available loopback model');
+  assert.deepEqual(queries[0], { query: '测试合成找配件请求', searchTerms: '', language: 'TypeScript' });
+
+  const ai = await huntPartsWithMemory({ ...options, useAi: true });
+  assert.equal(ai.mode, 'ai');
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(r => [r.endpoint, r.method, r.body.model]), [
+    ['/v1/chat/completions', 'POST', 'fixture'], ['/v1/chat/completions', 'POST', 'fixture'],
+  ]);
+  const prompts = requests.map(req => req.body.messages.find(message => message.role === 'user').content);
+  for (const prompt of prompts) {
+    for (const marker of ['测试合成找配件请求', 'SYNTHETIC_TARGET', 'TypeScript', 'SYNTHETIC_DESCRIPTION', 'SYNTHETIC_DEP']) {
+      assert.ok(prompt.includes(marker), marker);
+    }
+    assert.doesNotMatch(prompt, /MUST_NOT_SEND_PATH|SYNTHETIC_SOURCE_NOT_SENT|placeholder-for-local-fixture-only/);
+  }
+  assert.match(prompts[0], /synthetic\/part-avoid（SYNTHETIC_AVOID_NOTE）/);
+  assert.doesNotMatch(prompts[0], /SYNTHETIC_RULE|SYNTHETIC_CATALOG_NOTE/);
+  assert.match(prompts[1], /SYNTHETIC_RULE/);
+  assert.match(prompts[1], /synthetic\/part-candidate/);
+  assert.match(prompts[1], /"catalogStance":"preferred","catalogNote":"SYNTHETIC_CATALOG_NOTE"/);
+  assert.doesNotMatch(prompts[1], /SYNTHETIC_AVOID_NOTE/);
+  assert.deepEqual(queries[1], { query: '测试合成找配件请求', searchTerms: 'fictional markdown kit', language: 'TypeScript' });
 });
 
 test('M3 parts advisor AI flow extracts terms, evaluates only real bridge repos, and falls back on empty terms', async (t) => {

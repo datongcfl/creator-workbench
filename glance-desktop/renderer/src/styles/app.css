@@ -1169,6 +1169,11 @@ body,
   flex-shrink: 0;
 }
 
+.wb-parts-input-notice {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .wb-parts-search-actions {
   display: flex;
   align-items: center;

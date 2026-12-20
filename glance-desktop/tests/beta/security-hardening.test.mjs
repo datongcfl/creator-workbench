@@ -101,7 +101,7 @@ test('bridge rejects unauthenticated bodies without parsing, limits body size an
       return [];
     },
   });
-  bridge.recordWriteAudit = (entry) => { audits.push(entry); return null; };
+  bridge.recordWriteAudit = (entry) => { audits.push(entry); return { audited: true, warning: null }; };
   const server = startBridgeServer(bridge, { host: '127.0.0.1', port: 0, sessionToken: token, autoWarmup: false });
   await once(server, 'listening');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -197,7 +197,7 @@ test('unauthenticated blocked write audit is rate limited per minute', async (t)
     runGhRaw: async () => JSON.stringify({ id: 101, login: 'sample' }),
     runGhJson: async () => [],
   });
-  bridge.recordWriteAudit = (entry) => { audits.push(entry); return null; };
+  bridge.recordWriteAudit = (entry) => { audits.push(entry); return { audited: true, warning: null }; };
   const server = startBridgeServer(bridge, { host: '127.0.0.1', port: 0, sessionToken: token, autoWarmup: false });
   await once(server, 'listening');
   t.after(() => new Promise((resolve) => server.close(resolve)));

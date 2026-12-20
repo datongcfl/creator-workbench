@@ -22,11 +22,11 @@ function unsafePathError() {
 function readTextIfSmall(file, maxBytes = MAX_MANIFEST_BYTES) {
   try {
     const stats = fs.lstatSync(file);
-    if (stats.isSymbolicLink() || !stats.isFile()) return { text: null, tooLarge: false, symlink: stats.isSymbolicLink() };
+    if (stats.isSymbolicLink() || !stats.isFile()) return { text: null, tooLarge: false, symlink: stats.isSymbolicLink(), readError: !stats.isSymbolicLink() };
     if (stats.size > maxBytes) return { text: null, tooLarge: true, symlink: false };
     return { text: fs.readFileSync(file, 'utf8'), tooLarge: false, symlink: false };
-  } catch {
-    return { text: null, tooLarge: false, symlink: false };
+  } catch (err) {
+    return { text: null, readError: err?.code !== 'ENOENT', tooLarge: false, symlink: false };
   }
 }
 
@@ -46,38 +46,149 @@ function parsePackageJson(text, deps) {
   return { name, scripts, error: null };
 }
 
+// This is a scanner for PEP 621 project.dependencies and Poetry's existing
+// dependency table, not a TOML/configuration validator. The lexer keeps strings
+// intact so quotes, brackets, and # inside them cannot create keys or comments.
+function tomlLogicalLines(text) {
+  const lines = [[]];
+  let index = 0;
+  const escapes = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+  while (index < text.length) {
+    const head = text[index];
+    if (head === '\n') { lines.push([]); index++; continue; }
+    if (/[ \t\r]/.test(head)) { index++; continue; }
+    if (head === '#') {
+      const end = text.indexOf('\n', index);
+      index = end < 0 ? text.length : end;
+      continue;
+    }
+    const line = lines.at(-1);
+    if (head === '"' || head === "'") {
+      const triple = head.repeat(3);
+      const multiline = text.startsWith(triple, index);
+      index += multiline ? 3 : 1;
+      if (multiline && text.startsWith('\r\n', index)) index += 2;
+      else if (multiline && text[index] === '\n') index++;
+      let value = '';
+      let closed = false;
+      let valid = true;
+      while (index < text.length) {
+        const ch = text[index++];
+        if (ch === head) {
+          if (!multiline) { closed = true; break; }
+          if (text.startsWith(head.repeat(2), index)) {
+            index += 2;
+            for (let extra = 0; extra < 2 && text[index] === head; extra++, index++) value += head;
+            closed = true;
+            break;
+          }
+        }
+        if (!multiline && (ch === '\n' || ch === '\r')) { index--; break; }
+        if (ch !== '\\' || head !== '"') { value += ch; continue; }
+        const code = text[index];
+        if (Object.hasOwn(escapes, code)) { value += escapes[code]; index++; continue; }
+        if (code === 'u' || code === 'U') {
+          const size = code === 'u' ? 4 : 8;
+          const raw = text.slice(index + 1, index + 1 + size);
+          const point = raw.length === size && /^[0-9A-Fa-f]+$/.test(raw) ? parseInt(raw, 16) : -1;
+          if (point >= 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)) {
+            value += String.fromCodePoint(point);
+            index += size + 1;
+            continue;
+          }
+        }
+        if (multiline) {
+          const continuation = /^[ \t\r]*\n[\s]*/.exec(text.slice(index));
+          if (continuation) { index += continuation[0].length; continue; }
+        }
+        valid = false;
+        if (code !== '\n' && code !== '\r') index++;
+      }
+      line.push({ kind: closed && valid ? 'string' : 'invalid', value });
+    } else if ('[]{}=,.'.includes(head)) {
+      line.push({ kind: 'symbol', value: head });
+      index++;
+    } else {
+      const start = index++;
+      while (index < text.length && !/[\s#"'[\]{}=,.]/.test(text[index])) index++;
+      line.push({ kind: 'bare', value: text.slice(start, index) });
+    }
+  }
+  return lines;
+}
+
 function parsePyproject(text, deps) {
   let name = null;
   let section = '';
-  let inProjectDeps = false;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const header = /^\[([^\]]+)\]$/.exec(line);
-    if (header) {
-      section = header[1].trim().toLowerCase();
-      inProjectDeps = false;
+  let array = null;
+  let ignoredDepth = 0;
+  let error = null;
+  const isSymbol = (token, value) => token?.kind === 'symbol' && token.value === value;
+  const isKey = (token) => token?.kind === 'bare' || token?.kind === 'string';
+  const invalidArray = () => { error = 'pyproject.toml 的项目依赖数组未能完整读取'; array = null; };
+  const nestingDelta = (tokens) => tokens.reduce((depth, token) => {
+    if (token.kind !== 'symbol') return depth;
+    if (token.value === '[' || token.value === '{') return depth + 1;
+    if (token.value === ']' || token.value === '}') return depth - 1;
+    return depth;
+  }, 0);
+  for (const line of tomlLogicalLines(text)) {
+    if (!line.length) continue;
+    if (ignoredDepth > 0) {
+      ignoredDepth += nestingDelta(line);
       continue;
     }
-    if (section === 'project' || section === 'tool.poetry') {
-      const nameMatch = /^name\s*=\s*["']([^"']+)["']/.exec(line);
-      if (nameMatch && !name) name = nameMatch[1].trim().slice(0, 120);
-    }
-    if (section === 'project') {
-      const structural = line.replace(/(["']).*?\1/g, '');
-      if (/^dependencies\s*=\s*\[/.test(line)) inProjectDeps = !structural.includes(']');
-      if (inProjectDeps || /^dependencies\s*=\s*\[/.test(line)) {
-        for (const match of line.matchAll(/["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?[^"']*)["']/g)) {
-          deps.push(match[1].trim().slice(0, 120));
+    let tokens = line;
+    if (!array) {
+      if (isSymbol(line[0], '[')) {
+        section = '';
+        const path = line.slice(1, -1);
+        if (isSymbol(line.at(-1), ']') && path.length % 2 === 1 &&
+            path.every((token, i) => i % 2 === 0 ? isKey(token) : isSymbol(token, '.'))) {
+          const keys = path.filter((_, i) => i % 2 === 0).map(token => token.value);
+          if (keys.length === 1 && keys[0] === 'project') section = 'project';
+          if (keys[0] === 'tool' && keys[1] === 'poetry') {
+            if (keys.length === 2) section = 'tool.poetry';
+            if (keys.length === 3 && keys[2] === 'dependencies') section = 'tool.poetry.dependencies';
+          }
         }
-        if (inProjectDeps && structural.includes(']')) inProjectDeps = false;
+        continue;
       }
-    } else if (section === 'tool.poetry.dependencies') {
-      const depMatch = /^([A-Za-z0-9_.-]+)\s*=/.exec(line);
-      if (depMatch && depMatch[1].toLowerCase() !== 'python') deps.push(depMatch[1]);
+      if (!isKey(line[0]) || !isSymbol(line[1], '=')) continue;
+      const key = line[0].value;
+      if ((section === 'project' || section === 'tool.poetry') && key === 'name' && line[2]?.kind === 'string' && !name) {
+        name = line[2].value.trim().slice(0, 120);
+      }
+      if (section === 'tool.poetry.dependencies' && /^[A-Za-z0-9_.-]+$/.test(key) && key.toLowerCase() !== 'python') {
+        deps.push(key);
+      }
+      if (section !== 'project' || key !== 'dependencies') {
+        ignoredDepth = nestingDelta(line.slice(2));
+        continue;
+      }
+      if (!isSymbol(line[2], '[')) { invalidArray(); continue; }
+      array = { entries: [], valueNext: true };
+      tokens = line.slice(3);
+    }
+    for (const [i, token] of tokens.entries()) {
+      if (isSymbol(token, ']')) {
+        if (i !== tokens.length - 1) invalidArray();
+        else { deps.push(...array.entries); array = null; }
+        break;
+      }
+      if (array.valueNext && token.kind === 'string' && /^[A-Za-z0-9_.-]+/.test(token.value.trim())) {
+        array.entries.push(token.value.trim().slice(0, 120));
+        array.valueNext = false;
+      } else if (!array.valueNext && isSymbol(token, ',')) {
+        array.valueNext = true;
+      } else {
+        invalidArray();
+        break;
+      }
     }
   }
-  return { name, scripts: [], error: null };
+  if (array) invalidArray();
+  return { name, scripts: [], error };
 }
 
 function parseCargoToml(text, deps) {
@@ -125,7 +236,7 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
   const dependencies = [];
   const scripts = [];
   let packageName = null;
-  let truncated = false;
+  let incomplete = false;
 
   const manifestReaders = [
     ['package.json', parsePackageJson],
@@ -133,30 +244,36 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
     ['Cargo.toml', parseCargoToml],
   ];
   for (const [filename, parser] of manifestReaders) {
-    const { text, tooLarge, symlink } = readTextIfSmall(path.join(localPath, filename));
+    const { text, tooLarge, symlink, readError } = readTextIfSmall(path.join(localPath, filename));
     if (symlink) {
+      incomplete = true;
       notes.push(`${filename} 是符号链接，已跳过`);
       continue;
     }
     if (tooLarge) {
       notes.push(`${filename} 超过 64KB，已跳过`);
-      truncated = true;
+      incomplete = true;
       continue;
+    }
+    if (readError) {
+      notes.push(filename + ' 无法读取，已跳过');
+      incomplete = true;
     }
     if (text === null) continue;
     manifests.push(filename);
     const before = dependencies.length;
     const parsed = parser(text, dependencies);
     if (parsed.name && !packageName) packageName = parsed.name;
-    if (parsed.error) notes.push(parsed.error);
+    if (parsed.error) {
+      notes.push(parsed.error);
+      incomplete = true;
+    }
     for (const script of parsed.scripts || []) if (!scripts.includes(script)) scripts.push(script);
     if (dependencies.length === before && !parsed.error) notes.push(`${filename} 未声明可识别的依赖`);
   }
-  if (dependencies.length > MAX_DEPENDENCIES) {
-    dependencies.length = MAX_DEPENDENCIES;
-    truncated = true;
-  }
   const uniqueDeps = [...new Set(dependencies)];
+  const dependencyTotal = incomplete ? null : uniqueDeps.length;
+  const truncated = incomplete || uniqueDeps.length > MAX_DEPENDENCIES;
 
   const git = { available: false, dirtyCount: null, statusLines: [], commits: [], error: null, historyAvailable: false, historyError: null };
   try {
@@ -181,7 +298,8 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
     localPath,
     packageName,
     manifests,
-    dependencies: uniqueDeps,
+    dependencies: uniqueDeps.slice(0, MAX_DEPENDENCIES),
+    dependencyTotal,
     scripts,
     git,
     notes,
@@ -190,10 +308,29 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
   };
 }
 
+// One count contract for work orders, handoff text and bounded model input.
+// Older callers can provide a complete list, but an explicitly truncated or
+// incomplete input cannot infer a total from its visible sample.
+function dependencyOverview(scan, limit) {
+  const dependencies = Array.isArray(scan?.dependencies) ? scan.dependencies : [];
+  const sample = dependencies.slice(0, limit);
+  const total = Number.isSafeInteger(scan?.dependencyTotal) && scan.dependencyTotal >= dependencies.length
+    ? scan.dependencyTotal
+    : (scan?.dependencyTotal === undefined && !scan?.truncated && Array.isArray(scan?.dependencies)
+        ? dependencies.length : null);
+  if (!scan) return { total: null, limited: false, label: '未读取', detail: '未读取本地依赖', list: '未读取' };
+  const label = total === null ? `已读取 ${dependencies.length} 项，结果已截断` : `${total} 项`;
+  const limited = (total ?? dependencies.length) > sample.length;
+  const detail = (total === null ? label : `共识别 ${total} 项`)
+    + (limited ? `，列出 ${sample.length} 项` : '');
+  return { total, limited, label, detail, list: sample.join('、') || (total === null ? '无可确认样本' : '无') };
+}
+
 module.exports = {
   MAX_MANIFEST_BYTES,
   GIT_TIMEOUT_MS,
   scanLocalRepository,
+  dependencyOverview,
   defaultGitRunner,
   unsafePathError,
 };

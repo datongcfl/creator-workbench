@@ -1879,3 +1879,8 @@ body,
 .wb-patrol-finding-footer { display: flex; align-items: flex-start; gap: 4px; }
 .wb-patrol-finding-footer > :first-child { min-width: 0; flex: 1; }
 .wb-patrol-finding-footer > :last-child { flex: none; }
+
+/* Field-specific receipts stay with the contract instead of blocking other panes. */
+.wb-contract-receipts { display: grid; gap: 4px; font-size: 12px; color: var(--color-text-secondary); }
+.wb-contract-receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.wb-contract-receipt.is-failed, .wb-contract-receipts > strong { color: var(--wb-color-danger); }

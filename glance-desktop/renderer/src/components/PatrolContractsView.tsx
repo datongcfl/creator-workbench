@@ -17,6 +17,7 @@ import type {
   RepoMetaMap,
   RepoStatus,
 } from '../types';
+import type { PatrolPolicyReceipt } from './patrol-policy-queue';
 import { ALL_SCOPES, SCOPE_LABELS, defaultPolicy, sortContractRepos } from './patrol-ui';
 
 export interface PatrolContractsViewProps {
@@ -26,12 +27,26 @@ export interface PatrolContractsViewProps {
   repoMeta: RepoMetaMap;
   policies: Record<string, PatrolPolicy>;
   providers: ModelProviderPublic[];
-  verifyDrafts: Record<string, string>;
+  getVerifyDraft: (repoKey: string) => { value: string; submitting: boolean } | undefined;
+  saveVerifyCommands: (repoKey: string) => Promise<boolean>;
+  getPolicyReceipts: (repoKey: string) => PatrolPolicyReceipt[];
   expandedContracts?: Record<string, boolean>;
   onToggleContractExpanded?: (repoKey: string) => void;
   savePolicyPatch: (repoKey: string, patch: PatrolPolicyPatch) => Promise<boolean>;
   onVerifyDraftChange: (repoKey: string, value: string) => void;
-  onVerifyDraftClear: (repoKey: string) => void;
+  retryPolicyField: (repoKey: string, field: string) => Promise<boolean>;
+}
+
+const CONTRACT_FIELD_LABELS: Record<string, string> = {
+  enabled: '维护开关',
+  cadenceDays: '维护周期',
+  preferredProviderId: '指派引擎',
+  verifyCommands: '验收命令',
+};
+
+function contractFieldLabel(field: string) {
+  if (field.startsWith('scope:')) return `维护范围 · ${SCOPE_LABELS[field.slice(6) as PatrolScope]}`;
+  return CONTRACT_FIELD_LABELS[field] || '维护契约';
 }
 
 export function renderPatrolContractsView({
@@ -41,12 +56,14 @@ export function renderPatrolContractsView({
   repoMeta,
   policies,
   providers,
-  verifyDrafts,
+  getVerifyDraft,
+  saveVerifyCommands,
+  getPolicyReceipts,
   expandedContracts = {},
   onToggleContractExpanded,
   savePolicyPatch,
   onVerifyDraftChange,
-  onVerifyDraftClear,
+  retryPolicyField,
 }: PatrolContractsViewProps): React.ReactNode {
   const sortedContractRepos = sortContractRepos(repos, repoMeta);
   return (
@@ -86,7 +103,10 @@ export function renderPatrolContractsView({
           policy.preferredProviderId && !providers.some((provider) => provider.id === policy.preferredProviderId),
         );
         const isExpanded = !isArchived && (policy.enabled || hasMissingProvider || Boolean(expandedContracts[repoKey]));
-        const verifyValue = verifyDrafts[repoKey] ?? policy.verifyCommands.join('; ');
+        const verifyDraft = getVerifyDraft(repoKey);
+        const verifyValue = verifyDraft?.value ?? policy.verifyCommands.join('; ');
+        const receipts = getPolicyReceipts(repoKey);
+        const partial = receipts.some(item => item.state === 'saved') && receipts.some(item => item.state === 'failed');
         const statusLabel = status ? REPO_STATUS_LABELS[status] : '未标注';
 
         return (
@@ -122,6 +142,22 @@ export function renderPatrolContractsView({
                 </div>
               </div>
 
+              {receipts.length > 0 && (
+                <div className="wb-contract-receipts" aria-live="polite">
+                  {partial && <strong>部分字段未确认</strong>}
+                  {receipts.map((receipt) => (
+                    <div key={receipt.field} data-contract-field={receipt.field} data-contract-state={receipt.state}
+                      className={`wb-contract-receipt${receipt.state === 'failed' ? ' is-failed' : ''}`}>
+                      <span>{contractFieldLabel(receipt.field)}：{receipt.state === 'failed' ? receipt.message
+                        : receipt.state === 'pending' ? '正在保存' : '已保存'}</span>
+                      {receipt.state === 'failed' && receipt.retry && !isArchived && (
+                        <Button label="仅重试此项" variant="secondary" size="sm"
+                          onClick={() => { void retryPolicyField(repoKey, receipt.field); }} />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               {isExpanded && (
                 <>
                   <div className="wb-meta" title={meta.localPath || '未绑定'}>
@@ -190,16 +226,13 @@ export function renderPatrolContractsView({
                         placeholder="npm test"
                         size="sm"
                       />
+                      {verifyDraft && !verifyDraft.submitting && <div className="wb-meta">未提交草稿</div>}
                     </div>
                     <Button
                       label="保存验收命令"
                       variant="secondary"
                       size="sm"
-                      onClick={async () => {
-                        const commands = verifyValue.split(/[\n;]+/).map((item) => item.trim()).filter(Boolean);
-                        const ok = await savePolicyPatch(repoKey, { verifyCommands: commands });
-                        if (ok) onVerifyDraftClear(repoKey);
-                      }}
+                      onClick={() => { void saveVerifyCommands(repoKey); }}
                     />
                   </div>
                 </>

@@ -125,7 +125,6 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [newJobSteps, setNewJobSteps] = useState('');
   const [newJobBusy, setNewJobBusy] = useState(false);
 
-  const [verifyDrafts, setVerifyDrafts] = useState<Record<string, string>>({});
   const [newGuardrailScope, setNewGuardrailScope] = useState('global');
   const [newGuardrail, setNewGuardrail] = useState('');
   const [guardrailBusy, setGuardrailBusy] = useState(false);
@@ -287,21 +286,16 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
     if (refreshToken > 0) void loadWorkspace();
   }, [refreshToken, loadWorkspace]);
 
-  const savePolicyPatch = useCallback(async (repoKey: string, patch: PatrolPolicyPatch) => {
-    const notify = onNotify?.begin?.('contract:' + repoKey) ?? onNotify;
-    if (typeof window.workbenchAPI.savePatrolPolicy !== 'function') return false;
+  const resolvePolicySave = useCallback(async (save: Promise<boolean>) => {
     try {
-      const saved = await policySession.enqueue(repoKey, patch);
-      if (saved && mountedRef.current) notify?.('维护契约已保存');
-      return saved;
-    } catch (err) {
-      if (mountedRef.current) {
-        notify?.(friendlyError(err, '维护契约保存失败'), 'error');
-        void loadWorkspace();
-      }
+      return await save;
+    } catch {
+      // The account-scoped queue keeps the field-specific receipt even when
+      // this pane has closed. Reload here only to reconcile the displayed policy.
+      if (mountedRef.current) void loadWorkspace();
       return false;
     }
-  }, [loadWorkspace, onNotify, policySession]);
+  }, [loadWorkspace]);
 
   const submitJobUpdate = useCallback(async (
     jobId: string,
@@ -999,22 +993,16 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
         repoMeta,
         policies,
         providers,
-        verifyDrafts,
+        getVerifyDraft: policySession.verifyDraft,
+        saveVerifyCommands: repoKey => resolvePolicySave(policySession.saveVerifyCommands(repoKey)),
+        getPolicyReceipts: policySession.receipts,
         expandedContracts,
         onToggleContractExpanded: (repoKey) => {
           setExpandedContracts((prev) => ({ ...prev, [repoKey]: !prev[repoKey] }));
         },
-        savePolicyPatch,
-        onVerifyDraftChange: (repoKey, value) => {
-          setVerifyDrafts((prev) => ({ ...prev, [repoKey]: value }));
-        },
-        onVerifyDraftClear: (repoKey) => {
-          setVerifyDrafts((prev) => {
-            const next = { ...prev };
-            delete next[repoKey];
-            return next;
-          });
-        },
+        savePolicyPatch: (repoKey, patch) => resolvePolicySave(policySession.enqueue(repoKey, patch)),
+        retryPolicyField: (repoKey, field) => resolvePolicySave(policySession.retry(repoKey, field)),
+        onVerifyDraftChange: policySession.setVerifyDraft,
       })}
 
       {view === 'guardrails' && renderPatrolGuardrailsView({

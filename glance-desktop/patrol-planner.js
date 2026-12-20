@@ -18,7 +18,7 @@ const {
   isValidPartUrl,
   validPartRef,
 } = require('./account-memory');
-const { scanLocalRepository } = require('./repo-local-scanner');
+const { scanLocalRepository, dependencyOverview } = require('./repo-local-scanner');
 const { redactSensitiveText } = require('./ai-trace');
 
 const CATEGORY_LABELS = Object.freeze({
@@ -254,11 +254,11 @@ function buildAiUserPrompt({ nowIso, nowMs = Date.parse(nowIso) || Date.now(), r
   lines.push('', '## 托管仓库与只读扫描上下文');
   for (const ctx of repoContexts) {
     const scan = ctx.scan;
-    const depText = scan?.dependencies?.length ? scan.dependencies.slice(0, 20).join('、') : '无';
+    const deps = dependencyOverview(scan, 20);
     const gitText = localGitSummary(scan?.git);
     lines.push(
       `- ${ctx.repoKey} | ${ctx.repoName} | 状态:${ctx.status || '未标注'} | 本地目录:${ctx.localPath ? '已绑定' : '未绑定'} | 范围:${ctx.policy.scopes.join(',')} | 验收命令:${ctx.policy.verifyCommands.join(' ; ') || '未配置'}`,
-      `  依赖摘要(${scan?.manifests?.join(',') || '无清单'}): ${depText}`,
+      `  依赖摘要(${scan?.manifests?.join(',') || '无清单'}): ${deps.detail}：${deps.list}`,
       `  ${gitText}`,
     );
     if (ctx.scanError) lines.push(`  本地扫描提示：${clip(ctx.scanError, 200)}`);
@@ -506,16 +506,18 @@ async function generatePatrolJobs(options = {}) {
     if (ctx.policy.scopes.includes('deps') && deps.length > 0) {
       const fingerprint = hashText(`${ctx.repoKey}|deps|${deps.join('|')}`);
       const manifests = (scan.manifests || []).join('、') || '依赖清单';
+      const rationaleDeps = dependencyOverview(scan, 10);
+      const handoffDeps = dependencyOverview(scan, 30);
       addCandidate({
         fingerprint,
         repoKey: ctx.repoKey,
         repoName: ctx.repoName,
         category: 'deps',
         priority: 'P2',
-        title: clip(`依赖体检：${ctx.repoName}（${deps.length} 项）`, 200),
-        rationale: clip(`本地 ${manifests} 共声明 ${deps.length} 项依赖：${deps.slice(0, 10).join('、')}。`, 1600),
+        title: clip(`依赖体检：${ctx.repoName}（${rationaleDeps.label}）`, 200),
+        rationale: clip(`本地 ${manifests} ${rationaleDeps.detail}：${rationaleDeps.list}。`, 1600),
         contextSummary: clip(
-          `本地清单：${manifests}\n依赖：${deps.slice(0, 30).join('、')}\n验收命令：${ctx.policy.verifyCommands.join(' ; ') || '未配置'}`,
+          `本地清单：${manifests}\n依赖：${handoffDeps.detail}：${handoffDeps.list}\n验收命令：${ctx.policy.verifyCommands.join(' ; ') || '未配置'}`,
           4000,
         ),
         proposedSteps: [
@@ -781,8 +783,13 @@ async function generatePatrolJobs(options = {}) {
       // A ready job first created by the rule scan can be upgraded in place when
       // AI planning returns the same fingerprint. Non-ready jobs and rule scans
       // refreshing an AI job keep their original body and generatedBy.
+      // A ready rule dependency job can refresh its count on the same sample
+      // (for example when only the capped tail changed). Dispatched history stays intact.
       const upgradeFromAi = aiUsed && candidate.source === 'ai' && existing.status === 'ready';
-      const brief = upgradeFromAi
+      const refreshDependencyEvidence = candidate.source === 'scanner-deps' && existing.status === 'ready' &&
+        (existing.generatedBy?.mode === 'rule' || existing.generatedBy == null);
+      const refreshBody = upgradeFromAi || refreshDependencyEvidence;
+      const brief = refreshBody
         ? {
             ...existing.brief,
             contextSummary: clip(candidate.contextSummary || candidate.rationale, 4000),
@@ -799,8 +806,8 @@ async function generatePatrolJobs(options = {}) {
       if (!Array.isArray(brief.proposedSteps) || !brief.proposedSteps.length) {
         brief.proposedSteps = ['核查相关上下文并按红线完成维护项。'];
       }
-      const nextTitle = upgradeFromAi ? clip(candidate.title, 200) : existing.title;
-      const nextRationale = upgradeFromAi ? clip(candidate.rationale, 2000) : existing.rationale;
+      const nextTitle = refreshBody ? clip(candidate.title, 200) : existing.title;
+      const nextRationale = refreshBody ? clip(candidate.rationale, 2000) : existing.rationale;
       const nextPriority = upgradeFromAi && PRIORITIES.includes(candidate.priority)
         ? candidate.priority
         : existing.priority;
@@ -823,7 +830,7 @@ async function generatePatrolJobs(options = {}) {
       const changed = JSON.stringify(brief) !== JSON.stringify(existing.brief) ||
         existing.assignedProviderId !== assigned.id ||
         existing.assignedProviderName !== assigned.name ||
-        (upgradeFromAi && (
+        (refreshBody && (
           existing.title !== nextTitle ||
           existing.rationale !== nextRationale ||
           existing.priority !== nextPriority ||
@@ -1001,10 +1008,10 @@ function localScanSummary(scan, scanError) {
   const manifests = Array.isArray(scan.manifests) && scan.manifests.length
     ? scan.manifests.join('、')
     : '依赖清单';
-  const deps = Array.isArray(scan.dependencies) ? scan.dependencies : [];
+  const deps = dependencyOverview(scan, 30);
   const lines = [
     `本地清单：${manifests}`,
-    `依赖摘要（${deps.length} 项）：${deps.slice(0, 30).join('、') || '无'}`,
+    `依赖摘要（${deps.limited ? deps.detail : deps.label}）：${deps.list}`,
   ];
   lines.push(localGitSummary(scan.git));
   return lines.join('\n');

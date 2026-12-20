@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
+import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, s05Repo, s05RepoKey, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const expectedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const require = createRequire(import.meta.url);
@@ -1654,6 +1654,63 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   await waitFor(`document.querySelector('[data-testid=ai-activity-banner]') == null`, 'patrol task completely settles');
   assert.equal(callRows().some(row => row.id === 'audit-a' && row.kind === 'patrol'), false);
   console.log('BETA_PR04_ENGINE_ADMISSION_AND_POLICY_ORDER_PASSED');
+
+
+  // S05 authored fixtures are isolated; commit no manifest data and use the
+  // pre-existing rule-scan button through the actual renderer/preload/main.
+  const tomlRepo = join(dir, 'synthetic-s05-repository');
+  mkdirSync(tomlRepo);
+  const pythonManifest = join(tomlRepo, 'pyproject.toml');
+  const cargoManifest = join(tomlRepo, 'Cargo.toml');
+  const pySource = 'project.name = "synthetic-python"\nproject.dependencies = ["requests", "httpx"]\n';
+  const cargoSource = '[package]\nname = "synthetic-rust"\nversion = "0.1.0"\n[dependencies] # production crates\nserde = "1"\n';
+  writeFileSync(pythonManifest, pySource);
+  writeFileSync(cargoManifest, cargoSource);
+  writeFileSync(stateFile(dir), 's05-toml');
+  try {
+    await webContents.executeJavaScript(`(async () => {
+      const key = ${JSON.stringify(s05RepoKey)};
+      await window.workbenchAPI.getRepoMeta();
+      await window.workbenchAPI.saveRepoMeta(key, { localPath: ${JSON.stringify(tomlRepo)} });
+      await window.workbenchAPI.savePatrolPolicy(key, { enabled: true, scopes: ['deps'] });
+    })()`);
+    await waitFor(activate('立即扫描（规则）'), 'S05 scan real TOML files from the live patrol pane');
+    const jobTitle = '依赖体检：' + s05Repo + '（3 项）';
+    await waitFor(`[...document.querySelectorAll('.wb-patrol-card')].some(card => card.textContent.includes(${JSON.stringify(jobTitle)}))`,
+      'S05 one visible dependency work order for the three confirmed names');
+    const confirmed = readJsonFile(jobsFile).jobs.find(job => job.title === jobTitle);
+    assert.match(confirmed.rationale, /共识别 3 项：requests、httpx、serde/);
+    assert.match(confirmed.brief.handoffPrompt, /共识别 3 项：requests、httpx、serde/);
+    assert.equal(readFileSync(pythonManifest, 'utf8'), pySource);
+    assert.equal(readFileSync(cargoManifest, 'utf8'), cargoSource);
+    assert.equal(await webContents.executeJavaScript("document.querySelector('[data-testid=patrol-dependency-scope-unknown]') === null"), true);
+
+    writeFileSync(pythonManifest, '[project]\nname = "synthetic-dynamic"\ndynamic = ["dependencies"]\n');
+    rmSync(cargoManifest);
+    await waitFor(activate('立即扫描（规则）'), 'S05 rescan a dynamic dependency list without a static sample');
+    await waitFor(`document.querySelector('[data-testid=patrol-dependency-scope-unknown]')?.textContent.includes('1 仓依赖范围未知')`,
+      'S05 the new partial scope is visible even when no new dependency work order is possible');
+    await waitFor(`document.querySelector('[data-testid=page-feedback]')?.textContent.includes('不能判定为零依赖')`,
+      'S05 the work-order feedback does not claim a true empty dependency list');
+    assert.deepEqual(readJsonFile(jobsFile).jobs.filter(job => job.category === 'deps' && job.repoKey === s05RepoKey)
+      .map(job => job.id), [confirmed.id], 'unknown adds no invented job and does not delete the existing confirmed one');
+    const scanStamp = "document.querySelector('[data-testid=patrol-snapshot-time]')?.dataset.checkedAt";
+    const unknownStamp = await webContents.executeJavaScript(scanStamp);
+    assert.ok(unknownStamp);
+    await waitFor(activate('仓库'), 'S05 switch away from the completed dynamic-scope scan');
+    await waitFor(activate('巡检'), 'S05 reopen patrol without another scan');
+    await waitFor(`(${scanStamp}) === ${JSON.stringify(unknownStamp)} &&
+      document.querySelector('[data-testid=patrol-dependency-scope-unknown]')?.textContent.includes('1 仓依赖范围未知')`,
+      'S05 same account and same displayed batch retain the unknown-scope warning after remount');
+
+    writeFileSync(pythonManifest, '[project]\nname = "known-empty"\ndependencies = []\n');
+    await waitFor(activate('立即扫描（规则）'), 'S05 finish with a different factually empty scope');
+    await waitFor(`(${scanStamp}) && (${scanStamp}) !== ${JSON.stringify(unknownStamp)} &&
+      document.querySelector('[data-testid=patrol-dependency-scope-unknown]') == null`,
+      'S05 another completed batch cannot inherit the previous unknown scope');
+
+  } finally { writeFileSync(stateFile(dir), 'populated'); }
+  console.log('BETA_S05_TOML_PATROL_PASSED');
 
   // Initiate one ordinary old-account read, then switch the fixture. No interaction after the switch.
   await waitFor(activate('接入'), 'preview section before late old-account read');

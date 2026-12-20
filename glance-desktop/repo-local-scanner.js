@@ -1,7 +1,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
+const { promisify, TextDecoder } = require('node:util');
+const { parse: parseToml } = require('smol-toml');
 const { isSafeLocalDirectory } = require('./local-launch');
 const { resolveSafeCommand } = require('./process-utils');
 
@@ -19,12 +20,15 @@ function unsafePathError() {
   return error;
 }
 
-function readTextIfSmall(file, maxBytes = MAX_MANIFEST_BYTES) {
+function readTextIfSmall(file, strictUtf8 = false, maxBytes = MAX_MANIFEST_BYTES) {
   try {
     const stats = fs.lstatSync(file);
     if (stats.isSymbolicLink() || !stats.isFile()) return { text: null, tooLarge: false, symlink: stats.isSymbolicLink(), readError: !stats.isSymbolicLink() };
     if (stats.size > maxBytes) return { text: null, tooLarge: true, symlink: false };
-    return { text: fs.readFileSync(file, 'utf8'), tooLarge: false, symlink: false };
+    const bytes = fs.readFileSync(file);
+    if (bytes.length > maxBytes) return { text: null, tooLarge: true, symlink: false };
+    const text = strictUtf8 ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : bytes.toString('utf8');
+    return { text, tooLarge: false, symlink: false };
   } catch (err) {
     return { text: null, readError: err?.code !== 'ENOENT', tooLarge: false, symlink: false };
   }
@@ -46,172 +50,241 @@ function parsePackageJson(text, deps) {
   return { name, scripts, error: null };
 }
 
-// This is a scanner for PEP 621 project.dependencies and Poetry's existing
-// dependency table, not a TOML/configuration validator. The lexer keeps strings
-// intact so quotes, brackets, and # inside them cannot create keys or comments.
-function tomlLogicalLines(text) {
-  const lines = [[]];
-  let index = 0;
-  const escapes = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
-  while (index < text.length) {
-    const head = text[index];
-    if (head === '\n') { lines.push([]); index++; continue; }
-    if (/[ \t\r]/.test(head)) { index++; continue; }
-    if (head === '#') {
-      const end = text.indexOf('\n', index);
-      index = end < 0 ? text.length : end;
+const isTomlTable = value => isRecord(value) &&
+  (Object.getPrototypeOf(value) === null || Object.getPrototypeOf(value) === Object.prototype);
+const manifestName = value => typeof value === 'string' ? value.trim().slice(0, 120) || null : null;
+const poetrySpec = value => (typeof value === 'string' && value.trim() !== '') || isTomlTable(value) ||
+  (Array.isArray(value) && value.length > 0 && value.every(isTomlTable));
+const cargoFields = ['dependencies', 'dev-dependencies', 'build-dependencies'];
+const hasCargoDependencyTable = value => isTomlTable(value) && cargoFields.some(key => Object.hasOwn(value, key));
+
+const TOML_PARSE_OPTIONS = { maxDepth: 128, integersAsBigInt: true };
+
+// Object.keys enumerates array-index-shaped TOML keys before all other
+// keys. Recover declaration positions only when order cannot come from the
+// parsed tree. Structural splitting never interprets a key or a value.
+function tomlSpans(text, inline, consume) {
+  const outer = inline ? 1 : 0;
+  let depth = 0;
+  let quote = '';
+  let start = inline ? 1 : 0;
+  let separator = -1;
+  const flush = end => {
+    consume(text.slice(start, end), separator < 0 ? -1 : separator - start);
+    start = end + 1;
+    separator = -1;
+  };
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quote) {
+      if (quote[0] === '"' && char === '\\') { index++; continue; }
+      if (text.startsWith(quote, index)) {
+        index += quote.length - 1;
+        if (quote.length === 3) {
+          for (let extra = 0; extra < 2 && text[index + 1] === quote[0]; extra++) index++;
+        }
+        quote = '';
+      }
       continue;
     }
-    const line = lines.at(-1);
-    if (head === '"' || head === "'") {
-      const triple = head.repeat(3);
-      const multiline = text.startsWith(triple, index);
-      index += multiline ? 3 : 1;
-      if (multiline && text.startsWith('\r\n', index)) index += 2;
-      else if (multiline && text[index] === '\n') index++;
-      let value = '';
-      let closed = false;
-      let valid = true;
-      while (index < text.length) {
-        const ch = text[index++];
-        if (ch === head) {
-          if (!multiline) { closed = true; break; }
-          if (text.startsWith(head.repeat(2), index)) {
-            index += 2;
-            for (let extra = 0; extra < 2 && text[index] === head; extra++, index++) value += head;
-            closed = true;
-            break;
-          }
-        }
-        if (!multiline && (ch === '\n' || ch === '\r')) { index--; break; }
-        if (ch !== '\\' || head !== '"') { value += ch; continue; }
-        const code = text[index];
-        if (Object.hasOwn(escapes, code)) { value += escapes[code]; index++; continue; }
-        if (code === 'u' || code === 'U') {
-          const size = code === 'u' ? 4 : 8;
-          const raw = text.slice(index + 1, index + 1 + size);
-          const point = raw.length === size && /^[0-9A-Fa-f]+$/.test(raw) ? parseInt(raw, 16) : -1;
-          if (point >= 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)) {
-            value += String.fromCodePoint(point);
-            index += size + 1;
-            continue;
-          }
-        }
-        if (multiline) {
-          const continuation = /^[ \t\r]*\n[\s]*/.exec(text.slice(index));
-          if (continuation) { index += continuation[0].length; continue; }
-        }
-        valid = false;
-        if (code !== '\n' && code !== '\r') index++;
-      }
-      line.push({ kind: closed && valid ? 'string' : 'invalid', value });
-    } else if ('[]{}=,.'.includes(head)) {
-      line.push({ kind: 'symbol', value: head });
-      index++;
-    } else {
-      const start = index++;
-      while (index < text.length && !/[\s#"'[\]{}=,.]/.test(text[index])) index++;
-      line.push({ kind: 'bare', value: text.slice(start, index) });
+    if (char === '#') {
+      const newline = text.indexOf('\n', index);
+      if (newline < 0) break;
+      index = newline - 1;
+      continue;
     }
+    if (char === '"' || char === "'") {
+      const triple = char.repeat(3);
+      quote = text.startsWith(triple, index) ? triple : char;
+      index += quote.length - 1;
+      continue;
+    }
+    if (depth === outer) {
+      if (char === '=' && separator < 0) separator = index;
+      if (inline ? char === ',' || char === '}' : char === '\n') flush(index);
+    }
+    if (char === '[' || char === '{') depth++;
+    else if (char === ']' || char === '}') depth--;
+    if (inline && char === '}' && depth === 0) return;
   }
-  return lines;
+  if (!inline && start < text.length) flush(text.length);
+}
+
+function tomlPath(probe, header) {
+  // smol-toml resolves quoted, escaped and dotted keys to the actual path.
+  let table = parseToml(probe, TOML_PARSE_OPTIONS);
+  const path = [];
+  while (true) {
+    if (header && Array.isArray(table) && table.length === 1) table = table[0];
+    if (!isTomlTable(table)) return !header && table === 0n ? path : null;
+    const keys = Object.keys(table);
+    if (keys.length === 0) return header ? path : null;
+    if (keys.length !== 1) return null;
+    path.push(keys[0]);
+    table = table[keys[0]];
+  }
+}
+
+const isPrefix = (a, b) => a.length <= b.length && a.every((key, index) => key === b[index]);
+const indexedKey = key => /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff;
+
+function declarationPositions(text, scopes) {
+  let activeTable = [];
+  let ordinal = 0;
+  const wanted = scopes.map(({ id, path, names }) =>
+    ({ id, path, names: new Set(names), positions: new Map() }));
+  const remember = path => {
+    for (const scope of wanted) {
+      if (!isPrefix(scope.path, path) || path.length <= scope.path.length) continue;
+      const name = path[scope.path.length];
+      if (scope.names.has(name) && !scope.positions.has(name)) scope.positions.set(name, ordinal++);
+    }
+  };
+  const assignment = (prefix, source, separator) => {
+    if (separator < 0 || !wanted.some(scope => isPrefix(prefix, scope.path))) return;
+    const key = tomlPath(source.slice(0, separator + 1) + ' 0', false);
+    if (!key) return;
+    const path = [...prefix, ...key];
+    remember(path);
+    const value = source.slice(separator + 1).trimStart();
+    if (value.startsWith('{') && wanted.some(scope => isPrefix(path, scope.path))) {
+      tomlSpans(value, true, (field, equals) => assignment(path, field, equals));
+    }
+  };
+  try {
+    // The entire manifest was already parsed; probes only identify paths in
+    // actual statements, not potentially misleading text from their values.
+    tomlSpans(text, false, (statement, separator) => {
+      if (statement.trimStart().startsWith('[')) {
+        activeTable = tomlPath(statement, true);
+        if (activeTable) remember(activeTable);
+      } else if (activeTable) assignment(activeTable, statement, separator);
+    });
+  } catch { return null; }
+  if (!wanted.every(scope => scope.positions.size === scope.names.size)) return null;
+  return new Map(wanted.map(scope => [scope.id, scope.positions]));
+}
+
+function readTomlManifest(text, deps, filename, extract) {
+  let doc;
+  try {
+    doc = parseToml(text, TOML_PARSE_OPTIONS);
+  } catch {
+    return { name: null, scripts: [], error: `${filename} 无法完整解析，依赖范围未知` };
+  }
+  // Parse TOML once for both formats; the extractors only know their project
+  // schemas. Never run a build backend, Cargo or a dependency resolver.
+  const { name, errors } = extract(doc, deps);
+  return { name, scripts: [], error: errors.length ? `${filename} ${errors.join('；')}，依赖范围未知` : null };
 }
 
 function parsePyproject(text, deps) {
-  let name = null;
-  let section = '';
-  let array = null;
-  let ignoredDepth = 0;
-  let error = null;
-  const isSymbol = (token, value) => token?.kind === 'symbol' && token.value === value;
-  const isKey = (token) => token?.kind === 'bare' || token?.kind === 'string';
-  const invalidArray = () => { error = 'pyproject.toml 的项目依赖数组未能完整读取'; array = null; };
-  const nestingDelta = (tokens) => tokens.reduce((depth, token) => {
-    if (token.kind !== 'symbol') return depth;
-    if (token.value === '[' || token.value === '{') return depth + 1;
-    if (token.value === ']' || token.value === '}') return depth - 1;
-    return depth;
-  }, 0);
-  for (const line of tomlLogicalLines(text)) {
-    if (!line.length) continue;
-    if (ignoredDepth > 0) {
-      ignoredDepth += nestingDelta(line);
-      continue;
-    }
-    let tokens = line;
-    if (!array) {
-      if (isSymbol(line[0], '[')) {
-        section = '';
-        const path = line.slice(1, -1);
-        if (isSymbol(line.at(-1), ']') && path.length % 2 === 1 &&
-            path.every((token, i) => i % 2 === 0 ? isKey(token) : isSymbol(token, '.'))) {
-          const keys = path.filter((_, i) => i % 2 === 0).map(token => token.value);
-          if (keys.length === 1 && keys[0] === 'project') section = 'project';
-          if (keys[0] === 'tool' && keys[1] === 'poetry') {
-            if (keys.length === 2) section = 'tool.poetry';
-            if (keys.length === 3 && keys[2] === 'dependencies') section = 'tool.poetry.dependencies';
-          }
+  return readTomlManifest(text, deps, 'pyproject.toml', ({ project, tool }, result) => {
+    const errors = [];
+    const projectDeps = [];
+    const poetryDeps = [];
+    const poetry = tool?.poetry;
+    if (project !== undefined && !isTomlTable(project)) errors.push('项目声明不是表');
+    if (poetry !== undefined && !isTomlTable(poetry)) errors.push('Poetry 项目声明不是表');
+
+    const dynamic = project?.dynamic;
+    const malformedDynamic = dynamic !== undefined &&
+      (!Array.isArray(dynamic) || !dynamic.every(field => typeof field === 'string'));
+    const dynamicDependencies = !malformedDynamic && dynamic?.includes('dependencies');
+    const dynamicOptional = !malformedDynamic && dynamic?.includes('optional-dependencies');
+    if (malformedDynamic) errors.push('项目的动态字段格式无效');
+    if (dynamicDependencies || dynamicOptional) errors.push('动态依赖尚未展开');
+
+    const requirements = project?.dependencies;
+    if (requirements !== undefined && !dynamicDependencies && !malformedDynamic) {
+      if (!Array.isArray(requirements)) errors.push('项目依赖不是字符串数组');
+      else {
+        let invalidRequirement = false;
+        for (const requirement of requirements) {
+          const safe = typeof requirement === 'string' ? requirement.trim() : '';
+          if (/^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?=[\s\[<>=!~@;]|$)/.test(safe)) {
+            projectDeps.push(safe.slice(0, 120));
+          } else invalidRequirement = true;
         }
-        continue;
-      }
-      if (!isKey(line[0]) || !isSymbol(line[1], '=')) continue;
-      const key = line[0].value;
-      if ((section === 'project' || section === 'tool.poetry') && key === 'name' && line[2]?.kind === 'string' && !name) {
-        name = line[2].value.trim().slice(0, 120);
-      }
-      if (section === 'tool.poetry.dependencies' && /^[A-Za-z0-9_.-]+$/.test(key) && key.toLowerCase() !== 'python') {
-        deps.push(key);
-      }
-      if (section !== 'project' || key !== 'dependencies') {
-        ignoredDepth = nestingDelta(line.slice(2));
-        continue;
-      }
-      if (!isSymbol(line[2], '[')) { invalidArray(); continue; }
-      array = { entries: [], valueNext: true };
-      tokens = line.slice(3);
-    }
-    for (const [i, token] of tokens.entries()) {
-      if (isSymbol(token, ']')) {
-        if (i !== tokens.length - 1) invalidArray();
-        else { deps.push(...array.entries); array = null; }
-        break;
-      }
-      if (array.valueNext && token.kind === 'string' && /^[A-Za-z0-9_.-]+/.test(token.value.trim())) {
-        array.entries.push(token.value.trim().slice(0, 120));
-        array.valueNext = false;
-      } else if (!array.valueNext && isSymbol(token, ',')) {
-        array.valueNext = true;
-      } else {
-        invalidArray();
-        break;
+        if (invalidRequirement) errors.push('部分项目依赖无法识别');
       }
     }
-  }
-  if (array) invalidArray();
-  return { name, scripts: [], error };
+
+    const poetryDependencies = poetry?.dependencies;
+    if (poetryDependencies !== undefined) {
+      if (!isTomlTable(poetryDependencies)) errors.push('Poetry 依赖不是表');
+      else {
+        let invalidPoetry = false;
+        for (const [name, spec] of Object.entries(poetryDependencies)) {
+          if (name.toLowerCase() === 'python') continue;
+          if (/^[A-Za-z0-9_.-]+$/.test(name) && poetrySpec(spec)) poetryDeps.push(name);
+          else invalidPoetry = true;
+        }
+        if (invalidPoetry) errors.push('部分 Poetry 依赖无法识别');
+      }
+    }
+    if (poetryDeps.some(indexedKey) || (projectDeps.length && poetryDeps.length)) {
+      const positions = declarationPositions(text, [
+        { id: 'project', path: ['project'], names: projectDeps.length ? ['dependencies'] : [] },
+        { id: 'poetry', path: ['tool', 'poetry', 'dependencies'], names: poetryDeps },
+      ]);
+      if (!positions) errors.push('无法核对项目依赖的声明顺序');
+      else {
+        const order = positions.get('poetry');
+        poetryDeps.sort((a, b) => order.get(a) - order.get(b));
+        if (order.get(poetryDeps[0]) < positions.get('project').get('dependencies')) {
+          result.push(...poetryDeps, ...projectDeps);
+        } else result.push(...projectDeps, ...poetryDeps);
+      }
+    } else result.push(...projectDeps, ...poetryDeps);
+    return { name: manifestName(project?.name) ?? manifestName(poetry?.name), errors };
+  });
 }
 
 function parseCargoToml(text, deps) {
-  let name = null;
-  let section = '';
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const header = /^\[([^\]]+)\]$/.exec(line);
-    if (header) {
-      section = header[1].trim().toLowerCase();
-      continue;
+  return readTomlManifest(text, deps, 'Cargo.toml', (doc, result) => {
+    const errors = [];
+    let invalidSpec = false;
+    let inherited = false;
+    const declarations = [];
+    if (doc.package !== undefined && !isTomlTable(doc.package)) errors.push('package 声明不是表');
+    // Existing rule-work-order fingerprints are based on the observed
+    // dependency sequence. Keep the order of the original Cargo tables.
+    for (const [field, table] of Object.entries(doc)) {
+      if (!cargoFields.includes(field)) continue;
+      if (!isTomlTable(table)) { errors.push(`${field} 不是依赖表`); continue; }
+      for (const [name, spec] of Object.entries(table)) {
+        if (isTomlTable(spec) && spec.workspace === true) { inherited = true; continue; }
+        const recognized = typeof spec === 'string' ? Boolean(spec.trim()) : isTomlTable(spec) &&
+          ['version', 'path', 'git'].some(key => typeof spec[key] === 'string' && spec[key].trim());
+        if (/^[A-Za-z0-9_-]+$/.test(name) && recognized) declarations.push({ field, name });
+        else invalidSpec = true;
+      }
     }
-    if (section === 'package') {
-      const nameMatch = /^name\s*=\s*["']([^"']+)["']/.exec(line);
-      if (nameMatch && !name) name = nameMatch[1].trim().slice(0, 120);
+    if (declarations.some(({ name }) => indexedKey(name))) {
+      const positions = declarationPositions(text, cargoFields.map(field => ({
+        id: field, path: [field], names: declarations.filter(entry => entry.field === field).map(entry => entry.name),
+      })));
+      if (!positions) errors.push('无法核对 Cargo 依赖的声明顺序');
+      else {
+        const position = entry => positions.get(entry.field).get(entry.name);
+        result.push(...declarations.sort((a, b) => position(a) - position(b)).map(entry => entry.name));
+      }
+    } else result.push(...declarations.map(entry => entry.name));
+    if (invalidSpec) errors.push('部分 Cargo 依赖无法识别');
+    // Targets and other members are not expanded by this local package scan.
+    const members = doc.workspace?.members;
+    if (doc.workspace !== undefined && !isTomlTable(doc.workspace) ||
+        members !== undefined && !Array.isArray(members)) errors.push('workspace 声明无法读取');
+    if (inherited || (Array.isArray(members) && members.length > 0)) {
+      errors.push('workspace 依赖尚未展开');
     }
-    if (['dependencies', 'dev-dependencies', 'build-dependencies'].includes(section)) {
-      const depMatch = /^([A-Za-z0-9_-]+)\s*=/.exec(line);
-      if (depMatch) deps.push(depMatch[1]);
+    if (doc.target !== undefined && !isTomlTable(doc.target)) errors.push('目标平台声明不是表');
+    if (isTomlTable(doc.target) && Object.values(doc.target).some(hasCargoDependencyTable)) {
+      errors.push('目标平台依赖尚未展开');
     }
-  }
-  return { name, scripts: [], error: null };
+    return { name: manifestName(doc.package?.name), errors };
+  });
 }
 
 async function defaultGitRunner(args, cwd) {
@@ -244,7 +317,7 @@ async function scanLocalRepository(localPath, { gitRunner = defaultGitRunner, no
     ['Cargo.toml', parseCargoToml],
   ];
   for (const [filename, parser] of manifestReaders) {
-    const { text, tooLarge, symlink, readError } = readTextIfSmall(path.join(localPath, filename));
+    const { text, tooLarge, symlink, readError } = readTextIfSmall(path.join(localPath, filename), filename.endsWith('.toml'));
     if (symlink) {
       incomplete = true;
       notes.push(`${filename} 是符号链接，已跳过`);
@@ -319,7 +392,7 @@ function dependencyOverview(scan, limit) {
     : (scan?.dependencyTotal === undefined && !scan?.truncated && Array.isArray(scan?.dependencies)
         ? dependencies.length : null);
   if (!scan) return { total: null, limited: false, label: '未读取', detail: '未读取本地依赖', list: '未读取' };
-  const label = total === null ? `已读取 ${dependencies.length} 项，结果已截断` : `${total} 项`;
+  const label = total === null ? `已读取 ${dependencies.length} 项，结果已截断（依赖范围未知）` : `${total} 项`;
   const limited = (total ?? dependencies.length) > sample.length;
   const detail = (total === null ? label : `共识别 ${total} 项`)
     + (limited ? `，列出 ${sample.length} 项` : '');

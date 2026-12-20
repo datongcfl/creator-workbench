@@ -11,6 +11,8 @@ export const legacyNoteFile = dir => join(dir, 'repo-meta.json');
 export const legacyNoteMarker = 'SYNTHETIC_OLD_ANONYMOUS_NOTE';
 export const legacyNoteBackup = 'Synthetic legacy backup left byte-for-byte intact.\r\n';
 export const unselectedLegacyMarker = 'SYNTHETIC_UNSELECTED_NOTE';
+export const s05Repo = 's05-only-repo';
+export const s05RepoKey = 'repo:1025';
 export const secondaryRepo = 'alpha-second-repo';
 export const alphaRepo = 'alpha-only-repo';
 export const betaRepo = 'beta-only-repo';
@@ -48,7 +50,7 @@ export function createFakeGh(dir) {
     if (args.length === 1 && args[0] === '--version') return 'gh version 2.99.0 (synthetic)';
     const state = readFileSync(stateFile(dir), 'utf8').trim();
     if (state === 'not-logged-in') throw Object.assign(new Error('Synthetic CLI error'), { stderr: 'To get started with GitHub CLI, please run: gh auth login' });
-    if (!['empty', 'star-only', 'populated', 'recreated', 'duplicate-repo-id', 'duplicate-repo-name', 'slow-owned', 'lagging-repositories', 'switched', 'queue-one', 'queue-one-updated', 'queue-two', 'inbox-offline', 'ui-audit', 'ui-activity-failure'].includes(state)) {
+    if (!['empty', 'star-only', 'populated', 'recreated', 'duplicate-repo-id', 'duplicate-repo-name', 'slow-owned', 'lagging-repositories', 'switched', 'queue-one', 'queue-one-updated', 'queue-two', 'inbox-offline', 's05-toml', 'ui-audit', 'ui-activity-failure'].includes(state)) {
       throw new Error('Synthetic GitHub offline');
     }
     const queueState = ['queue-one', 'queue-one-updated', 'queue-two', 'ui-audit', 'ui-activity-failure'].includes(state);
@@ -89,6 +91,7 @@ export function createFakeGh(dir) {
           private: true, html_url: `https://github.com/${identity.login}/${name}`, updated_at: '2026-01-01T00:00:00Z' });
         return JSON.stringify([row(identity.id * 10 + (state === 'recreated' ? 2 : 0), name),
           ...(state === 'switched' ? [] : [row(1011, secondaryRepo)]),
+          ...(state === 's05-toml' ? [row(Number(s05RepoKey.slice(5)), s05Repo)] : []),
           ...(state === 'duplicate-repo-id' ? [row(1011, 'different-name-same-id')] : []),
           ...(state === 'duplicate-repo-name' ? [row(1012, secondaryRepo.toUpperCase())] : [])]);
       }

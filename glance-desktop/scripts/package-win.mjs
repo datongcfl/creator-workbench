@@ -60,6 +60,19 @@ try {
   for (const filename of readdirSync(desktop)) {
     if (/\.(js|cjs)$/.test(filename)) cpSync(join(desktop, filename), join(appDesktop, filename));
   }
+  // Portable main/stdio code needs only this locked CommonJS parser, not the
+  // renderer toolchain or a system language/runtime installed by the user.
+  const tomlEntry = require.resolve('smol-toml');
+  const tomlSource = dirname(dirname(tomlEntry));
+  const toml = JSON.parse(readFileSync(join(tomlSource, 'package.json'), 'utf8'));
+  assert.equal(toml.version, pkg.dependencies['smol-toml']);
+  assert.equal(toml.version, lock.packages['node_modules/smol-toml'].version);
+  assert.equal(toml.license, 'BSD-3-Clause');
+  assert.deepEqual(Object.keys(toml.dependencies || {}), []);
+  const outToml = join(appDesktop, 'node_modules', 'smol-toml');
+  mkdirSync(join(outToml, 'dist'), { recursive: true });
+  cpSync(tomlEntry, join(outToml, 'dist', basename(tomlEntry)));
+  for (const file of ['package.json', 'LICENSE']) cpSync(join(tomlSource, file), join(outToml, file));
   cpSync(join(desktop, 'workbench-mcp.mjs'), join(appDesktop, 'workbench-mcp.mjs'));
   cpSync(join(desktop, 'dist-renderer'), join(appDesktop, 'dist-renderer'), { recursive: true });
   cpSync(join(root, 'glance-github', 'github-bridge.mjs'), join(appBridge, 'github-bridge.mjs'));

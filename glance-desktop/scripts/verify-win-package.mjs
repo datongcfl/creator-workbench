@@ -33,6 +33,28 @@ assert(isAbsolute(pwsh), 'PowerShell executable was not located.');
 const shell = (args, env) => execFileSync(pwsh, ['-NoProfile', '-NonInteractive', ...args], {
   env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', timeout: 70000, windowsHide: true,
 });
+
+const tomlFixture = join(scratch, 'synthetic-toml');
+mkdirSync(tomlFixture);
+writeFileSync(join(tomlFixture, 'pyproject.toml'), 'project.dependencies = ["requests", "httpx"]\n');
+writeFileSync(join(tomlFixture, 'Cargo.toml'), '[dependencies] # production crates\nserde = "1"\n');
+const tomlRunner = join(scratch, 'verify-extracted-scanner.cjs');
+writeFileSync(tomlRunner, [
+  "'use strict';",
+  "const assert = require('node:assert/strict');",
+  "const { createRequire } = require('node:module');",
+  "const { join, dirname } = require('node:path');",
+  "const [scanner, fixture] = process.argv.slice(2);",
+  "const localRequire = createRequire(scanner);",
+  "assert.equal(localRequire.resolve('smol-toml'), join(dirname(scanner), 'node_modules', 'smol-toml', 'dist', 'index.cjs'));",
+  "localRequire(scanner).scanLocalRepository(fixture, { gitRunner: async () => '' }).then(result => {",
+  "  assert.deepEqual(result.dependencies, ['requests', 'httpx', 'serde']);",
+  "  assert.equal(result.dependencyTotal, 3);",
+  "  assert.equal(result.truncated, false);",
+  "  console.log('PACKAGED_TOML_SCAN_PASSED');",
+  "}).catch(error => { console.error(error); process.exitCode = 1; });",
+].join('\n'));
+
 const run = name => {
   const unpack = join(scratch, name);
   // Pass names through the environment so Unicode/space paths are not reinterpreted by the shell.
@@ -47,6 +69,11 @@ const run = name => {
     'resources/glance-desktop/dist-renderer/index.html', 'resources/glance-github/github-bridge.mjs']) {
     assert(lstatSync(join(stage, file)).isFile(), 'required packaged file missing: ' + file);
   }
+  const tomlModule = join(stage, 'resources/glance-desktop/node_modules/smol-toml');
+  assert.deepEqual(readdirSync(tomlModule).sort(), ['LICENSE', 'dist', 'package.json']);
+  assert.deepEqual(readdirSync(join(tomlModule, 'dist')), ['index.cjs']);
+  assert.equal(JSON.parse(readFileSync(join(tomlModule, 'package.json'), 'utf8')).version, pkg.dependencies['smol-toml']);
+  assert.match(readFileSync(join(tomlModule, 'LICENSE'), 'utf8'), /Redistribution and use/);
   const bundledApp = JSON.parse(readFileSync(join(stage, 'resources/app/package.json'), 'utf8'));
   assert.equal(bundledApp.version, expected.version, 'packaged app.json version differs from the manifest');
 
@@ -63,6 +90,16 @@ const run = name => {
     env, encoding: 'utf8', timeout: 70000, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true,
   });
   assert.match(launched, /PACKAGED_WINDOW_OPEN_AND_CLOSE_PASSED/);
+  // The extracted Electron runtime resolves the extracted scanner's packaged
+  // dependency, not the CI source tree's node_modules.
+  const scanner = join(stage, 'resources/glance-desktop/repo-local-scanner.js');
+  const scanned = execFileSync(join(stage, 'electron.exe'), [tomlRunner, scanner, tomlFixture], {
+    env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', timeout: 15000, windowsHide: true,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  assert.match(scanned, /PACKAGED_TOML_SCAN_PASSED/);
+  console.log('PACKAGED_TOML_SCAN_PASSED:' + name);
+
   return unpack;
 };
 try {
@@ -84,6 +121,7 @@ try {
     ...manifest, nodeVersion: process.versions.node,
     checks: ['archiveSha256', 'manifestAndBuildInfo', 'windowOpenAndClose',
       'unicodeSpacePathOpenAndClose', 'sameVersionRelocationPreservesSyntheticProfile',
+      'extractedTomlScanInBothPaths',
       'removingExtractedCopiesPreservesSyntheticProfile'],
     notVerified: ['physicalWindows', 'realGitHubAccounts', 'crossVersionMigration', 'publicRelease'],
   }, null, 2) + '\n', { flag: 'wx' });

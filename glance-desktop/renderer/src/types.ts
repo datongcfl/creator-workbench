@@ -292,6 +292,7 @@ export interface PartCatalogInput {
   stance?: PartStance;
   tags?: string[];
   note?: string;
+  expectedNote?: string;
   adoptedInRepos?: string[];
 }
 

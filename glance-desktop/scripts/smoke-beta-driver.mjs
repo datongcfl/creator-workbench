@@ -1,10 +1,113 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { identityGate, identityHeld, legacyAuditFile, legacyAuditContents, alphaRepo, betaRepo, damagedModelContents, damagedModelFile, damagedModelMarker, legacyNoteContents, legacyNoteBackup, legacyNoteFile, legacyNoteMarker, unselectedLegacyMarker, secondaryRepo, stateFile, damagedScopedMeta, scopedMetaFile, scopedMetaRow, smokeMetaKey, starOnlyRepo, syntheticPartName } from './smoke-beta-fixture.mjs';
 
 const expectedVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const require = createRequire(import.meta.url);
+const crossWriterPart = {
+  fullName: 'synthetic/followup-cross-writer',
+  url: 'https://github.com/synthetic/followup-cross-writer', stance: 'watch',
+};
+
+async function smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk) {
+  const { runMcpSession } = require('../mcp-client');
+  const catalogFile = join(dir, 'workbench-memory-accounts', '101', 'parts-catalog.json');
+  const readPart = (fullName = crossWriterPart.fullName) =>
+    JSON.parse(readFileSync(catalogFile, 'utf8')).items.find(entry => entry.fullName === fullName);
+  const mcpCall = command => runMcpSession({
+    command: process.env.WORKBENCH_BETA_SMOKE_NODE,
+    args: [fileURLToPath(new URL('../workbench-mcp.mjs', import.meta.url))],
+    env: { WORKBENCH_USER_DATA: dir },
+  }, async session => {
+    const result = await session.sendRequest('tools/call', {
+      name: 'workbench_save_part_catalog_item', arguments: { ...crossWriterPart, ...command },
+    });
+    return JSON.parse(result.content[0].text);
+  });
+  const card = name =>
+    `[...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(row => row.querySelector('.wb-repo-title')?.textContent.trim() === ${JSON.stringify(name)})`;
+  const button = (name, label) => `(() => {
+    const row = ${card(name)};
+    const button = [...(row?.querySelectorAll('button') || [])].find(el => el.textContent.trim() === ${JSON.stringify(label)});
+    if (!button || button.disabled) return false;
+    button.click(); return true;
+  })()`;
+  const field = (name, selector) => `(${card(name)})?.querySelector(${JSON.stringify(selector)})`;
+  const noteInput = 'input[placeholder="记录适用场景、坑点或接入注意事项..."]';
+  const tagsInput = 'input[placeholder="如：markdown, editor, 暗色主题"]';
+  const edit = async (name, selector, value) => waitFor(`(() => {
+    const node = ${field(name, selector)};
+    if (!node) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(node, ${JSON.stringify(value)});
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`, 'type into the real catalog editor');
+  const openCatalog = async () => {
+    await waitFor(activate('配件'), 'open parts view for catalog crossover');
+    await waitFor(`(() => {
+      const tab = document.querySelector('[data-testid="parts-tab-catalog"]');
+      if (!tab) return false;
+      tab.click(); return true;
+    })()`, 'open the real catalog tab');
+  };
+
+  // Reproduce the actual UI mutation, not a direct fabricated IPC payload.
+  await mcpCall({ note: 'synthetic original note' });
+  await openCatalog();
+  await waitFor(button(crossWriterPart.fullName, '编辑'), 'open a desktop draft before MCP appends');
+  const appended = await mcpCall({ note: 'MCP concurrent note' });
+  assert.equal(appended.noteStatus, 'appended');
+  await edit(crossWriterPart.fullName, tagsInput, 'desktop-tag');
+  await waitFor(button(crossWriterPart.fullName, '保存配件'), 'click save after changing only tags');
+  await waitForDisk(() => readPart()?.tags.includes('desktop-tag'), 'desktop tag saved through the real form');
+  assert.equal(readPart().note, 'synthetic original note\nMCP concurrent note',
+    'saving only tags in the open desktop form must not overwrite a later MCP append');
+  await waitFor(`!(${field(crossWriterPart.fullName, noteInput)})`, 'tag-only save closed its editor');
+  const third = await mcpCall({ note: 'MCP follow-up note' });
+  assert.equal(third.item.note, 'synthetic original note\nMCP concurrent note\nMCP follow-up note');
+  assert.equal(readPart().note, third.item.note);
+  assert.deepEqual(readPart().tags, ['desktop-tag']);
+
+  const replacement = {
+    fullName: 'synthetic/followup-desktop-replace',
+    url: 'https://github.com/synthetic/followup-desktop-replace',
+  };
+  await mcpCall({ ...replacement, note: 'synthetic seed' });
+  await waitFor(activate('仓库'), 'leave the catalog to reload the new fixture row');
+  await openCatalog();
+  await waitFor(button(replacement.fullName, '编辑'), 'open the explicit note edit before a concurrent append');
+  await edit(replacement.fullName, noteInput, 'desktop stale note draft');
+  await edit(replacement.fullName, tagsInput, 'stale-tag');
+  await mcpCall({ ...replacement, note: 'MCP while draft open' });
+  const beforeConflict = readFileSync(catalogFile);
+  const backupBefore = readFileSync(catalogFile + '.bak');
+  await waitFor(button(replacement.fullName, '保存配件'), 'attempt to replace an explicitly edited stale note');
+  await waitFor(`document.querySelector('[data-testid="page-feedback"]')?.textContent.includes('配件备注已被其他操作更新')`,
+    'the actual UI reports a note conflict');
+  assert.deepEqual(readFileSync(catalogFile), beforeConflict, 'a conflict writes neither stale note nor sibling changes');
+  assert.deepEqual(readFileSync(catalogFile + '.bak'), backupBefore);
+  await waitFor(`(${field(replacement.fullName, noteInput)})?.value === 'desktop stale note draft'`,
+    'the unsaved draft is not cleared on conflict');
+  await waitFor(`(${card(replacement.fullName)})?.querySelector('.wb-repo-memo')?.textContent.includes('MCP while draft open')`,
+    'the unchanged form now shows the latest stored note separately');
+  await waitFor(button(replacement.fullName, '取消编辑'), 'cancel and reopen against the latest note');
+  await waitFor(button(replacement.fullName, '编辑'), 'open on the current note');
+  await edit(replacement.fullName, noteInput, 'desktop explicit full replacement');
+  await waitFor(button(replacement.fullName, '保存配件'), 'save current explicit replacement');
+  await waitForDisk(() => readPart(replacement.fullName)?.note === 'desktop explicit full replacement',
+    'non-conflicting full replacement via desktop form');
+  await waitFor(`!(${field(replacement.fullName, noteInput)})`, 'replacement closed its editor');
+  await waitFor(button(replacement.fullName, '编辑'), 'open the editor for a deliberate clear');
+  await edit(replacement.fullName, noteInput, '');
+  await waitFor(button(replacement.fullName, '保存配件'), 'explicitly clear the current note');
+  await waitForDisk(() => readPart(replacement.fullName)?.note === '', 'explicit clear via desktop form');
+  const afterClear = await mcpCall({ ...replacement, note: 'MCP after explicit clear' });
+  assert.equal(afterClear.item.note, 'MCP after explicit clear');
+}
 
 const condition = (state, text) => `(() => {
   const pane = document.querySelector('[data-testid="beta-first-sync"]');
@@ -1244,6 +1347,9 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   writeFileSync(stateFile(dir), 'slow-owned');
   await waitFor(activate('预览旧备注'), 'start delayed old-account preview');
   await sleep(220);
+  await smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk);
+  console.log('BETA_FOLLOWUP_A_CROSS_WRITER_PASSED');
+
   writeFileSync(stateFile(dir), 'switched');
   await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
   await waitForDisk(() => {
@@ -1310,5 +1416,13 @@ export async function runAccessRestartSmoke(mainWindow, dir, account) {
   assert.equal(readSettings().mcpAuthorizationByAccount[account], false);
   assert.equal(readDiagnostics().mcpLocalActionsEnabled, false);
   if (account === '202') assert.equal(readSettings().mcpAuthorizationByAccount['101'], true, 'B revoke does not erase A');
+  const catalog = await webContents.executeJavaScript('window.workbenchAPI.getPartsCatalog()');
+  const crossWriter = catalog.find(row => row.fullName === crossWriterPart.fullName);
+  if (account === '101') {
+    assert.equal(crossWriter?.note, 'synthetic original note\nMCP concurrent note\nMCP follow-up note');
+    assert.deepEqual(crossWriter.tags, ['desktop-tag']);
+    assert.equal(catalog.find(row => row.fullName === 'synthetic/followup-desktop-replace')?.note,
+      'MCP after explicit clear');
+  } else assert.equal(crossWriter, undefined, 'the other account cannot see the cross-writer test record');
   console.log('BETA_ACCESS_RESTART_PASSED:' + account);
 }

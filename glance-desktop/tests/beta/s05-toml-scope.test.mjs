@@ -174,3 +174,32 @@ test('S05 TOML decodes UTF-8 and CRLF; an invalid byte sequence is incomplete ra
   assert.equal((await invalid.scan()).dependencyTotal, null);
   assert.match(await invalid.partsSummary(), /依赖范围未知/);
 });
+
+test('S05 real upgraded scans keep existing work-order IDs for legacy declaration order', async t => {
+  for (const [file, manifest, originalOrder] of [
+    ['Cargo.toml', '[build-dependencies]\ncc = "1"\n[dependencies]\nserde = "1"\n', ['cc', 'serde']],
+    ['pyproject.toml', [
+      '[project.urls]', 'Home = "https://example.invalid"',
+      '[tool.formatter]', 'description = """', '[project]', '"""',
+      '[tool.poetry.dependencies]', 'packaging = "1"',
+      '[project]', 'name = "mixed"', 'dependencies = ["requests"]',
+    ].join('\n'), ['packaging', 'requests']],
+    ['pyproject.toml', [
+      '[tool.formatter]', 'label = "metadata before both actual groups"',
+      '[project]', 'name = "mixed"', 'dependencies = ["requests"]',
+      '[tool.poetry.dependencies]', 'packaging = "1"',
+    ].join('\n'), ['requests', 'packaging']],
+  ]) {
+    const repo = fixture(t, { [file]: manifest });
+    // One existing rule work order from the original scanner's observed
+    // projection. The second planning run uses the real upgraded scanner.
+    const before = (await repo.patrol({ scanRepository: async () => ({
+      manifests: [file], dependencies: originalOrder, dependencyTotal: originalOrder.length, truncated: false,
+    }) })).jobs.filter(job => job.category === 'deps');
+    assert.equal(before.length, 1);
+    const after = (await repo.patrol()).jobs.filter(job => job.category === 'deps');
+    assert.deepEqual(after.map(job => job.id), [before[0].id], 'unchanged manifest must not create a second rule work order on upgrade');
+    assert.equal(after[0].rationale, before[0].rationale, 'do not rewrite the existing source ordering');
+    assert.deepEqual((await repo.scan()).dependencies, originalOrder);
+  }
+});

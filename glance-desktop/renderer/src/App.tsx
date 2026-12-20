@@ -142,6 +142,9 @@ export const App: React.FC = () => {
   const accessStateKey = useRef('');
   const [aiActivity, setAiActivity] = useState<AiActivityPayload>({ activeRun: null, activeRuns: [], latestTrace: null });
   const [patrolAiResult, setPatrolAiResult] = useState<GeneratePatrolJobsResult | null>(null);
+  const [patrolDependencyScope, setPatrolDependencyScope] = useState<{
+    batchId: string | undefined; checkedAt: string; unknownCount: number;
+  } | null>(null);
   const [patrolPolicies] = useState(() => createPatrolPolicyQueue((repoKey, patch) => window.workbenchAPI.savePatrolPolicy(repoKey, patch)));
   const newestTrace = useRef<string | null>(null);
   const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
@@ -270,6 +273,7 @@ export const App: React.FC = () => {
     openSection('repos'); setAppearanceOpen(false);
     setAiActivity({ activeRun: null, activeRuns: [], latestTrace: null });
     setPatrolAiResult(null);
+    setPatrolDependencyScope(null);
     patrolPolicies.stop();
     applyModelConfig(null);
     setPartsPaneState({ targetRepoKey: '', query: '', result: null });
@@ -327,7 +331,12 @@ export const App: React.FC = () => {
       if (!accountStopped.current && params.useAi && (result.aiSummary || result.aiRawReply)) {
         setPatrolAiResult(previous => (previous?.generatedAt || '') > (result.generatedAt || '') ? previous : result);
       }
-      if (result.snapshot) commitDashboard(requestId, result.snapshot);
+      if (result.snapshot && commitDashboard(requestId, result.snapshot)) {
+        const unknownCount = result.deltaSummary.unknownDependencyRepoCount ?? 0;
+        setPatrolDependencyScope(unknownCount === 0 ? null : {
+          batchId: result.report.batchId, checkedAt: result.report.checkedAt, unknownCount,
+        });
+      }
       return result;
     } finally {
       setDashboard(prev => prev.pending === requestId ? { ...prev, pending: null } : prev);
@@ -626,6 +635,10 @@ export const App: React.FC = () => {
       );
     }
     if (leftSection === 'patrol') {
+      const displayedReport = snapshot?.patrol;
+      const unknownDependencyRepoCount = patrolDependencyScope && displayedReport &&
+        patrolDependencyScope.batchId === displayedReport.batchId && patrolDependencyScope.checkedAt === displayedReport.checkedAt
+        ? patrolDependencyScope.unknownCount : 0;
       return (
         <PatrolPane
           aiActivity={aiActivity}
@@ -643,6 +656,7 @@ export const App: React.FC = () => {
           dashboardSource={{ batch: snapshot, report: snapshot?.patrol ?? null, error: snapshot?.patrolError ?? null, pending: pending !== null }}
           onGenerate={generateFromDashboard}
           latestAiResult={patrolAiResult}
+          sharedUnknownDependencyRepoCount={unknownDependencyRepoCount}
           policyQueue={patrolPolicies}
           backgroundError={wbState.backgroundError}
           onNotify={notifyPage}

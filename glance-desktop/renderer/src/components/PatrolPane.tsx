@@ -55,6 +55,7 @@ interface PatrolPaneProps {
   dashboardSource?: { batch: DashboardDataResponse | null; report: PatrolReport | null; error: string | null; pending: boolean };
   onGenerate?: WorkbenchAPI['generatePatrolJobs'];
   latestAiResult?: GeneratePatrolJobsResult | null;
+  sharedUnknownDependencyRepoCount?: number;
   policyQueue?: ReturnType<typeof createPatrolPolicyQueue>;
   onNotify: PageNotifier;
 }
@@ -79,6 +80,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   dashboardSource,
   onGenerate,
   latestAiResult,
+  sharedUnknownDependencyRepoCount,
   policyQueue,
   onNotify,
 }) => {
@@ -89,8 +91,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [workspace, setWorkspace] = useState<PatrolWorkspace | null>(null);
   const [deltaResult, setDeltaResult] = useState<{ summary: PatrolDeltaSummary; report: PatrolReport } | null>(null);
   const deltaSummary = deltaResult?.summary;
-  const unknownDependencyRepoCount = report && deltaResult?.report.checkedAt === report.checkedAt &&
+  const localUnknownDependencyRepoCount = report && deltaResult?.report.checkedAt === report.checkedAt &&
     deltaResult.report.batchId === report.batchId ? deltaSummary?.unknownDependencyRepoCount ?? 0 : 0;
+  const unknownDependencyRepoCount = sharedUnknownDependencyRepoCount ?? localUnknownDependencyRepoCount;
   const [loading, setLoading] = useState(!dashboardSource);
   const [aiLoading, setAiLoading] = useState(false);
   const [operationError, setOperationError] = useState<{

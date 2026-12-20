@@ -58,10 +58,53 @@ const poetrySpec = value => (typeof value === 'string' && value.trim() !== '') |
 const cargoFields = ['dependencies', 'dev-dependencies', 'build-dependencies'];
 const hasCargoDependencyTable = value => isTomlTable(value) && cargoFields.some(key => Object.hasOwn(value, key));
 
+const TOML_PARSE_OPTIONS = { maxDepth: 128, integersAsBigInt: true };
+
+// Only recover source order for the two previously supported explicit
+// Python tables. The parsed dependency data is never inferred from a line.
+// Ignore lines within multiline values; let the TOML parser interpret keys.
+function legacyPythonPoetryComesFirst(text) {
+  let poetryFirst = false;
+  let quote = '';
+  let depth = 0;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!quote && depth === 0 && line.startsWith('[')) {
+      // The whole document already parsed. At a statement boundary a
+      // standalone table header is itself a valid TOML document.
+      const section = parseToml(line, TOML_PARSE_OPTIONS);
+      if (isTomlTable(section.project) && Object.keys(section.project).length === 0) return poetryFirst;
+      const directPoetry = section.tool?.poetry?.dependencies;
+      if (isTomlTable(directPoetry) && Object.keys(directPoetry).length === 0) poetryFirst = true;
+    }
+    for (let index = 0; index < raw.length; index++) {
+      const char = raw[index];
+      if (quote) {
+        if (quote[0] === '"' && char === '\\') { index++; continue; }
+        if (raw.startsWith(quote, index)) {
+          index += quote.length - 1;
+          if (quote.length === 3) {
+            for (let extra = 0; extra < 2 && raw[index + 1] === quote[0]; extra++) index++;
+          }
+          quote = '';
+        }
+      } else if (char === '#') break;
+      else if (char === '"' || char === "'") {
+        const triple = char.repeat(3);
+        quote = raw.startsWith(triple, index) ? triple : char;
+        index += quote.length - 1;
+      } else if (char === '[' || char === '{') depth++;
+      else if (char === ']' || char === '}') depth--;
+    }
+  }
+  return false;
+}
+
+
 function readTomlManifest(text, deps, filename, extract) {
   let doc;
   try {
-    doc = parseToml(text, { maxDepth: 128, integersAsBigInt: true });
+    doc = parseToml(text, TOML_PARSE_OPTIONS);
   } catch {
     return { name: null, scripts: [], error: `${filename} 无法完整解析，依赖范围未知` };
   }
@@ -74,6 +117,8 @@ function readTomlManifest(text, deps, filename, extract) {
 function parsePyproject(text, deps) {
   return readTomlManifest(text, deps, 'pyproject.toml', ({ project, tool }, result) => {
     const errors = [];
+    const projectDeps = [];
+    const poetryDeps = [];
     const poetry = tool?.poetry;
     if (project !== undefined && !isTomlTable(project)) errors.push('项目声明不是表');
     if (poetry !== undefined && !isTomlTable(poetry)) errors.push('Poetry 项目声明不是表');
@@ -94,7 +139,7 @@ function parsePyproject(text, deps) {
         for (const requirement of requirements) {
           const safe = typeof requirement === 'string' ? requirement.trim() : '';
           if (/^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?=[\s\[<>=!~@;]|$)/.test(safe)) {
-            result.push(safe.slice(0, 120));
+            projectDeps.push(safe.slice(0, 120));
           } else invalidRequirement = true;
         }
         if (invalidRequirement) errors.push('部分项目依赖无法识别');
@@ -108,12 +153,15 @@ function parsePyproject(text, deps) {
         let invalidPoetry = false;
         for (const [name, spec] of Object.entries(poetryDependencies)) {
           if (name.toLowerCase() === 'python') continue;
-          if (/^[A-Za-z0-9_.-]+$/.test(name) && poetrySpec(spec)) result.push(name);
+          if (/^[A-Za-z0-9_.-]+$/.test(name) && poetrySpec(spec)) poetryDeps.push(name);
           else invalidPoetry = true;
         }
         if (invalidPoetry) errors.push('部分 Poetry 依赖无法识别');
       }
     }
+    if (poetryDeps.length && projectDeps.length && legacyPythonPoetryComesFirst(text)) {
+      result.push(...poetryDeps, ...projectDeps);
+    } else result.push(...projectDeps, ...poetryDeps);
     return { name: manifestName(project?.name) ?? manifestName(poetry?.name), errors };
   });
 }
@@ -124,9 +172,10 @@ function parseCargoToml(text, deps) {
     let invalidSpec = false;
     let inherited = false;
     if (doc.package !== undefined && !isTomlTable(doc.package)) errors.push('package 声明不是表');
-    for (const field of cargoFields) {
-      const table = doc[field];
-      if (table === undefined) continue;
+    // Existing rule-work-order fingerprints are based on the observed
+    // dependency sequence. Keep the order of the original Cargo tables.
+    for (const [field, table] of Object.entries(doc)) {
+      if (!cargoFields.includes(field)) continue;
       if (!isTomlTable(table)) { errors.push(`${field} 不是依赖表`); continue; }
       for (const [name, spec] of Object.entries(table)) {
         if (isTomlTable(spec) && spec.workspace === true) { inherited = true; continue; }

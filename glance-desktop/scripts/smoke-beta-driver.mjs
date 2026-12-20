@@ -1694,6 +1694,21 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
       'S05 the work-order feedback does not claim a true empty dependency list');
     assert.deepEqual(readJsonFile(jobsFile).jobs.filter(job => job.category === 'deps' && job.repoKey === s05RepoKey)
       .map(job => job.id), [confirmed.id], 'unknown adds no invented job and does not delete the existing confirmed one');
+    const scanStamp = "document.querySelector('[data-testid=patrol-snapshot-time]')?.dataset.checkedAt";
+    const unknownStamp = await webContents.executeJavaScript(scanStamp);
+    assert.ok(unknownStamp);
+    await waitFor(activate('仓库'), 'S05 switch away from the completed dynamic-scope scan');
+    await waitFor(activate('巡检'), 'S05 reopen patrol without another scan');
+    await waitFor(`(${scanStamp}) === ${JSON.stringify(unknownStamp)} &&
+      document.querySelector('[data-testid=patrol-dependency-scope-unknown]')?.textContent.includes('1 仓依赖范围未知')`,
+      'S05 same account and same displayed batch retain the unknown-scope warning after remount');
+
+    writeFileSync(pythonManifest, '[project]\nname = "known-empty"\ndependencies = []\n');
+    await waitFor(activate('立即扫描（规则）'), 'S05 finish with a different factually empty scope');
+    await waitFor(`(${scanStamp}) && (${scanStamp}) !== ${JSON.stringify(unknownStamp)} &&
+      document.querySelector('[data-testid=patrol-dependency-scope-unknown]') == null`,
+      'S05 another completed batch cannot inherit the previous unknown scope');
+
   } finally { writeFileSync(stateFile(dir), 'populated'); }
   console.log('BETA_S05_TOML_PATROL_PASSED');
 

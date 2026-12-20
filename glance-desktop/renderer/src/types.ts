@@ -293,6 +293,7 @@ export interface PartCatalogInput {
   tags?: string[];
   note?: string;
   expectedNote?: string;
+  expectedFields?: Partial<Pick<PartCatalogEntry, 'stance' | 'note' | 'tags'>>;
   adoptedInRepos?: string[];
 }
 

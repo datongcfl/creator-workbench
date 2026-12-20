@@ -644,11 +644,50 @@ function resolvePartNote(input, existing, appendNote) {
   return { note, noteStatus: 'appended' };
 }
 
+const CATALOG_EDITOR_FIELDS = ['stance', 'tags', 'note'];
+const CATALOG_EDITOR_LABELS = { stance: '定位', tags: '标签', note: '备注' };
+
+function checkPartEditSnapshot(input, existing, appendNote) {
+  const fromEditor = Object.hasOwn(input, 'expectedFields');
+  const legacyNote = Object.hasOwn(input, 'expectedNote');
+  if (!fromEditor && !legacyNote) return;
+  const expected = fromEditor ? input.expectedFields : { note: input.expectedNote };
+  if (appendNote || (fromEditor && legacyNote) || !isRecord(expected)) {
+    throw new Error('配件编辑起点无效，请重新打开编辑');
+  }
+  const fields = CATALOG_EDITOR_FIELDS.filter(field => Object.hasOwn(expected, field));
+  const matchingEdits = hasOnlyKeys(expected, CATALOG_EDITOR_FIELDS) && fields.length > 0 &&
+    fields.every(field => Object.hasOwn(input, field)) &&
+    (!fromEditor || hasOnlyKeys(input, ['fullName', 'expectedFields', ...fields]));
+  if (!matchingEdits ||
+      (Object.hasOwn(expected, 'stance') && !PART_STANCES.includes(expected.stance)) ||
+      (Object.hasOwn(expected, 'tags') && !isStringArray(expected.tags, 8, 32, 1)) ||
+      (Object.hasOwn(expected, 'note') && !isText(expected.note, MAX_PART_NOTE_LENGTH))) {
+    throw new Error('配件编辑字段与起点不一致，请重新打开编辑');
+  }
+  const changed = fields.filter(field => {
+    if (!existing) return true;
+    const snapshot = expected[field];
+    const current = existing[field];
+    return field === 'tags'
+      ? snapshot.length !== current.length || snapshot.some((value, index) => value !== current[index])
+      : snapshot !== current;
+  });
+  if (!changed.length) return;
+  const labels = changed.map(field => CATALOG_EDITOR_LABELS[field]).join('、');
+  throw Object.assign(new Error(`配件${labels}已被其他操作更新，本次未保存，草稿仍保留。请核对最新记录后重新打开编辑。`), {
+    code: changed.length === 1 && changed[0] === 'note' ? 'PART_NOTE_CONFLICT' : 'PART_CATALOG_CONFLICT',
+  });
+}
+
 function updatePartCatalogItem(userDataDir, accountId, input,
   { now = () => new Date(), appendNote = false, reportNoop = false } = {}) {
   if (!isRecord(input)) throw new Error('配件库条目无效');
   const envelope = readMemoryFile(userDataDir, accountId, 'parts');
   if (Object.hasOwn(input, 'deleteFullName')) {
+    if (Object.hasOwn(input, 'expectedFields') || Object.hasOwn(input, 'expectedNote')) {
+      throw new Error('删除配件不能同时提交编辑草稿');
+    }
     const fullName = typeof input.deleteFullName === 'string' ? input.deleteFullName.trim() : '';
     if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
     const lower = fullName.toLowerCase();
@@ -663,18 +702,9 @@ function updatePartCatalogItem(userDataDir, accountId, input,
   if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
   const existingIndex = envelope.items.findIndex((item) => item.fullName.toLowerCase() === fullName.toLowerCase());
   const existing = existingIndex >= 0 ? envelope.items[existingIndex] : null;
-  if (Object.hasOwn(input, 'expectedNote')) {
-    if (appendNote || !Object.hasOwn(input, 'note') || !isText(input.expectedNote, MAX_PART_NOTE_LENGTH)) {
-      throw new Error('配件备注编辑起点无效，请重新打开编辑');
-    }
-    // Match the note as it was when the desktop editor opened, inside the
-    // same transaction that owns the write. Concurrent append stays intact.
-    if (!existing || existing.note !== input.expectedNote) {
-      throw Object.assign(new Error('配件备注已被其他操作更新，本次未保存。请核对最新备注后重新打开编辑。'), {
-        code: 'PART_NOTE_CONFLICT',
-      });
-    }
-  }
+  // Re-read and compare the edited fields while the account writer is held.
+  // Unchanged fields are not in this patch and keep their current disk values.
+  checkPartEditSnapshot(input, existing, appendNote);
   const nowValue = typeof now === 'function' ? now() : now;
   const nowDate = nowValue instanceof Date ? nowValue : new Date(nowValue);
   if (!Number.isFinite(nowDate.getTime())) throw new Error('配件库时间戳无效');

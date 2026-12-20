@@ -1066,3 +1066,96 @@ test('M3.6 gated local actions stay read-only by default and allow only append c
     assert.equal(exit.code, 0);
   }
 });
+
+test('S01 compares every intentionally edited field inside the write transaction and rejects the whole stale patch', async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  const client = await startCatalogMcp(t, dir);
+  const name = 's01-atomic-conflict';
+  const fullName = 'synthetic/' + name;
+  const seed = { stance: 'watch', tags: ['original'], note: 'initial' };
+  memory.savePartCatalogItem(dir, 101, catalogFixture(name, seed.note, { ...seed, description: 'unchanged metadata' }));
+  const external = await saveCatalogTool(client, name, undefined, { stance: 'avoid', tags: ['external'] });
+  assert.equal(external.error, undefined);
+  assert.equal(external.data.saved, true);
+  assert.deepEqual(readPart(dir, name), external.data.item);
+  const bytes = fs.readFileSync(catalogPath(dir));
+  const backup = fs.readFileSync(catalogPath(dir) + '.bak');
+  const editor = { fullName, stance: 'preferred', tags: ['older draft'], note: 'sibling change', expectedFields: { ...seed } };
+  assert.throws(() => memory.savePartCatalogItem(dir, 101, editor),
+    err => err.code === 'PART_CATALOG_CONFLICT' && /定位、标签/.test(err.message));
+  assert.deepEqual(fs.readFileSync(catalogPath(dir)), bytes);
+  assert.deepEqual(fs.readFileSync(catalogPath(dir) + '.bak'), backup);
+  assert.deepEqual(readPart(dir, name), external.data.item);
+
+  // A patch with just the note is independent of the current stance and tags.
+  memory.savePartCatalogItem(dir, 101, { fullName, expectedFields: { note: seed.note }, note: 'note only' });
+  const final = readPart(dir, name);
+  assert.equal(final.note, 'note only');
+  assert.equal(final.stance, 'avoid');
+  assert.deepEqual(final.tags, ['external']);
+  assert.equal(final.description, 'unchanged metadata');
+  assert.equal(final.createdAt, external.data.item.createdAt);
+  for (const invalid of [
+    { expectedFields: {}, stance: 'preferred' },
+    { expectedFields: { tags: ['external'] }, stance: 'preferred' },
+    { expectedFields: { stance: 'avoid' }, stance: 'preferred', description: 'should not be part of edit' },
+    { expectedFields: { stance: 'avoid', private: true }, stance: 'preferred' },
+    { expectedFields: { stance: 'avoid' }, deleteFullName: fullName },
+  ]) assert.throws(() => memory.savePartCatalogItem(dir, 101, { fullName, ...invalid }), /编辑|配件字段/);
+  assert.deepEqual(readPart(dir, name), final);
+});
+
+for (const [field, start, newer, attempted, message] of [
+  ['stance', 'watch', 'avoid', 'preferred', /定位/],
+  ['tags', ['original'], ['newer'], ['draft'], /标签/],
+  ['note', 'initial', 'later', 'older editor', /备注/],
+]) {
+  test(`S01 an independent stale ${field} rejects even when no other field conflicts`, async t => {
+    const dir = scratch(t);
+    authorizeFixtureCatalog(dir);
+    const client = await startCatalogMcp(t, dir);
+    const name = 's01-one-' + field;
+    const seed = { stance: 'watch', tags: ['original'], note: 'initial', [field]: start };
+    memory.savePartCatalogItem(dir, 101, catalogFixture(name, seed.note, seed));
+    const extra = field === 'note' ? { appendNote: false } : { [field]: newer };
+    const later = await saveCatalogTool(client, name, field === 'note' ? newer : undefined, extra);
+    assert.equal(later.data.saved, true);
+    assert.deepEqual(later.data.item[field], newer);
+    assert.throws(() => memory.savePartCatalogItem(dir, 101, {
+      fullName: 'synthetic/' + name, [field]: attempted, expectedFields: { [field]: start },
+    }), err => err.code === (field === 'note' ? 'PART_NOTE_CONFLICT' : 'PART_CATALOG_CONFLICT') && message.test(err.message));
+    assert.deepEqual(readPart(dir, name), later.data.item);
+  });
+}
+
+test('Follow-up A R01 100 same-record rounds: two real stdio writers, both receipts and a fresh process agree', { timeout: 60000 }, async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  const name = 'r01-one-hundred';
+  const left = await startCatalogMcp(t, dir);
+  const right = await startCatalogMcp(t, dir);
+  const noteLines = i => [`seed-${i}`, `left-${i}`, `right-${i}`];
+  for (let i = 0; i < 100; i++) {
+    const [seed, l, r] = noteLines(i);
+    const reset = await saveCatalogTool(left, name, seed, { appendNote: false });
+    assert.equal(reset.error, undefined);
+    assert.equal(reset.data.item.note, seed);
+    const results = await Promise.all([saveCatalogTool(left, name, l), saveCatalogTool(right, name, r)]);
+    for (const response of results) {
+      assert.equal(response.error, undefined);
+      assert.equal(response.data.saved, true);
+      assert.equal(response.data.noteStatus, 'appended');
+    }
+    const note = readPart(dir, name).note;
+    assert.deepEqual(new Set(note.split('\n')), new Set([seed, l, r]), `lost append in round ${i}`);
+    assert.ok(results.some(result => result.data.item.note === note), 'the actual final writer must return the exact final state');
+  }
+  assert.equal((await left.close()).code, 0);
+  assert.equal((await right.close()).code, 0);
+  const restarted = await startCatalogMcp(t, dir);
+  const reported = await callTool(restarted, 'workbench_list_parts_catalog', {});
+  const final = reported.data.items.find(item => item.fullName === 'synthetic/' + name);
+  assert.equal(final.note, readPart(dir, name).note);
+  assert.deepEqual(new Set(final.note.split('\n')), new Set(noteLines(99)));
+});

@@ -13,10 +13,10 @@ const crossWriterPart = {
   url: 'https://github.com/synthetic/followup-cross-writer', stance: 'watch',
 };
 
-async function smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk) {
+function catalogFixtureActions(dir, waitFor, defaultPart = crossWriterPart) {
   const { runMcpSession } = require('../mcp-client');
   const catalogFile = join(dir, 'workbench-memory-accounts', '101', 'parts-catalog.json');
-  const readPart = (fullName = crossWriterPart.fullName) =>
+  const readPart = (fullName = defaultPart.fullName) =>
     JSON.parse(readFileSync(catalogFile, 'utf8')).items.find(entry => entry.fullName === fullName);
   const mcpCall = command => runMcpSession({
     command: process.env.WORKBENCH_BETA_SMOKE_NODE,
@@ -24,7 +24,7 @@ async function smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk) {
     env: { WORKBENCH_USER_DATA: dir },
   }, async session => {
     const result = await session.sendRequest('tools/call', {
-      name: 'workbench_save_part_catalog_item', arguments: { ...crossWriterPart, ...command },
+      name: 'workbench_save_part_catalog_item', arguments: { ...defaultPart, ...command },
     });
     return JSON.parse(result.content[0].text);
   });
@@ -55,6 +55,12 @@ async function smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk) {
     })()`, 'open the real catalog tab');
   };
 
+  return { catalogFile, readPart, mcpCall, card, button, field, noteInput, tagsInput, edit, openCatalog };
+}
+
+async function smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk) {
+  const { catalogFile, readPart, mcpCall, card, button, field, noteInput, tagsInput, edit, openCatalog } =
+    catalogFixtureActions(dir, waitFor);
   // Reproduce the actual UI mutation, not a direct fabricated IPC payload.
   await mcpCall({ note: 'synthetic original note' });
   await openCatalog();
@@ -107,6 +113,129 @@ async function smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk) {
   await waitForDisk(() => readPart(replacement.fullName)?.note === '', 'explicit clear via desktop form');
   const afterClear = await mcpCall({ ...replacement, note: 'MCP after explicit clear' });
   assert.equal(afterClear.item.note, 'MCP after explicit clear');
+}
+
+const s01Part = {
+  fullName: 'synthetic/s01-field-merge',
+  url: 'https://github.com/synthetic/s01-field-merge',
+  stance: 'watch',
+};
+const s01Reverse = {
+  ...s01Part, fullName: 'synthetic/s01-reversed',
+  url: 'https://github.com/synthetic/s01-reversed',
+};
+const s01Conflict = {
+  ...s01Part, fullName: 'synthetic/s01-field-conflict',
+  url: 'https://github.com/synthetic/s01-field-conflict',
+};
+const s01Metadata = {
+  description: 'S01 fixture preserved description', language: 'TypeScript', licenseName: 'MIT', safeLicense: true,
+};
+const sameS01Metadata = (actual, seed) => {
+  for (const key of ['fullName', 'url', 'description', 'language', 'licenseName', 'safeLicense', 'adoptedInRepos', 'createdAt'])
+    assert.deepEqual(actual[key], seed[key], 'S01 untouched ' + key);
+};
+
+async function smokeCatalogFieldMerges(webContents, dir, waitFor, waitForDisk) {
+  const { catalogFile, readPart, mcpCall, card, button, field, noteInput, tagsInput, edit, openCatalog } =
+    catalogFixtureActions(dir, waitFor, s01Part);
+  const capture = async (part, filename) => {
+    const target = process.env.WORKBENCH_BETA_SMOKE_CAPTURE_DIR;
+    if (!target) return;
+    await webContents.executeJavaScript(`(${card(part.fullName)})?.scrollIntoView({block:'center'})`);
+    writeFileSync(join(target, filename), (await webContents.capturePage()).toPNG());
+  };
+  const save = part => waitFor(button(part.fullName, '保存配件'), 'S01 click actual desktop save for ' + part.fullName);
+  const openEdit = part => waitFor(button(part.fullName, '编辑'), 'S01 open actual form for ' + part.fullName);
+  const checkClosed = part => waitFor(`!(${field(part.fullName, noteInput)})`, 'S01 the successful editor closes');
+  const setStance = (part, value) => waitFor(`(() => {
+    const input = ${field(part.fullName, 'select[aria-label="配件库定位"]')};
+    if (!input) return false;
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`, 'S01 select a new stance in the desktop form');
+  const seed = async (part) => {
+    const initial = await mcpCall({ ...part, ...s01Metadata, note: 'S01 original single-line note',
+      tags: ['original-tag'] });
+    assert.equal(initial.saved, true);
+    // Seed ordinary synthetic adoption metadata through the real desktop IPC;
+    // all later editor actions go through the rendered form.
+    const rows = await webContents.executeJavaScript(`window.workbenchAPI.savePartCatalogItem(${JSON.stringify({
+      fullName: part.fullName, adoptedInRepos: ['repo:1010'],
+    })})`);
+    const seeded = rows.find(row => row.fullName === part.fullName);
+    assert.deepEqual(seeded.adoptedInRepos, ['repo:1010']);
+    return seeded;
+  };
+  const original = await seed(s01Part);
+  const reverseOriginal = await seed(s01Reverse);
+  const conflictOriginal = await seed(s01Conflict);
+  await waitFor(activate('仓库'), 'S01 reload newly seeded isolated rows');
+  await openCatalog();
+
+  await openEdit(s01Part);
+  const cross = await mcpCall({ ...s01Part, stance: 'avoid', tags: ['changed-by-mcp'] });
+  assert.equal(cross.saved, true);
+  assert.equal(cross.item.stance, 'avoid');
+  assert.deepEqual(cross.item.tags, ['changed-by-mcp']);
+  assert.deepEqual(readPart(), cross.item, 'S01 first successful MCP receipt matches the disk');
+  await edit(s01Part.fullName, noteInput, 'note only');
+  await save(s01Part);
+  await waitForDisk(() => readPart()?.note === 'note only', 'S01 desktop note committed');
+  const merged = readPart();
+  assert.equal(merged.stance, 'avoid', 'S01 note-only desktop save must not roll back the authorized MCP stance');
+  assert.deepEqual(merged.tags, ['changed-by-mcp'], 'S01 note-only desktop save must not roll back MCP tags');
+  sameS01Metadata(merged, original);
+  await checkClosed(s01Part);
+  await waitFor(`document.querySelector('[data-testid="page-feedback"]')?.textContent.includes('已更新 synthetic/s01-field-merge')`,
+    'S01 the desktop save acknowledges the merged update');
+  await waitFor(`(${card(s01Part.fullName)})?.textContent.includes('changed-by-mcp') &&
+    (${card(s01Part.fullName)})?.textContent.includes('已标淘汰 · 避坑') && (${card(s01Part.fullName)})?.textContent.includes('note only')`,
+  'S01 merged display agrees with the disk');
+  await capture(s01Part, 's01-fields-merged.png');
+
+  await openEdit(s01Reverse);
+  await edit(s01Reverse.fullName, noteInput, 'desktop first note');
+  await save(s01Reverse);
+  await waitForDisk(() => readPart(s01Reverse.fullName)?.note === 'desktop first note', 'S01 reversed: desktop saves first');
+  await checkClosed(s01Reverse);
+  const reversed = await mcpCall({ ...s01Reverse, stance: 'avoid', tags: ['mcp-after-desktop'] });
+  assert.equal(reversed.saved, true);
+  assert.equal(reversed.item.note, 'desktop first note');
+  assert.equal(reversed.item.stance, 'avoid');
+  assert.deepEqual(reversed.item.tags, ['mcp-after-desktop']);
+  assert.deepEqual(readPart(s01Reverse.fullName), reversed.item);
+  sameS01Metadata(reversed.item, reverseOriginal);
+
+  await waitFor(activate('备选观察'), 'S01 filter to the open version’s stance before the conflict');
+  await openEdit(s01Conflict);
+  await setStance(s01Conflict, 'preferred');
+  await edit(s01Conflict.fullName, tagsInput, 'desktop draft tag');
+  await edit(s01Conflict.fullName, noteInput, 'desktop sibling draft');
+  const concurrent = await mcpCall({ ...s01Conflict, stance: 'avoid', tags: ['mcp-wins-tag'] });
+  assert.equal(concurrent.saved, true);
+  const bytes = readFileSync(catalogFile);
+  const backup = readFileSync(catalogFile + '.bak');
+  await save(s01Conflict);
+  await waitFor(`(() => {
+    const feedback = document.querySelector('[data-testid="page-feedback"]')?.textContent || '';
+    return feedback.includes('配件定位、标签已被其他操作更新') && feedback.includes('草稿仍保留');
+  })()`, 'S01 same edited fields report a conflict');
+  assert.deepEqual(readFileSync(catalogFile), bytes, 'S01 sibling note does not partially write on field conflict');
+  assert.deepEqual(readFileSync(catalogFile + '.bak'), backup);
+  await waitFor(`(${field(s01Conflict.fullName, noteInput)})?.value === 'desktop sibling draft' &&
+    (${field(s01Conflict.fullName, tagsInput)})?.value === 'desktop draft tag' &&
+    (${field(s01Conflict.fullName, 'select[aria-label="配件库定位"]')})?.value === 'preferred'`,
+  'S01 the conflicting fields and sibling edit all remain in the actual open editor');
+  await waitFor(`(${card(s01Conflict.fullName)})?.querySelector('.wb-repo-badges')?.textContent.includes('已标淘汰 · 避坑') &&
+    (${field(s01Conflict.fullName, tagsInput)})?.value === 'desktop draft tag'`,
+    'S01 refresh shows the actual new stance without losing the still-open filtered draft');
+  assert.deepEqual(readPart(s01Conflict.fullName), concurrent.item);
+  assert.equal(concurrent.item.note, 'S01 original single-line note');
+  sameS01Metadata(concurrent.item, conflictOriginal);
+  await capture(s01Conflict, 's01-conflict-draft.png');
+  assert.equal(await webContents.executeJavaScript(`(${card(s01Conflict.fullName)})?.querySelector('.wb-repo-title')?.textContent`), s01Conflict.fullName);
 }
 
 const condition = (state, text) => `(() => {
@@ -1417,6 +1546,8 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
 
   await smokeCatalogCrossWrite(webContents, dir, waitFor, waitForDisk);
   console.log('BETA_FOLLOWUP_A_CROSS_WRITER_PASSED');
+  await smokeCatalogFieldMerges(webContents, dir, waitFor, waitForDisk);
+  console.log('BETA_S01_CATALOG_FIELDS_PASSED');
 
   writeFileSync(stateFile(dir), 'switched');
   await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
@@ -1492,5 +1623,21 @@ export async function runAccessRestartSmoke(mainWindow, dir, account) {
     assert.equal(catalog.find(row => row.fullName === 'synthetic/followup-desktop-replace')?.note,
       'MCP after explicit clear');
   } else assert.equal(crossWriter, undefined, 'the other account cannot see the cross-writer test record');
+  const expected = [
+    [s01Part, 'note only', 'changed-by-mcp'], [s01Reverse, 'desktop first note', 'mcp-after-desktop'],
+    [s01Conflict, 'S01 original single-line note', 'mcp-wins-tag'],
+  ];
+  for (const [part, note, tag] of expected) {
+    const entry = catalog.find(row => row.fullName === part.fullName);
+    if (account === '101') {
+      assert.equal(entry.note, note);
+      assert.equal(entry.stance, 'avoid');
+      assert.deepEqual(entry.tags, [tag]);
+      assert.equal(entry.url, part.url);
+      for (const [key, value] of Object.entries(s01Metadata)) assert.equal(entry[key], value);
+      assert.deepEqual(entry.adoptedInRepos, ['repo:1010']);
+    } else assert.equal(entry, undefined, 'S01 records remain scoped to the original account on restart');
+  }
+  console.log('BETA_S01_RESTART_PASSED:' + account);
   console.log('BETA_ACCESS_RESTART_PASSED:' + account);
 }

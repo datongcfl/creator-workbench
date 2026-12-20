@@ -1581,3 +1581,47 @@ test('R05 a repeated scope patch is idempotent and cannot undo unrelated scope c
   assert.deepEqual(removed[followupContractKey].scopes, ['deps', 'hygiene', 'feature']);
   assert.throws(() => save({ setScope: { scope: 'bugfix', enabled: true }, toggleScope: 'feature' }), /维护范围设置参数无效/);
 });
+
+test('S01 the real catalog form submits exactly edited fields, preserving original per-field values', async () => {
+  const fullName = 'synthetic/s01-form-fields';
+  const original = {
+    fullName, url: 'https://github.com/' + fullName, description: 'do not submit',
+    language: 'TypeScript', licenseName: 'MIT', safeLicense: true, adoptedInRepos: ['repo:777'],
+    stance: 'watch', note: 'original note', tags: ['old-tag'],
+  };
+  const sent = [];
+  const view = component('PartsHunterPane', {
+    getPartsCatalog: async () => [original],
+    savePartCatalogItem: async input => { sent.push(JSON.parse(JSON.stringify(input))); return [original]; },
+  });
+  const props = { repos: [], onNotify: noop, onOpenUrl: noop };
+  const render = () => view.render(props);
+  const open = () => button(render(), '编辑').props.onClick();
+  const save = () => button(render(), '保存配件').props.onClick();
+  const textField = label => nodes(render()).find(node => node.type === 'TextInput' && node.props.label.startsWith(label));
+  const stance = () => nodes(render()).find(node => node.type === 'select' && node.props['aria-label'] === '配件库定位');
+  render();
+  await view.effects();
+  nodes(render()).find(node => node.type === 'SegmentedControl' && node.props.label === '配件视图切换').props.onChange('catalog');
+  render();
+  await view.effects();
+  open();
+  save();
+  await tick();
+  assert.deepEqual(sent, [], 'unmodified form performs no write');
+
+  open();
+  textField('配件备注').props.onChange('note only');
+  save();
+  await tick();
+  assert.deepEqual(sent[0], { fullName, note: 'note only', expectedFields: { note: 'original note' } });
+
+  open();
+  stance().props.onChange({ target: { value: 'preferred' } });
+  textField('配件标签').props.onChange('new-tag');
+  save();
+  await tick();
+  assert.deepEqual(sent[1], { fullName, stance: 'preferred', tags: ['new-tag'],
+    expectedFields: { stance: 'watch', tags: ['old-tag'] } });
+  assert.equal(sent.length, 2);
+});

@@ -203,3 +203,66 @@ test('S05 real upgraded scans keep existing work-order IDs for legacy declaratio
     assert.deepEqual((await repo.scan()).dependencies, originalOrder);
   }
 });
+
+test('S05 numeric keys use verified TOML source order among ordinary keys without duplicating older work orders', async t => {
+  const ordered = ['11', 'ordinary', '2', 'ordinary-last'];
+  const cases = [
+    ['pyproject.toml', [
+      '[tool.poetry.urls]', 'Home = "https://example.invalid"',
+      '[tool.unrelated]', 'details = """', '[tool.poetry.dependencies]', '"2" = "bogus"', '"""',
+      '[tool.poetry.dependencies] # "2" = "not a key"',
+      '"11" = "1"', 'ordinary = "^1" # "2" = "ignored"', "'2' = '1'", 'ordinary-last = "3"',
+    ].join('\n')],
+    ['Cargo.toml', [
+      '[package]', 'name = "synthetic-numbered"', 'version = "0.1.0"',
+      '[package.metadata.scope]', 'fake = """', '[dependencies]', '2 = "not a dependency"', '"""',
+      '[dependencies] # scoped', '11 = "1"', 'ordinary = "1"', '2 = "1"', 'ordinary-last = "3"',
+    ].join('\n')],
+  ];
+  for (const [file, manifest] of cases) {
+    const repo = fixture(t, { [file]: manifest });
+    const prior = (await repo.patrol({ scanRepository: async () => ({
+      manifests: [file], dependencies: ordered, dependencyTotal: ordered.length, truncated: false,
+    }) })).jobs.find(job => job.category === 'deps');
+    const result = await repo.scan();
+    assert.deepEqual(result.dependencies, ordered);
+    assert.equal(result.dependencyTotal, ordered.length);
+    const jobs = (await repo.patrol()).jobs.filter(job => job.category === 'deps');
+    assert.deepEqual(jobs.map(job => job.id), [prior.id], 'numeric JSON property enumeration is not legacy source order');
+    assert.equal(jobs[0].rationale, prior.rationale);
+  }
+});
+
+test('S05 numeric ordering respects verified dotted, nested-table and inline scope rather than raw key spelling', async t => {
+  const cases = [
+    ['Cargo.toml', '[dependencies."11"]\nversion = "1"\n[dependencies.middle]\nversion = "1"\n[dependencies."2"]\nversion = "1"\n'],
+    ['Cargo.toml', 'dependencies = { "11" = { version = "1", features = [ "x,y" ] }, middle = "1", 2 = "1" }\n'],
+    ['pyproject.toml', 'tool.poetry.dependencies."11" = "1"\ntool.poetry.dependencies.middle = { version = "1" }\ntool.poetry.dependencies."2" = "1"\n'],
+    ['pyproject.toml', 'tool = { poetry = { dependencies = { "11" = "1", middle = "1", "2" = "1" } } }\n'],
+  ];
+  for (const [file, manifest] of cases) {
+    const repo = fixture(t, { [file]: manifest });
+    const result = await repo.scan();
+    assert.deepEqual(result.dependencies, ['11', 'middle', '2']);
+    assert.equal(result.dependencyTotal, 3);
+    assert.equal(result.truncated, false);
+  }
+});
+
+test('S05 real changes inside the capped dependency sample still create a new work-order ID', async t => {
+  const keys = Array.from({ length: 45 }, (_, i) => 'sample-' + String(i + 1).padStart(2, '0'));
+  const content = names => '[dependencies]\n' + names.map(name => name + ' = "1"').join('\n');
+  const repo = fixture(t, { 'Cargo.toml': content(keys) });
+  const first = (await repo.patrol()).jobs.filter(job => job.category === 'deps');
+  assert.equal(first.length, 1);
+  keys[0] = 'changed-first-dependency';
+  writeFileSync(join(repo.localPath, 'Cargo.toml'), content(keys));
+  const scan = await repo.scan();
+  assert.equal(scan.dependencyTotal, 45);
+  assert.equal(scan.dependencies.length, 40);
+  assert.equal(scan.dependencies[0], 'changed-first-dependency');
+  const next = (await repo.patrol()).jobs.filter(job => job.category === 'deps');
+  assert.equal(next.length, 2);
+  assert.ok(next.some(job => job.id === first[0].id && job.rationale === first[0].rationale));
+  assert.ok(next.some(job => job.id !== first[0].id && job.rationale.includes('changed-first-dependency')));
+});

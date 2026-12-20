@@ -60,46 +60,110 @@ const hasCargoDependencyTable = value => isTomlTable(value) && cargoFields.some(
 
 const TOML_PARSE_OPTIONS = { maxDepth: 128, integersAsBigInt: true };
 
-// Only recover source order for the two previously supported explicit
-// Python tables. The parsed dependency data is never inferred from a line.
-// Ignore lines within multiline values; let the TOML parser interpret keys.
-function legacyPythonPoetryComesFirst(text) {
-  let poetryFirst = false;
-  let quote = '';
+// Object.keys enumerates array-index-shaped TOML keys before all other
+// keys. Recover declaration positions only when order cannot come from the
+// parsed tree. Structural splitting never interprets a key or a value.
+function tomlSpans(text, inline, consume) {
+  const outer = inline ? 1 : 0;
   let depth = 0;
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (!quote && depth === 0 && line.startsWith('[')) {
-      // The whole document already parsed. At a statement boundary a
-      // standalone table header is itself a valid TOML document.
-      const section = parseToml(line, TOML_PARSE_OPTIONS);
-      if (isTomlTable(section.project) && Object.keys(section.project).length === 0) return poetryFirst;
-      const directPoetry = section.tool?.poetry?.dependencies;
-      if (isTomlTable(directPoetry) && Object.keys(directPoetry).length === 0) poetryFirst = true;
-    }
-    for (let index = 0; index < raw.length; index++) {
-      const char = raw[index];
-      if (quote) {
-        if (quote[0] === '"' && char === '\\') { index++; continue; }
-        if (raw.startsWith(quote, index)) {
-          index += quote.length - 1;
-          if (quote.length === 3) {
-            for (let extra = 0; extra < 2 && raw[index + 1] === quote[0]; extra++) index++;
-          }
-          quote = '';
-        }
-      } else if (char === '#') break;
-      else if (char === '"' || char === "'") {
-        const triple = char.repeat(3);
-        quote = raw.startsWith(triple, index) ? triple : char;
+  let quote = '';
+  let start = inline ? 1 : 0;
+  let separator = -1;
+  const flush = end => {
+    consume(text.slice(start, end), separator < 0 ? -1 : separator - start);
+    start = end + 1;
+    separator = -1;
+  };
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quote) {
+      if (quote[0] === '"' && char === '\\') { index++; continue; }
+      if (text.startsWith(quote, index)) {
         index += quote.length - 1;
-      } else if (char === '[' || char === '{') depth++;
-      else if (char === ']' || char === '}') depth--;
+        if (quote.length === 3) {
+          for (let extra = 0; extra < 2 && text[index + 1] === quote[0]; extra++) index++;
+        }
+        quote = '';
+      }
+      continue;
     }
+    if (char === '#') {
+      const newline = text.indexOf('\n', index);
+      if (newline < 0) break;
+      index = newline - 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      const triple = char.repeat(3);
+      quote = text.startsWith(triple, index) ? triple : char;
+      index += quote.length - 1;
+      continue;
+    }
+    if (depth === outer) {
+      if (char === '=' && separator < 0) separator = index;
+      if (inline ? char === ',' || char === '}' : char === '\n') flush(index);
+    }
+    if (char === '[' || char === '{') depth++;
+    else if (char === ']' || char === '}') depth--;
+    if (inline && char === '}' && depth === 0) return;
   }
-  return false;
+  if (!inline && start < text.length) flush(text.length);
 }
 
+function tomlPath(probe, header) {
+  // smol-toml resolves quoted, escaped and dotted keys to the actual path.
+  let table = parseToml(probe, TOML_PARSE_OPTIONS);
+  const path = [];
+  while (true) {
+    if (header && Array.isArray(table) && table.length === 1) table = table[0];
+    if (!isTomlTable(table)) return !header && table === 0n ? path : null;
+    const keys = Object.keys(table);
+    if (keys.length === 0) return header ? path : null;
+    if (keys.length !== 1) return null;
+    path.push(keys[0]);
+    table = table[keys[0]];
+  }
+}
+
+const isPrefix = (a, b) => a.length <= b.length && a.every((key, index) => key === b[index]);
+const indexedKey = key => /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffffffff;
+
+function declarationPositions(text, scopes) {
+  let activeTable = [];
+  let ordinal = 0;
+  const wanted = scopes.map(({ id, path, names }) =>
+    ({ id, path, names: new Set(names), positions: new Map() }));
+  const remember = path => {
+    for (const scope of wanted) {
+      if (!isPrefix(scope.path, path) || path.length <= scope.path.length) continue;
+      const name = path[scope.path.length];
+      if (scope.names.has(name) && !scope.positions.has(name)) scope.positions.set(name, ordinal++);
+    }
+  };
+  const assignment = (prefix, source, separator) => {
+    if (separator < 0 || !wanted.some(scope => isPrefix(prefix, scope.path))) return;
+    const key = tomlPath(source.slice(0, separator + 1) + ' 0', false);
+    if (!key) return;
+    const path = [...prefix, ...key];
+    remember(path);
+    const value = source.slice(separator + 1).trimStart();
+    if (value.startsWith('{') && wanted.some(scope => isPrefix(path, scope.path))) {
+      tomlSpans(value, true, (field, equals) => assignment(path, field, equals));
+    }
+  };
+  try {
+    // The entire manifest was already parsed; probes only identify paths in
+    // actual statements, not potentially misleading text from their values.
+    tomlSpans(text, false, (statement, separator) => {
+      if (statement.trimStart().startsWith('[')) {
+        activeTable = tomlPath(statement, true);
+        if (activeTable) remember(activeTable);
+      } else if (activeTable) assignment(activeTable, statement, separator);
+    });
+  } catch { return null; }
+  if (!wanted.every(scope => scope.positions.size === scope.names.size)) return null;
+  return new Map(wanted.map(scope => [scope.id, scope.positions]));
+}
 
 function readTomlManifest(text, deps, filename, extract) {
   let doc;
@@ -159,8 +223,19 @@ function parsePyproject(text, deps) {
         if (invalidPoetry) errors.push('部分 Poetry 依赖无法识别');
       }
     }
-    if (poetryDeps.length && projectDeps.length && legacyPythonPoetryComesFirst(text)) {
-      result.push(...poetryDeps, ...projectDeps);
+    if (poetryDeps.some(indexedKey) || (projectDeps.length && poetryDeps.length)) {
+      const positions = declarationPositions(text, [
+        { id: 'project', path: ['project'], names: projectDeps.length ? ['dependencies'] : [] },
+        { id: 'poetry', path: ['tool', 'poetry', 'dependencies'], names: poetryDeps },
+      ]);
+      if (!positions) errors.push('无法核对项目依赖的声明顺序');
+      else {
+        const order = positions.get('poetry');
+        poetryDeps.sort((a, b) => order.get(a) - order.get(b));
+        if (order.get(poetryDeps[0]) < positions.get('project').get('dependencies')) {
+          result.push(...poetryDeps, ...projectDeps);
+        } else result.push(...projectDeps, ...poetryDeps);
+      }
     } else result.push(...projectDeps, ...poetryDeps);
     return { name: manifestName(project?.name) ?? manifestName(poetry?.name), errors };
   });
@@ -171,6 +246,7 @@ function parseCargoToml(text, deps) {
     const errors = [];
     let invalidSpec = false;
     let inherited = false;
+    const declarations = [];
     if (doc.package !== undefined && !isTomlTable(doc.package)) errors.push('package 声明不是表');
     // Existing rule-work-order fingerprints are based on the observed
     // dependency sequence. Keep the order of the original Cargo tables.
@@ -181,10 +257,20 @@ function parseCargoToml(text, deps) {
         if (isTomlTable(spec) && spec.workspace === true) { inherited = true; continue; }
         const recognized = typeof spec === 'string' ? Boolean(spec.trim()) : isTomlTable(spec) &&
           ['version', 'path', 'git'].some(key => typeof spec[key] === 'string' && spec[key].trim());
-        if (/^[A-Za-z0-9_-]+$/.test(name) && recognized) result.push(name);
+        if (/^[A-Za-z0-9_-]+$/.test(name) && recognized) declarations.push({ field, name });
         else invalidSpec = true;
       }
     }
+    if (declarations.some(({ name }) => indexedKey(name))) {
+      const positions = declarationPositions(text, cargoFields.map(field => ({
+        id: field, path: [field], names: declarations.filter(entry => entry.field === field).map(entry => entry.name),
+      })));
+      if (!positions) errors.push('无法核对 Cargo 依赖的声明顺序');
+      else {
+        const position = entry => positions.get(entry.field).get(entry.name);
+        result.push(...declarations.sort((a, b) => position(a) - position(b)).map(entry => entry.name));
+      }
+    } else result.push(...declarations.map(entry => entry.name));
     if (invalidSpec) errors.push('部分 Cargo 依赖无法识别');
     // Targets and other members are not expanded by this local package scan.
     const members = doc.workspace?.members;

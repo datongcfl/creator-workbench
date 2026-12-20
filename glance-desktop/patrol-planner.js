@@ -945,6 +945,9 @@ async function generatePatrolJobs(options = {}) {
       suppressedCount,
       candidateCount: jobCandidates.length,
       managedRepoCount: contexts.filter((ctx) => latestPolicies[ctx.repoKey]?.enabled).length,
+      unknownDependencyRepoCount: contexts.filter(({ repoKey, scan }) =>
+        scan?.dependencyTotal === null &&
+        latestPolicies[repoKey]?.enabled && latestPolicies[repoKey]?.scopes?.includes('deps')).length,
       archivedSkippedCount,
       baselineUpdated,
       baselineCapturedAt,

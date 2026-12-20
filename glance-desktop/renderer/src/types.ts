@@ -344,6 +344,7 @@ export interface PatrolDeltaSummary {
   suppressedCount: number;
   candidateCount: number;
   managedRepoCount: number;
+  unknownDependencyRepoCount?: number;
   archivedSkippedCount: number;
   baselineUpdated: boolean;
   baselineCapturedAt: string | null;

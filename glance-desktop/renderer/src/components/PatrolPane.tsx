@@ -87,7 +87,10 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
   const [localReport, setReport] = useState<PatrolReport | null>(null);
   const report = dashboardSource ? dashboardSource.report : localReport;
   const [workspace, setWorkspace] = useState<PatrolWorkspace | null>(null);
-  const [deltaSummary, setDeltaSummary] = useState<PatrolDeltaSummary | null>(null);
+  const [deltaResult, setDeltaResult] = useState<{ summary: PatrolDeltaSummary; report: PatrolReport } | null>(null);
+  const deltaSummary = deltaResult?.summary;
+  const unknownDependencyRepoCount = report && deltaResult?.report.checkedAt === report.checkedAt &&
+    deltaResult.report.batchId === report.batchId ? deltaSummary?.unknownDependencyRepoCount ?? 0 : 0;
   const [loading, setLoading] = useState(!dashboardSource);
   const [aiLoading, setAiLoading] = useState(false);
   const [operationError, setOperationError] = useState<{
@@ -209,7 +212,7 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
       if (requestId !== patrolRequest.current) return;
       setReport(res.report);
       if (useAi) setLastAiResult(res);
-      setDeltaSummary(res.deltaSummary);
+      setDeltaResult({ summary: res.deltaSummary, report: res.report });
       applyLocalWorkspace((prev) => prev ? {
         ...prev,
         jobs: res.jobs, jobCounts: res.jobCounts,
@@ -254,7 +257,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
           ? '没有可生成工单的托管仓库（已归档仓库已跳过）'
           : '尚无已开启托管契约的仓库，未生成维护工单', 'info');
       } else if (candidateCount === 0) {
-        notify('本次扫描未发现需要新建或更新的维护工单', 'info');
+        notify((res.deltaSummary.unknownDependencyRepoCount ?? 0) > 0
+          ? '未新建工单，部分依赖范围未知，不能判定为零依赖'
+          : '本次扫描未发现需要新建或更新的维护工单', 'info');
       } else {
         notify('已按规则完成扫描并生成维护工单');
       }
@@ -772,6 +777,9 @@ export const PatrolPane: React.FC<PatrolPaneProps> = ({
             <span>已完成 {workspaceCount(stageCount('accepted'))}</span>
             <span aria-hidden="true">·</span>
             <span>已降噪 {workspaceCount(suppressedCount)}</span>
+            {!showingPreviousReport && unknownDependencyRepoCount > 0 && (
+              <span data-testid="patrol-dependency-scope-unknown">· {unknownDependencyRepoCount} 仓依赖范围未知</span>
+            )}
           </div>
 
           <div className="wb-chip-row wb-patrol-filter-bar">

@@ -652,6 +652,18 @@ function updatePartCatalogItem(userDataDir, accountId, input,
   if (!isValidFullName(fullName)) throw new Error('配件仓库名无效');
   const existingIndex = envelope.items.findIndex((item) => item.fullName.toLowerCase() === fullName.toLowerCase());
   const existing = existingIndex >= 0 ? envelope.items[existingIndex] : null;
+  if (Object.hasOwn(input, 'expectedNote')) {
+    if (appendNote || !Object.hasOwn(input, 'note') || !isText(input.expectedNote, MAX_PART_NOTE_LENGTH)) {
+      throw new Error('配件备注编辑起点无效，请重新打开编辑');
+    }
+    // Match the note as it was when the desktop editor opened, inside the
+    // same transaction that owns the write. Concurrent append stays intact.
+    if (!existing || existing.note !== input.expectedNote) {
+      throw Object.assign(new Error('配件备注已被其他操作更新，本次未保存。请核对最新备注后重新打开编辑。'), {
+        code: 'PART_NOTE_CONFLICT',
+      });
+    }
+  }
   const nowValue = typeof now === 'function' ? now() : now;
   const nowDate = nowValue instanceof Date ? nowValue : new Date(nowValue);
   if (!Number.isFinite(nowDate.getTime())) throw new Error('配件库时间戳无效');

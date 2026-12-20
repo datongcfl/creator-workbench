@@ -163,6 +163,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
   const [editingFullName, setEditingFullName] = useState<string | null>(null);
   const [editStance, setEditStance] = useState<PartStance>('watch');
   const [editNote, setEditNote] = useState('');
+  const [editNoteBase, setEditNoteBase] = useState('');
   const [editTags, setEditTags] = useState('');
 
   const [jobForm, setJobForm] = useState<JobFormState | null>(null);
@@ -405,7 +406,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
         licenseName: entry.licenseName,
         safeLicense: entry.safeLicense,
         stance: editStance,
-        note: editNote,
+        ...(editNote !== editNoteBase ? { note: editNote, expectedNote: editNoteBase } : {}),
         tags: parseTagsInput(editTags),
       });
       if (!mountedRef.current) return;
@@ -413,7 +414,10 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
       setEditingFullName(null);
       notify(`已更新 ${entry.fullName} 的配件库记录`);
     } catch (err) {
-      if (mountedRef.current) notify(friendlyError(err, '保存个人配件库失败'), 'error');
+      if (mountedRef.current) {
+        notify(friendlyError(err, '保存个人配件库失败'), 'error');
+        if (err instanceof Error && err.message.includes('PART_NOTE_CONFLICT|')) void refreshCatalog();
+      }
     } finally {
       if (mountedRef.current) setCatalogBusyName(null);
     }
@@ -972,6 +976,7 @@ export const PartsHunterPane: React.FC<PartsHunterPaneProps> = ({
                                   setEditingFullName(entry.fullName);
                                   setEditStance(entry.stance);
                                   setEditNote(entry.note);
+                                  setEditNoteBase(entry.note);
                                   setEditTags(entry.tags.join(', '));
                                 }}
                               />

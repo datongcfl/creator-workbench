@@ -704,6 +704,34 @@ test('Follow-up A R01 two stdio MCP processes keep both same-key appends after a
   assert.equal(readPart(dir, 'shared', 202).note, 'other account only');
 });
 
+test('Follow-up A rejects an explicit desktop note from a stale draft without changing any catalog data', async t => {
+  const dir = scratch(t);
+  authorizeFixtureCatalog(dir);
+  const client = await startCatalogMcp(t, dir);
+  const name = 'desktop-conflict';
+  memory.savePartCatalogItem(dir, 101, catalogFixture(name, 'initial note', { tags: ['original'] }));
+  const expectedNote = readPart(dir, name).note;
+  const appended = await saveCatalogTool(client, name, 'next line');
+  assert.equal(appended.error, undefined);
+  assert.equal(appended.data.item.note, 'initial note\nnext line');
+  const bytes = fs.readFileSync(catalogPath(dir));
+  const backup = fs.readFileSync(catalogPath(dir) + '.bak');
+  assert.throws(() => memory.savePartCatalogItem(dir, 101,
+    catalogFixture(name, 'older draft text', { expectedNote, tags: ['stale-tags'] })),
+  (err) => err.code === 'PART_NOTE_CONFLICT');
+  assert.deepEqual(fs.readFileSync(catalogPath(dir)), bytes);
+  assert.deepEqual(fs.readFileSync(catalogPath(dir) + '.bak'), backup);
+  assert.deepEqual(readPart(dir, name).tags, ['original']);
+
+  const metadataOnly = catalogFixture(name, undefined, { tags: ['new-tags'] });
+  delete metadataOnly.note;
+  memory.savePartCatalogItem(dir, 101, metadataOnly);
+  assert.deepEqual(readPart(dir, name).tags, ['new-tags']);
+  assert.equal(readPart(dir, name).note, appended.data.item.note);
+  memory.savePartCatalogItem(dir, 101, catalogFixture(name, '', { expectedNote: appended.data.item.note }));
+  assert.equal(readPart(dir, name).note, '', 'current draft may explicitly clear a note');
+});
+
 test('Follow-up A R02 MCP cap is all-or-nothing at exact, one-short and full lengths', async t => {
   const dir = scratch(t);
   authorizeFixtureCatalog(dir);

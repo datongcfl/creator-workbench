@@ -37,12 +37,13 @@ function catalogFixtureActions(dir, waitFor, defaultPart = crossWriterPart) {
     button.click(); return true;
   })()`;
   const field = (name, selector) => `(${card(name)})?.querySelector(${JSON.stringify(selector)})`;
-  const noteInput = 'input[placeholder="记录适用场景、坑点或接入注意事项..."]';
+  const noteInput = 'textarea[placeholder="记录适用场景、坑点或接入注意事项..."], input[placeholder="记录适用场景、坑点或接入注意事项..."]';
   const tagsInput = 'input[placeholder="如：markdown, editor, 暗色主题"]';
   const edit = async (name, selector, value) => waitFor(`(() => {
     const node = ${field(name, selector)};
     if (!node) return false;
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(node, ${JSON.stringify(value)});
+    const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, ${JSON.stringify(value)});
     node.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   })()`, 'type into the real catalog editor');
@@ -236,6 +237,73 @@ async function smokeCatalogFieldMerges(webContents, dir, waitFor, waitForDisk) {
   sameS01Metadata(concurrent.item, conflictOriginal);
   await capture(s01Conflict, 's01-conflict-draft.png');
   assert.equal(await webContents.executeJavaScript(`(${card(s01Conflict.fullName)})?.querySelector('.wb-repo-title')?.textContent`), s01Conflict.fullName);
+}
+
+const s02Part = {
+  fullName: 'synthetic/s02-multiline-note',
+  url: 'https://github.com/synthetic/s02-multiline-note', stance: 'watch',
+};
+const s02Original = 'line one\nline two';
+const s02Edited = 'line one\nline two!';
+
+async function smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk) {
+  const { catalogFile, readPart, mcpCall, card, button, field, noteInput, edit, openCatalog } =
+    catalogFixtureActions(dir, waitFor, s02Part);
+  const first = await mcpCall({ note: 'line one', tags: ['s02-fixture'] });
+  assert.equal(first.noteStatus, 'appended');
+  const second = await mcpCall({ note: 'line two' });
+  assert.equal(second.noteStatus, 'appended');
+  assert.deepEqual(readPart(), second.item);
+  assert.equal(second.item.note, s02Original);
+
+  await waitFor(activate('仓库'), 'S02 reload its fresh note fixture');
+  await openCatalog();
+  const open = () => waitFor(button(s02Part.fullName, '编辑'), 'S02 open the note editor');
+  const save = () => waitFor(button(s02Part.fullName, '保存配件'), 'S02 save the actual form');
+  const value = () => webContents.executeJavaScript(`(${field(s02Part.fullName, noteInput)})?.value`);
+  const capture = async file => {
+    const destination = process.env.WORKBENCH_BETA_SMOKE_CAPTURE_DIR;
+    if (!destination) return;
+    await webContents.executeJavaScript(`(${card(s02Part.fullName)})?.scrollIntoView({block:'center'})`);
+    writeFileSync(join(destination, file), (await webContents.capturePage()).toPNG());
+  };
+  await open();
+  await waitFor(`Boolean(${field(s02Part.fullName, noteInput)})`, 'S02 actual note input mounted');
+  const rendered = await value();
+  assert.equal(rendered, s02Original, 'S02 note must already show both lines before any user edit');
+  assert.equal(await webContents.executeJavaScript(`(${field(s02Part.fullName, noteInput)})?.tagName`), 'TEXTAREA');
+  await capture('s02-note-open.png');
+  await edit(s02Part.fullName, noteInput, rendered + '!');
+  await save();
+  await waitForDisk(() => readPart()?.note.endsWith('!'), 'S02 desktop edit persisted');
+  assert.equal(readPart().note, s02Edited, 'changing only the last character must preserve the original line boundary');
+  assert.deepEqual(readPart().tags, ['s02-fixture']);
+  await waitFor(`!(${field(s02Part.fullName, noteInput)})`, 'S02 completed save closes its editor');
+  await waitFor(`(() => {
+    const memo = (${card(s02Part.fullName)})?.querySelector('.wb-repo-memo');
+    return memo?.textContent.includes(${JSON.stringify(s02Edited)}) && getComputedStyle(memo).whiteSpace === 'pre-wrap';
+  })()`, 'S02 saved note displays its line break outside editable mode');
+  await capture('s02-note-saved.png');
+
+  const bytes = readFileSync(catalogFile);
+  const backup = readFileSync(catalogFile + '.bak');
+  const duplicate = await mcpCall({ note: 'line one' });
+  assert.equal(duplicate.saved, false, 'S02 first line remains a whole existing line after desktop editing');
+  assert.equal(duplicate.noteStatus, 'unchanged');
+  assert.equal(duplicate.item.note, s02Edited);
+  assert.deepEqual(readFileSync(catalogFile), bytes);
+  assert.deepEqual(readFileSync(catalogFile + '.bak'), backup);
+
+  await open();
+  assert.equal(await value(), s02Edited, 'S02 reopen presents both exact text lines');
+  await edit(s02Part.fullName, noteInput, s02Edited + 'a'.repeat(1001 - s02Edited.length));
+  await save();
+  await waitFor(`document.querySelector('[data-testid="page-feedback"]')?.textContent.includes('配件备注无效')`,
+    'S02 over-cap editor save is still refused rather than shortened');
+  assert.equal((await value()).length, 1001, 'S02 the refused draft stays complete in the real form');
+  assert.deepEqual(readFileSync(catalogFile), bytes);
+  assert.deepEqual(readFileSync(catalogFile + '.bak'), backup);
+  await waitFor(button(s02Part.fullName, '取消编辑'), 'discard only the synthetic over-cap draft');
 }
 
 const condition = (state, text) => `(() => {
@@ -1134,13 +1202,14 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   await waitFor(`(() => {
     const card = [...document.querySelectorAll('[data-testid="parts-catalog-card"]')].find(el => el.textContent.includes(${JSON.stringify(syntheticPartName)}));
     if (!card) return false;
-    const noteInput = card.querySelector('input[placeholder="记录适用场景、坑点或接入注意事项..."]');
+    const noteInput = card.querySelector('textarea[placeholder="记录适用场景、坑点或接入注意事项..."]');
     const tagInput = card.querySelector('input[placeholder="如：markdown, editor, 暗色主题"]');
     if (!noteInput || !tagInput) return false;
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(noteInput, '手工备注：保留我');
+    const noteSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    const tagSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    noteSetter.call(noteInput, '手工备注：保留我');
     noteInput.dispatchEvent(new Event('input', { bubbles: true }));
-    setter.call(tagInput, 'charts, markdown');
+    tagSetter.call(tagInput, 'charts, markdown');
     tagInput.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   })()`, 'M3.6 fill catalog note and tags');
@@ -1548,6 +1617,8 @@ export async function runBetaSmoke(mainWindow, dir, runSyntheticAiTask, tickSynt
   console.log('BETA_FOLLOWUP_A_CROSS_WRITER_PASSED');
   await smokeCatalogFieldMerges(webContents, dir, waitFor, waitForDisk);
   console.log('BETA_S01_CATALOG_FIELDS_PASSED');
+  await smokeCatalogMultilineNote(webContents, dir, waitFor, waitForDisk);
+  console.log('BETA_S02_MULTILINE_NOTE_PASSED');
 
   writeFileSync(stateFile(dir), 'switched');
   await waitFor(`document.querySelector('[data-testid="beta-account-stopped"]')?.textContent.includes('已停止同步')`, 'unattended background switch stops sync and clears screen');
@@ -1638,6 +1709,16 @@ export async function runAccessRestartSmoke(mainWindow, dir, account) {
       assert.deepEqual(entry.adoptedInRepos, ['repo:1010']);
     } else assert.equal(entry, undefined, 'S01 records remain scoped to the original account on restart');
   }
+  const multilineNote = catalog.find(row => row.fullName === s02Part.fullName);
+  if (account === '101') {
+    assert.equal(multilineNote.note, s02Edited);
+    assert.deepEqual(multilineNote.tags, ['s02-fixture']);
+    const { openCatalog, button, field, noteInput } = catalogFixtureActions(dir, check, s02Part);
+    await openCatalog();
+    await check(button(s02Part.fullName, '编辑'), 'S02 real editor reopens after restart');
+    await check(`(${field(s02Part.fullName, noteInput)})?.value === ${JSON.stringify(s02Edited)}`, 'S02 visually preserved lines after restart');
+  } else assert.equal(multilineNote, undefined, 'S02 note remains account-scoped after restart');
+  console.log('BETA_S02_RESTART_PASSED:' + account);
   console.log('BETA_S01_RESTART_PASSED:' + account);
   console.log('BETA_ACCESS_RESTART_PASSED:' + account);
 }

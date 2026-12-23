@@ -1,6 +1,6 @@
 {
   "name": "glance-github-workbench",
-  "version": "1.2.5-beta.3",
+  "version": "1.2.5-beta.4",
   "private": true,
   "main": "main.js",
   "scripts": {

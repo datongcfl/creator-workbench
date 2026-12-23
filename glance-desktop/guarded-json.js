@@ -112,14 +112,88 @@ function writeJsonUnlocked(file, value, validate = isRecord, { preserveBackup = 
 // One cross-process lock protocol for every guarded JSON writer. Mutations must
 // acquire it before reading their current value, not only around the rename.
 const heldLocks = new Set();
+const OWNER_FILE = 'owner.json';
+const LOCK_SUFFIX = '.write-lock';
+const GATE_SUFFIX = '.write-lock.gate';
+const LEGACY_GATE_STALE_MS = 1000;
+const UNOWNED_LOCK_STALE_MS = 2000;
+const SCAN_SKIP_DIRS = new Set([
+  'Cache', 'Code Cache', 'GPUCache', 'GPUPersistentCache', 'GrShaderCache', 'ShaderCache',
+  'DawnGraphiteCache', 'DawnWebGPUCache', 'Local Storage', 'Session Storage', 'IndexedDB',
+  'blob_storage', 'Partitions', 'Service Worker', 'Shared Dictionary', 'Dictionaries', 'Network',
+]);
+function readDirOwner(dir) {
+  try {
+    const value = JSON.parse(fs.readFileSync(path.join(dir, OWNER_FILE), 'utf8'));
+    return value && typeof value === 'object' ? value : null;
+  } catch { return null; }
+}
+function pidIsAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return err?.code !== 'ESRCH'; }
+}
+function dirAgeMs(dir) {
+  try { return Date.now() - fs.statSync(dir).mtimeMs; } catch { return -1; }
+}
+// Remove only lock/gate directories that contain nothing but our owner.json.
+// Rename first so a concurrent creator can never observe a half-deleted path.
+function removeOrphanDir(dir) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return false; }
+  if (names.some(name => name !== OWNER_FILE)) return false;
+  const quarantine = `${dir}.orphan-${crypto.randomBytes(6).toString('hex')}`;
+  try { fs.renameSync(dir, quarantine); } catch { return false; }
+  for (const name of names) {
+    try { fs.unlinkSync(path.join(quarantine, name)); } catch { /* best effort */ }
+  }
+  try { fs.rmdirSync(quarantine); } catch { /* best effort */ }
+  return true;
+}
+// Startup scavenger for locks left behind by a killed or crashed process.
+// The normal lock path stays fail-closed; this only runs before this process
+// takes any lock, and only removes provably dead ownership or aged orphans.
+function recoverStaleLocks(root, { legacyGateStaleMs = LEGACY_GATE_STALE_MS, unownedLockStaleMs = UNOWNED_LOCK_STALE_MS } = {}) {
+  const result = { gatesRemoved: 0, locksRemoved: 0 };
+  if (!root) return result;
+  const walk = (dir, depth) => {
+    if (depth > 8) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.name.endsWith(GATE_SUFFIX)) {
+        const owner = readDirOwner(full);
+        const hasPid = owner && Number.isSafeInteger(owner.pid) && owner.pid > 0;
+        const orphan = hasPid ? !pidIsAlive(owner.pid) : dirAgeMs(full) >= legacyGateStaleMs;
+        if (orphan && removeOrphanDir(full)) result.gatesRemoved += 1;
+        continue;
+      }
+      if (entry.name.endsWith(LOCK_SUFFIX)) {
+        const owner = readDirOwner(full);
+        const hasPid = owner && Number.isSafeInteger(owner.pid) && owner.pid > 0;
+        const orphan = hasPid ? !pidIsAlive(owner.pid) : dirAgeMs(full) >= unownedLockStaleMs;
+        if (orphan && removeOrphanDir(full)) result.locksRemoved += 1;
+        continue;
+      }
+      if (SCAN_SKIP_DIRS.has(entry.name)) continue;
+      walk(full, depth + 1);
+    }
+  };
+  walk(root, 0);
+  return result;
+}
 function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
   const absolute = path.resolve(file);
   fs.mkdirSync(path.dirname(absolute), { recursive: true });
   const realFile = path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute));
   if (heldLocks.has(realFile)) return mutate(); // Synchronous nested save only.
-  const lock = `${realFile}.write-lock`;
-  const owner = path.join(lock, 'owner.json');
-  const gate = `${lock}.gate`;
+  const lock = `${realFile}${LOCK_SUFFIX}`;
+  const owner = path.join(lock, OWNER_FILE);
+  const gate = `${realFile}${GATE_SUFFIX}`;
+  const gateOwner = path.join(gate, OWNER_FILE);
+  const gateToken = crypto.randomBytes(16).toString('hex');
   const token = crypto.randomBytes(16).toString('hex');
   const deadline = Date.now() + timeoutMs;
   const busy = () => new StorageWriteError('STORAGE_BUSY', '未取得写入锁，本次未提交文件。请核对当前数据；若锁仍异常，退出所有工作台进程后检查写入锁。');
@@ -146,8 +220,20 @@ function withFileLock(file, mutate, { timeoutMs = 10000 } = {}) {
         waitSync(10);
       }
     }
+    try {
+      fs.writeFileSync(gateOwner, JSON.stringify({ pid: process.pid, token: gateToken }), { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      try { fs.rmdirSync(gate); } catch { /* preserve the primary error */ }
+      throw error;
+    }
     try { return operation(); }
-    finally { fs.rmdirSync(gate); }
+    finally {
+      const entry = readDirOwner(gate);
+      if (!entry || entry.token === gateToken) {
+        try { if (entry) fs.unlinkSync(gateOwner); }
+        finally { fs.rmdirSync(gate); }
+      }
+    }
   };
   for (;;) {
     const acquired = coordinate(() => {
@@ -218,4 +304,4 @@ function updateJson(file, fallback, validate, mutate, options = {}) {
     return value;
   });
 }
-module.exports = { readJson, writeJson, updateJson, withFileLock, isRecord, StorageReadError, renameWithRetry };
+module.exports = { readJson, writeJson, updateJson, withFileLock, recoverStaleLocks, isRecord, StorageReadError, renameWithRetry };

@@ -19,6 +19,7 @@ const {
 const { huntPartsWithMemory } = require('./parts-advisor');
 const { readLegacyRepoMeta, previewLegacyRepoMeta, planLegacyRepoMeta, requireTrustedPersonalRepos } = require('./legacy-repo-meta-recovery');
 const { withUserPrefs } = require('./local-preferences');
+const { recoverStaleLocks } = require('./guarded-json');
 const { assertInboxRevision, decodeBridgeResponse, loadDashboardData, validateBridgePayload } = require('./dashboard-data');
 const { BRIDGE_BASE, isAccountStoppedMessage, isAccountVerificationMessage, waitForBridgeReady } = require('./bridge-startup');
 const { firstRunNotice } = require('./first-run-status');
@@ -1978,6 +1979,9 @@ app.whenReady().then(async () => {
   // The live token stays in process memory; no token file is created.
   try { fs.mkdirSync(userDataDir, { recursive: true }); }
   catch { dialog.showErrorBox('无法打开本地数据目录', '请检查目录权限后重试；原数据未改动。'); app.quit(); return; }
+  // Reclaim write locks orphaned by a killed/crashed earlier instance before
+  // this process reads or saves any guarded JSON (never blocks startup).
+  try { recoverStaleLocks(userDataDir); } catch { /* scavenging is best effort */ }
   let safeStorageImpl = null;
   try {
     const available = typeof safeStorage.isAsyncEncryptionAvailable === 'function'

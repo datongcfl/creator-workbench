@@ -4,8 +4,9 @@
   "private": true,
   "main": "main.js",
   "scripts": {
-    "dev:renderer": "vite",
-    "build:renderer": "vite build",
+    "build-info": "node scripts/gen-build-info.mjs",
+    "dev:renderer": "node scripts/gen-build-info.mjs && vite",
+    "build:renderer": "node scripts/gen-build-info.mjs && vite build",
     "typecheck": "tsc --noEmit",
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs",
     "start": "electron .",

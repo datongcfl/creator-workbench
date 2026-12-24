@@ -25,6 +25,7 @@ const { BRIDGE_BASE, isAccountStoppedMessage, isAccountVerificationMessage, wait
 const { firstRunNotice } = require('./first-run-status');
 const { isTrustedRenderer } = require('./ipc-session');
 const { isBetaInvokeAllowed, betaSchedulePatch } = require('./beta-ipc');
+const { getBuildInfo, checkRepoVersion } = require('./check-repo-version');
 const {
   AiTraceStore, redactSensitiveText, toTraceSummary, writeRuntimeDiagnostics,
   emptyPolicy, emptyMemorySummary, TASK_TYPES, TRACE_STATUSES, readRuntimeDiagnostics,
@@ -1915,6 +1916,9 @@ function registerIpc() {
     const result = new AuditLog(path.join(app.getPath('userData'), 'audit-accounts', id)).read(limit, repo);
     return { ...result, notice: '仅显示当前账号已绑定的本地记录，不含未绑定会话的安全事件；本地 JSONL 可被本机用户修改，不是防篡改凭证。' };
   });
+
+  handle('workbench:get-build-info', () => getBuildInfo());
+  handle('workbench:check-repo-version', () => checkRepoVersion());
 }
 
 let dashboardSequence = 0;

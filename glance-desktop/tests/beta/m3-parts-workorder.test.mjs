@@ -954,23 +954,23 @@ test('M3 archived repositories are rejected by planner and main handlers', async
   assert.equal(main.split(needle).length - 1, 2);
 });
 
-test('M4 37 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP, dual-gate and write IPC are removed', () => {
+test('M4 39 invoke channels and onAiActivity are symmetric across beta-ipc, preload, main and types, while legacy MCP, dual-gate and write IPC are removed', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
   const betaSet = new Set(betaChannels);
-  assert.equal(betaChannels.length, 37);
-  assert.equal(betaSet.size, 37);
+  assert.equal(betaChannels.length, 39);
+  assert.equal(betaSet.size, 39);
   for (const channel of ['cancel-ai-run', 'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order']) {
     assert.equal(betaSet.has(channel), true, channel);
   }
-  for (const channel of ['get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp']) {
+  for (const channel of ['get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp', 'get-build-info', 'check-repo-version']) {
     assert.equal(betaSet.has(channel), true, channel);
   }
 
   const preloadText = read('preload.js');
   const preloadChannels = [...preloadText.matchAll(/ipcRenderer\.invoke\('workbench:([^']+)'/g)].map((match) => match[1]);
-  assert.equal(preloadChannels.length, 37);
+  assert.equal(preloadChannels.length, 39);
   assert.deepEqual(new Set(preloadChannels), betaSet);
   assert.match(preloadText, /ipcRenderer\.on\('workbench:ai-activity'/);
   assert.match(preloadText, /onAiActivity:/);
@@ -992,17 +992,17 @@ test('M4 37 invoke channels and onAiActivity are symmetric across beta-ipc, prel
   const typesText = read('renderer/src/types.ts');
   const apiSlice = typesText.slice(typesText.indexOf('export interface WorkbenchAPI'), typesText.indexOf('declare global'));
   const typeMethods = [...apiSlice.matchAll(/^  ([A-Za-z0-9_]+):/gm)].map((match) => match[1]);
-  assert.equal(preloadMethods.length, 56);
-  assert.equal(typeMethods.length, 56);
+  assert.equal(preloadMethods.length, 58);
+  assert.equal(typeMethods.length, 58);
   assert.deepEqual(new Set(preloadMethods), new Set(typeMethods));
   assert.ok(typeMethods.includes('onScheduledDashboard'));
   assert.match(preloadText, /onScheduledDashboard: \(callback\) => \{[\s\S]*?ipcRenderer\.on\('workbench:scheduled-dashboard', listener\);[\s\S]*?ipcRenderer\.removeListener\('workbench:scheduled-dashboard', listener\)/);
   assert.equal(mainText.split("webContents.send('workbench:scheduled-dashboard'").length - 1, 1);
   assert.equal(isBetaInvokeAllowed('workbench:scheduled-dashboard'), false, 'notification does not expose any new IPC call');
-  for (const method of ['cancelAiRun', 'getPartsCatalog', 'savePartCatalogItem', 'createPartJob', 'createWorkOrder', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp', 'onAiActivity']) {
+  for (const method of ['cancelAiRun', 'getPartsCatalog', 'savePartCatalogItem', 'createPartJob', 'createWorkOrder', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp', 'getBuildInfo', 'checkRepoVersion', 'onAiActivity']) {
     assert.ok(typeMethods.includes(method), method);
   }
-  for (const channel of ['hunt-parts', 'update-maintenance-job', 'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order', 'get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp']) {
+  for (const channel of ['hunt-parts', 'update-maintenance-job', 'get-parts-catalog', 'save-part-catalog-item', 'create-part-job', 'create-work-order', 'get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp', 'get-build-info', 'check-repo-version']) {
     const start = mainText.indexOf(`handle('workbench:${channel}'`);
     assert.ok(start >= 0, channel);
   }

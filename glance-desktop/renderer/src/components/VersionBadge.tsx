@@ -1,56 +1,69 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import type { BuildInfo, RepoVersionCheck } from '../types';
+
+interface VersionBadgeProps {
+  buildInfo: BuildInfo | null;
+  check: RepoVersionCheck | null;
+  checking: boolean;
+  onRecheck: () => Promise<void>;
+}
 
 function dotTone(check: RepoVersionCheck | null, info: BuildInfo | null): 'green' | 'yellow' | 'gray' {
   const dirty = check?.dirty ?? info?.dirty ?? false;
   if (dirty) return 'yellow';
   if (check?.status === 'synced') return 'green';
-  if (check?.status === 'behind') return 'yellow';
+  if (check?.status === 'behind' || check?.status === 'ahead') return 'yellow';
   return 'gray';
 }
 
 function statusLabel(check: RepoVersionCheck | null, info: BuildInfo | null): string {
   const dirty = check?.dirty ?? info?.dirty ?? false;
-  if (!check) return '尚未检查远端';
-  if (check.status === 'synced') return dirty ? '与远端同步（本地有未提交改动）' : '已与远端同步';
+  const suffix = dirty ? '（本地有未提交改动）' : '';
+  if (!check) return `尚未检查远端${suffix}`;
+  if (check.status === 'synced') return `已与远端同步${suffix}`;
+  if (check.status === 'ahead') {
+    const ahead = check.aheadBy ?? 0;
+    const base = ahead > 0 ? `领先远端 ${ahead} 个提交` : '领先远端';
+    return `${base}${suffix}`;
+  }
   if (check.status === 'behind') {
     const behind = check.behindBy ?? 0;
     const base = behind > 0 ? `落后远端 ${behind} 个提交` : '落后远端';
-    return dirty ? `${base}（本地有未提交改动）` : base;
+    return `${base}${suffix}`;
   }
-  return dirty ? '远端状态未知（本地有未提交改动）' : '远端状态未知';
+  return `远端状态未知${suffix}`;
 }
 
-export const VersionBadge: React.FC = () => {
-  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
-  const [check, setCheck] = useState<RepoVersionCheck | null>(null);
-  const [checking, setChecking] = useState(false);
+export const VersionBadge: React.FC<VersionBadgeProps> = ({
+  buildInfo,
+  check,
+  checking,
+  onRecheck,
+}) => {
   const [open, setOpen] = useState(false);
-
-  const runCheck = useCallback(async () => {
-    if (typeof window.workbenchAPI.checkRepoVersion !== 'function') return;
-    setChecking(true);
-    try {
-      const result = await window.workbenchAPI.checkRepoVersion();
-      setCheck(result);
-    } catch {
-      setCheck(null);
-    } finally {
-      setChecking(false);
-    }
-  }, []);
+  const footerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    let active = true;
-    if (typeof window.workbenchAPI.getBuildInfo === 'function') {
-      window.workbenchAPI.getBuildInfo()
-        .then((info) => { if (active) setBuildInfo(info); })
-        .catch(() => {});
-    }
-    void runCheck();
-    return () => { active = false; };
-  }, [runCheck]);
+    if (!open) return;
+    const handlePointerDown = (event: PointerEvent | MouseEvent) => {
+      const node = footerRef.current;
+      if (node && event.target instanceof Node && !node.contains(event.target)) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open]);
 
   const version = check?.version ?? buildInfo?.version ?? '0.0.0';
   const shortSha = check?.commit ?? buildInfo?.commit ?? 'unknown';
@@ -61,7 +74,7 @@ export const VersionBadge: React.FC = () => {
   const label = `v${version} · ${shortSha}`;
 
   return (
-    <footer className="wb-version-footer" data-testid="version-footer">
+    <footer ref={footerRef} className="wb-version-footer" data-testid="version-footer">
       {open && (
         <div className="wb-version-popover" role="dialog" aria-label="构建与版本详情" data-testid="version-popover">
           <div className="wb-version-popover-row">
@@ -95,7 +108,7 @@ export const VersionBadge: React.FC = () => {
               variant="ghost"
               size="sm"
               isDisabled={checking}
-              onClick={() => { void runCheck(); }}
+              onClick={() => { void onRecheck(); }}
             />
             {check?.compareUrl && (
               <Button
@@ -120,7 +133,7 @@ export const VersionBadge: React.FC = () => {
       >
         <span className={`wb-version-dot is-${tone}`} aria-hidden="true" />
         <span className="wb-version-text">{label}</span>
-        {dirty && <span className="wb-version-dirty">dirty</span>}
+        {dirty && <span className="wb-version-dirty">未提交改动</span>}
       </button>
     </footer>
   );

@@ -18,6 +18,7 @@ import { VersionBadge } from './components/VersionBadge';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
   AiActivityPayload,
+  BuildInfo,
   ColorMode,
   FilterTab,
   FirstRunNotice,
@@ -27,6 +28,7 @@ import type {
   RepoMetaPatch,
   RepoMetaPhase,
   RepoMetaMap,
+  RepoVersionCheck,
   DashboardDataResponse,
   GeneratePatrolJobsResult,
   DashboardSourceStates,
@@ -150,6 +152,33 @@ export const App: React.FC = () => {
   const newestTrace = useRef<string | null>(null);
   const [partsPaneState, setPartsPaneState] = useState<PartsPaneState>({ targetRepoKey: '', query: '', result: null });
   const [focusToken, setFocusToken] = useState(0);
+  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
+  const [versionCheck, setVersionCheck] = useState<RepoVersionCheck | null>(null);
+  const [versionChecking, setVersionChecking] = useState(false);
+
+  const refreshVersionCheck = useCallback(async () => {
+    if (typeof window.workbenchAPI.checkRepoVersion !== 'function') return;
+    setVersionChecking(true);
+    try {
+      const result = await window.workbenchAPI.checkRepoVersion();
+      setVersionCheck(result);
+    } catch {
+      setVersionCheck(null);
+    } finally {
+      setVersionChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof window.workbenchAPI.getBuildInfo === 'function') {
+      window.workbenchAPI.getBuildInfo()
+        .then((info) => { if (active) setBuildInfo(info); })
+        .catch(() => {});
+    }
+    void refreshVersionCheck();
+    return () => { active = false; };
+  }, [refreshVersionCheck]);
 
   useEffect(() => {
     const loader = THEME_FONT_LOADERS[wbState.themeSlug];
@@ -775,14 +804,24 @@ export const App: React.FC = () => {
               {renderSectionNav('wb-overview-nav')}
               <div className="wb-section-body">{renderActiveSection()}</div>
               {renderFeedback()}
-              <VersionBadge />
+              <VersionBadge
+                buildInfo={buildInfo}
+                check={versionCheck}
+                checking={versionChecking}
+                onRecheck={refreshVersionCheck}
+              />
             </div>
           ) : (
             <div className="wb-section-shell">
               {renderSectionNav('')}
               <div className="wb-section-body">{renderActiveSection()}</div>
               {renderFeedback()}
-              <VersionBadge />
+              <VersionBadge
+                buildInfo={buildInfo}
+                check={versionCheck}
+                checking={versionChecking}
+                onRecheck={refreshVersionCheck}
+              />
             </div>
           )}
 

@@ -77,8 +77,12 @@ function resolveGitHubToken({ timeoutMs = 4000 } = {}) {
 }
 
 function sanitizeError(err) {
-  const raw = err instanceof Error ? err.message : String(err || 'unknown error');
-  return raw.replace(/\b(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[redacted]').slice(0, 180);
+  if (err && typeof err === 'object' && err.name === 'AbortError') {
+    return '远端对比请求超时，请稍后重试';
+  }
+  const raw = err instanceof Error ? err.message : String(err || '未知错误');
+  const redacted = raw.replace(/\b(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[已脱敏]').slice(0, 180);
+  return redacted || '远端对比失败';
 }
 
 async function checkRepoVersion({
@@ -109,10 +113,10 @@ async function checkRepoVersion({
   };
 
   if (!info.commitFull || !SHA_PATTERN.test(info.commitFull)) {
-    return { ...baseResult, error: 'Missing valid local commit SHA' };
+    return { ...baseResult, error: '未检测到有效的本地提交 SHA' };
   }
   if (typeof fetchImpl !== 'function') {
-    return { ...baseResult, error: 'Fetch API unavailable' };
+    return { ...baseResult, error: '当前运行环境不支持网络请求接口' };
   }
 
   let token = '';
@@ -143,29 +147,29 @@ async function checkRepoVersion({
       signal: controller.signal,
     });
     if (!response || !response.ok) {
-      const code = response ? response.status : 'no-response';
-      return { ...baseResult, error: `GitHub compare returned HTTP ${code}` };
+      const code = response ? response.status : '无响应';
+      return { ...baseResult, error: `GitHub 对比接口返回 HTTP ${code}` };
     }
     const payload = await response.json();
-    const aheadBy = Number.isFinite(payload && payload.ahead_by) ? payload.ahead_by : null;
-    const behindBy = Number.isFinite(payload && payload.behind_by) ? payload.behind_by : null;
+    const remoteAheadBy = Number.isFinite(payload && payload.ahead_by) ? payload.ahead_by : null;
+    const remoteBehindBy = Number.isFinite(payload && payload.behind_by) ? payload.behind_by : null;
     const compareUrl = typeof payload?.html_url === 'string' && payload.html_url.startsWith('https://github.com/')
       ? payload.html_url
       : null;
 
-    if (aheadBy === null || behindBy === null) {
-      return { ...baseResult, compareUrl, error: 'Unexpected GitHub compare response' };
+    if (remoteAheadBy === null || remoteBehindBy === null) {
+      return { ...baseResult, compareUrl, error: 'GitHub 对比接口返回格式异常' };
     }
 
     // In compare(base=localCommit...head=remoteBranch):
-    // ahead_by > 0 means remoteBranch has commits not in localCommit (local is behind).
-    // behind_by === 0 && ahead_by === 0 means identical (or local is ahead only if ahead_by === 0).
-    const status = aheadBy > 0 ? 'behind' : 'synced';
+    // remoteAheadBy > 0 means remoteBranch has commits not in localCommit (local is behind).
+    // remoteAheadBy === 0 && remoteBehindBy > 0 means localCommit is ahead of remoteBranch.
+    const status = remoteAheadBy > 0 ? 'behind' : (remoteBehindBy > 0 ? 'ahead' : 'synced');
     return {
       ...baseResult,
       status,
-      aheadBy: behindBy,
-      behindBy: aheadBy,
+      aheadBy: remoteBehindBy,
+      behindBy: remoteAheadBy,
       compareUrl,
       error: null,
     };

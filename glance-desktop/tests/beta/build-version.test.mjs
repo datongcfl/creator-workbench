@@ -11,7 +11,7 @@ const { checkRepoVersion } = require('../../check-repo-version.js');
 
 const SAMPLE_SHA = '8fe8ef5000000000000000000000000000000001';
 
-test('checkRepoVersion reports synced when compare ahead_by is 0 and preserves dirty flag', async () => {
+test('checkRepoVersion reports synced when compare ahead_by and behind_by are 0 and preserves dirty flag', async () => {
   let authHeader = null;
   const result = await checkRepoVersion({
     buildInfo: {
@@ -70,11 +70,41 @@ test('checkRepoVersion reports behind when remote branch has newer commits', asy
 
   assert.equal(result.status, 'behind');
   assert.equal(result.behindBy, 3);
+  assert.equal(result.aheadBy, 0);
   assert.equal(result.dirty, false);
   assert.equal(result.error, null);
 });
 
-test('checkRepoVersion reports unknown when offline or HTTP fails', async () => {
+test('checkRepoVersion reports ahead when local commit leads remote branch', async () => {
+  const result = await checkRepoVersion({
+    buildInfo: {
+      version: '1.2.5-beta.3',
+      commit: SAMPLE_SHA.slice(0, 7),
+      commitFull: SAMPLE_SHA,
+      branch: 'feat/build-version-badge',
+      dirty: false,
+      builtAt: '2026-12-23T00:00:00.000Z',
+    },
+    getToken: async () => '',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ahead_by: 0,
+        behind_by: 2,
+        html_url: 'https://github.com/datongcfl/creator-workbench/compare/8fe8ef5...master',
+      }),
+    }),
+  });
+
+  assert.equal(result.status, 'ahead');
+  assert.equal(result.aheadBy, 2);
+  assert.equal(result.behindBy, 0);
+  assert.equal(result.dirty, false);
+  assert.equal(result.error, null);
+});
+
+test('checkRepoVersion reports unknown when offline or HTTP fails with localized errors', async () => {
   const offline = await checkRepoVersion({
     buildInfo: {
       version: '1.2.5-beta.3',
@@ -104,10 +134,10 @@ test('checkRepoVersion reports unknown when offline or HTTP fails', async () => 
   });
   assert.equal(serverError.status, 'unknown');
   assert.equal(serverError.dirty, true);
-  assert.match(serverError.error, /HTTP 503/);
+  assert.match(serverError.error, /GitHub 对比接口返回 HTTP 503/);
 });
 
-test('checkRepoVersion reports unknown when local commit SHA is missing', async () => {
+test('checkRepoVersion reports unknown with Chinese error when local commit SHA is missing', async () => {
   const result = await checkRepoVersion({
     buildInfo: {
       version: '1.2.5-beta.3',
@@ -121,7 +151,7 @@ test('checkRepoVersion reports unknown when local commit SHA is missing', async 
     fetchImpl: async () => { throw new Error('should not call fetch'); },
   });
   assert.equal(result.status, 'unknown');
-  assert.match(result.error, /commit SHA/i);
+  assert.match(result.error, /未检测到有效的本地提交 SHA/);
 });
 
 test('gen-build-info writes valid version, commit, branch, dirty and builtAt fields', () => {

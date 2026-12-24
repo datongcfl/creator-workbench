@@ -476,7 +476,7 @@ export interface OutboundMcpInfo {
   configSnippet: string;
 }
 
-export type RepoVersionStatus = 'synced' | 'behind' | 'unknown';
+export type RepoVersionStatus = 'synced' | 'ahead' | 'behind' | 'unknown';
 
 export interface BuildInfo {
   version: string;

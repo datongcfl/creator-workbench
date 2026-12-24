@@ -14,6 +14,7 @@ import type { PartsPaneState } from './components/PartsHunterPane';
 import { PatrolPane } from './components/PatrolPane';
 import { createPatrolPolicyQueue } from './components/patrol-policy-queue';
 import { TopBar } from './components/TopBar';
+import { VersionBadge } from './components/VersionBadge';
 import { WorkspacePane } from './components/WorkspacePane';
 import type {
   AiActivityPayload,
@@ -774,12 +775,14 @@ export const App: React.FC = () => {
               {renderSectionNav('wb-overview-nav')}
               <div className="wb-section-body">{renderActiveSection()}</div>
               {renderFeedback()}
+              <VersionBadge />
             </div>
           ) : (
             <div className="wb-section-shell">
               {renderSectionNav('')}
               <div className="wb-section-body">{renderActiveSection()}</div>
               {renderFeedback()}
+              <VersionBadge />
             </div>
           )}
 

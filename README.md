@@ -29,6 +29,8 @@
 
 当前源码候选版本为 `1.2.5-beta.3`，以 [package.json](glance-desktop/package.json) 和同一提交的包外清单为准；版本号相同不代表提交相同，也不是发布通知。
 
+语义版本号以 `glance-desktop/package.json` 为唯一真源（Single Source of Truth），构建信息文件 `glance-desktop/src/generated/build-info.json` 由 `npm run build-info` 自动生成。
+
 开发检查入口：在 `glance-desktop` 运行 `npm test`（所有当前测试文件）、`npm run typecheck`、`npm run build:renderer`。`npm run test:beta` 仅为 Beta 子集，不能称为全量通过。 `npm run smoke:beta` 与 `npm run smoke` 是同一个源码 Electron 烟测，只计一次。10 项功能变异和 19 个问题的放行边界见 [本轮修复验收记录](docs/BETA-PR06-VERIFICATION.md)。旧版测试契约的调整和保留说明见 [修复对账](docs/BETA-REVIEW-FOLLOWUP.md)。
 
 ## 归档资料，不是当前产品入口

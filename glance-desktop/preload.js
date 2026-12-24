@@ -84,4 +84,6 @@ contextBridge.exposeInMainWorld('workbenchAPI', {
   getAiTraceDetail: (id) => ipcRenderer.invoke('workbench:get-ai-trace-detail', id),
   getOutboundMcpInfo: () => ipcRenderer.invoke('workbench:get-outbound-mcp-info'),
   probeWorkbenchMcp: () => ipcRenderer.invoke('workbench:probe-workbench-mcp'),
+  getBuildInfo: () => ipcRenderer.invoke('workbench:get-build-info'),
+  checkRepoVersion: () => ipcRenderer.invoke('workbench:check-repo-version'),
 });

@@ -10,21 +10,21 @@ const desktopDir = path.resolve(fileURLToPath(new URL('../..', import.meta.url))
 const read = (name) => fs.readFileSync(path.join(desktopDir, name), 'utf8');
 const { isBetaInvokeAllowed } = require('../../beta-ipc.js');
 
-test('M4 IPC surface has exactly 37 invoke channels, no dormant handlers and onAiActivity symmetric across beta-ipc, preload, main and types', () => {
+test('M4 IPC surface has exactly 39 invoke channels, no dormant handlers and onAiActivity symmetric across beta-ipc, preload, main and types', () => {
   const betaText = read('beta-ipc.js');
   const setSlice = betaText.slice(betaText.indexOf('const invokeChannels = new Set(['), betaText.indexOf('].map((name)'));
   const betaChannels = [...setSlice.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1]);
   const betaSet = new Set(betaChannels);
-  assert.equal(betaChannels.length, 37);
-  assert.equal(betaSet.size, 37);
-  for (const channel of ['cancel-ai-run', 'get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp']) {
+  assert.equal(betaChannels.length, 39);
+  assert.equal(betaSet.size, 39);
+  for (const channel of ['cancel-ai-run', 'get-ai-traces', 'get-ai-trace-detail', 'get-outbound-mcp-info', 'probe-workbench-mcp', 'get-build-info', 'check-repo-version']) {
     assert.equal(betaSet.has(channel), true, channel);
     assert.equal(isBetaInvokeAllowed(`workbench:${channel}`), true, channel);
   }
 
   const preloadText = read('preload.js');
   const preloadChannels = [...preloadText.matchAll(/ipcRenderer\.invoke\('workbench:([^']+)'/g)].map((match) => match[1]);
-  assert.equal(preloadChannels.length, 37);
+  assert.equal(preloadChannels.length, 39);
   assert.deepEqual(new Set(preloadChannels), betaSet);
   assert.match(preloadText, /ipcRenderer\.on\('workbench:ai-activity', listener\)/);
   assert.match(preloadText, /onAiActivity: \(callback\) => \{[\s\S]*?ipcRenderer\.removeListener\('workbench:ai-activity', listener\)/);
@@ -52,14 +52,14 @@ test('M4 IPC surface has exactly 37 invoke channels, no dormant handlers and onA
   const typesText = read('renderer/src/types.ts');
   const apiSlice = typesText.slice(typesText.indexOf('export interface WorkbenchAPI'), typesText.indexOf('declare global'));
   const typeMethods = [...apiSlice.matchAll(/^  ([A-Za-z0-9_]+):/gm)].map((match) => match[1]);
-  assert.equal(preloadMethods.length, 56);
-  assert.equal(typeMethods.length, 56);
+  assert.equal(preloadMethods.length, 58);
+  assert.equal(typeMethods.length, 58);
   assert.deepEqual(new Set(preloadMethods), new Set(typeMethods));
   assert.ok(typeMethods.includes('onScheduledDashboard'));
   assert.match(preloadText, /onScheduledDashboard: \(callback\) => \{[\s\S]*?ipcRenderer\.on\('workbench:scheduled-dashboard', listener\);[\s\S]*?ipcRenderer\.removeListener\('workbench:scheduled-dashboard', listener\)/);
   assert.equal(mainText.split("webContents.send('workbench:scheduled-dashboard'").length - 1, 1);
   assert.equal(isBetaInvokeAllowed('workbench:scheduled-dashboard'), false, 'notification does not expose any new IPC call');
-  for (const method of ['onAiActivity', 'cancelAiRun', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp']) {
+  for (const method of ['onAiActivity', 'cancelAiRun', 'getAiTraces', 'getAiTraceDetail', 'getOutboundMcpInfo', 'probeWorkbenchMcp', 'getBuildInfo', 'checkRepoVersion']) {
     assert.ok(typeMethods.includes(method), method);
   }
   for (const method of ['getMcpConfig', 'saveMcpServer', 'deleteMcpServer', 'probeMcpServer', 'callMcpTool', 'runGate', 'abortGate', 'saveGateDecision', 'deleteGateHistory']) {

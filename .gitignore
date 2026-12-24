@@ -7,4 +7,4 @@ glance-github/bin/
 glance-github/upstream-src/
 glance-desktop/dist-renderer/
 verify-shots/
-
+glance-desktop/src/generated/build-info.json

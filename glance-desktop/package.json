@@ -4,14 +4,15 @@
   "private": true,
   "main": "main.js",
   "scripts": {
-    "dev:renderer": "vite",
-    "build:renderer": "vite build",
+    "build-info": "node scripts/gen-build-info.mjs",
+    "dev:renderer": "node scripts/gen-build-info.mjs && vite",
+    "build:renderer": "node scripts/gen-build-info.mjs && vite build",
     "typecheck": "tsc --noEmit",
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs",
     "start": "electron .",
     "smoke": "node scripts/smoke-beta.mjs",
     "test:beta": "node --test tests/beta/*.test.mjs",
-    "package:win": "node scripts/package-win.mjs",
+    "package:win": "node scripts/gen-build-info.mjs && node scripts/package-win.mjs",
     "smoke:beta": "node scripts/smoke-beta.mjs",
     "test": "node --test \"tests/**/*.test.mjs\""
   },

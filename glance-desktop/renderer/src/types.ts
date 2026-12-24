@@ -476,6 +476,28 @@ export interface OutboundMcpInfo {
   configSnippet: string;
 }
 
+export type RepoVersionStatus = 'synced' | 'behind' | 'unknown';
+
+export interface BuildInfo {
+  version: string;
+  commit: string;
+  commitFull: string;
+  branch: string;
+  dirty: boolean;
+  builtAt: string;
+  repoSlug: string;
+}
+
+export interface RepoVersionCheck extends BuildInfo {
+  status: RepoVersionStatus;
+  remoteBranch: string;
+  aheadBy: number | null;
+  behindBy: number | null;
+  compareUrl: string | null;
+  checkedAt: string;
+  error: string | null;
+}
+
 export interface AiTraceSummary {
   scanBatchId?: string;
   scanCheckedAt?: string;
@@ -728,6 +750,8 @@ export interface WorkbenchAPI {
   getAiTraceDetail: (id: string) => Promise<AiTraceEntry | null>;
   getOutboundMcpInfo: () => Promise<OutboundMcpInfo>;
   probeWorkbenchMcp: () => Promise<McpProbeResult>;
+  getBuildInfo: () => Promise<BuildInfo>;
+  checkRepoVersion: () => Promise<RepoVersionCheck>;
 }
 
 declare global {
